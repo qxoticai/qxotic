@@ -9,6 +9,7 @@ import com.qxotic.jota.DataType;
 import com.qxotic.jota.Shape;
 import com.qxotic.jota.memory.MemoryAllocators;
 import java.lang.foreign.Arena;
+import java.util.Arrays;
 import java.util.Random;
 import org.junit.jupiter.api.Test;
 
@@ -36,6 +37,118 @@ class NormsContractTest {
             for (int i = 0; i < 33; i++) {
                 assertEquals(values[i + 2] * weights[i] * scale, actual[i + 1], 2e-6f, "lane " + i);
             }
+        }
+    }
+
+    @Test
+    void rmsNormAndSumOfSquaresMatchAcrossUnrolledVectorAndScalarTails() {
+        // Covers every loop tier across 128-, 256- and 512-bit vectors:
+        // 0 (empty), 1 & 3 (scalar only), 17 (1-way + scalar at 512, 4-way + scalar at 128),
+        // 64 (exact 4-way at 512), 155 (4-way + 1-way + scalar at 128, 256 and 512), 1027 (large).
+        int[] sizes = {0, 1, 3, 17, 64, 155, 1027};
+        float sentinel = -1234.5f;
+        Random random = new Random(42);
+        try (Arena arena = Arena.ofConfined()) {
+            var memory = MemoryAllocators.ofArena(arena);
+            for (int size : sizes) {
+                int xOff = 3;
+                int outOff = 2;
+                float[] values = new float[size + xOff + 5];
+                float[] weights = new float[size];
+                float[] outInit = new float[size + outOff + 4];
+                for (int i = 0; i < values.length; i++) values[i] = (float) random.nextGaussian();
+                for (int i = 0; i < size; i++) weights[i] = 0.5f + random.nextFloat();
+                Arrays.fill(outInit, sentinel);
+
+                var x = Views.fromFloatArray(memory, values);
+                var weight = Views.fromFloatArray(memory, weights);
+                var out = Views.fromFloatArray(memory, outInit);
+
+                double expectedSquares = 0;
+                for (int i = 0; i < size; i++) {
+                    double v = values[xOff + i];
+                    expectedSquares += v * v;
+                }
+                float actualSquares = Norms.sumOfSquares(x, xOff, size);
+                assertEquals(
+                        expectedSquares,
+                        actualSquares,
+                        Math.max(1e-5, expectedSquares * 1e-5),
+                        "sumOfSquares size=" + size);
+
+                if (size == 0) continue;
+                Norms.rmsnorm(out, outOff, x, xOff, weight, size, 1e-5f);
+                double scale = 1.0 / Math.sqrt(expectedSquares / size + 1e-5);
+                float[] actual = Views.toFloatArray(out, "out");
+                assertSentinelsUntouched(actual, outOff, size, sentinel);
+                for (int i = 0; i < size; i++) {
+                    double expected = values[xOff + i] * weights[i] * scale;
+                    assertEquals(
+                            expected,
+                            actual[outOff + i],
+                            1e-5,
+                            "rmsnorm size=" + size + " lane=" + i);
+                }
+            }
+        }
+    }
+
+    @Test
+    void layerNormMatchesAcrossUnrolledVectorAndScalarTails() {
+        int[] sizes = {1, 3, 17, 64, 155, 1027};
+        float sentinel = -1234.5f;
+        Random random = new Random(99);
+        try (Arena arena = Arena.ofConfined()) {
+            var memory = MemoryAllocators.ofArena(arena);
+            for (int size : sizes) {
+                int xOff = 3;
+                int outOff = 2;
+                float[] values = new float[size + xOff + 5];
+                float[] gamma = new float[size];
+                float[] beta = new float[size];
+                float[] outInit = new float[size + outOff + 4];
+                for (int i = 0; i < values.length; i++) values[i] = (float) random.nextGaussian();
+                for (int i = 0; i < size; i++) {
+                    gamma[i] = 0.5f + random.nextFloat();
+                    beta[i] = random.nextFloat() - 0.5f;
+                }
+                Arrays.fill(outInit, sentinel);
+
+                var x = Views.fromFloatArray(memory, values);
+                var g = Views.fromFloatArray(memory, gamma);
+                var b = Views.fromFloatArray(memory, beta);
+                var out = Views.fromFloatArray(memory, outInit);
+
+                Norms.layerNorm(out, outOff, x, xOff, g, b, size, 1e-5f);
+
+                double mean = 0;
+                for (int i = 0; i < size; i++) mean += values[xOff + i];
+                mean /= size;
+                double variance = 0;
+                for (int i = 0; i < size; i++) {
+                    double d = values[xOff + i] - mean;
+                    variance += d * d;
+                }
+                double inv = 1.0 / Math.sqrt(variance / size + 1e-5);
+                float[] actual = Views.toFloatArray(out, "out");
+                assertSentinelsUntouched(actual, outOff, size, sentinel);
+                for (int i = 0; i < size; i++) {
+                    double expected = (values[xOff + i] - mean) * inv * gamma[i] + beta[i];
+                    assertEquals(
+                            expected,
+                            actual[outOff + i],
+                            1e-5,
+                            "layerNorm size=" + size + " lane=" + i);
+                }
+            }
+        }
+    }
+
+    private static void assertSentinelsUntouched(
+            float[] actual, int outOff, int size, float sentinel) {
+        for (int i = 0; i < outOff; i++) assertEquals(sentinel, actual[i], "prefix sentinel " + i);
+        for (int i = outOff + size; i < actual.length; i++) {
+            assertEquals(sentinel, actual[i], "suffix sentinel " + i);
         }
     }
 
