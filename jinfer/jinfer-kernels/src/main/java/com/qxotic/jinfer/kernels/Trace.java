@@ -4,6 +4,7 @@ import static com.qxotic.jinfer.Segments.readFloat;
 
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 
 /**
  * Per-layer residual-checkpoint tracing for the model ports, enabled with {@code -Djinfer.trace}.
@@ -36,5 +37,6 @@ public final class Trace {
                 readFloat(r.vseg(), r.vbase()),
                 readFloat(r.vseg(), r.vbase() + Float.BYTES),
                 readFloat(r.vseg(), r.vbase() + 2L * Float.BYTES));
+        Reference.reachabilityFence(t);
     }
 }

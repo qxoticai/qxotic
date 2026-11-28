@@ -1,8 +1,13 @@
 package com.qxotic.jinfer.kernels;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.qxotic.jinfer.Segments;
 import com.qxotic.jinfer.Views;
+import com.qxotic.jota.DataType;
+import com.qxotic.jota.Shape;
 import com.qxotic.jota.memory.MemoryAllocators;
 import com.qxotic.jota.memory.MemoryArena;
 import com.qxotic.jota.memory.MemoryView;
@@ -218,5 +223,52 @@ class FlashAttentionContractTest {
                     Math.max(1e-6f, Math.abs(value) * 1e-5f),
                     "element " + i);
         }
+    }
+
+    @Test
+    void heapBackedKvViewsAreRefusedNotDereferenced() {
+        assumeTrue(Segments.absoluteAddressing());
+        int seqLen = 4;
+        MemoryView<MemorySegment> q = randomF32(seqLen * QUERY_DIM, 51);
+        MemoryView<MemorySegment> out = Views.allocateF32(memory, seqLen * QUERY_DIM);
+        MemoryView<MemorySegment> nativeKv = randomF32(seqLen * KV_DIM, 52);
+        MemoryView<MemorySegment> heapK =
+                Views.wrap(
+                        MemorySegment.ofArray(new float[seqLen * KV_DIM]),
+                        DataType.FP32,
+                        Shape.flat(seqLen * KV_DIM));
+        MemoryView<MemorySegment> heapV16 =
+                Views.wrap(
+                        MemorySegment.ofArray(new short[seqLen * KV_DIM]),
+                        DataType.FP16,
+                        Shape.flat(seqLen * KV_DIM));
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        FlashAttention.causalPrefill(
+                                q, out, heapK, nativeKv, HEADS, 0, seqLen, HEAD_SIZE, KV_DIM,
+                                QUERY_DIM, KV_MUL, 1f / 8f));
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        FlashAttention.bidirectionalPrefill(
+                                q, out, nativeKv, heapV16, HEADS, seqLen, HEAD_SIZE, KV_DIM,
+                                QUERY_DIM, KV_MUL, 1f / 8f));
+    }
+
+    @Test
+    void softmaxRowsValidatesDtypeAndLiveness() {
+        MemoryView<MemorySegment> fp16 = Views.allocateF16(memory, 16);
+        assertThrows(
+                IllegalArgumentException.class, () -> FlashAttention.softmaxRows(fp16, 4, 4, 1f));
+
+        Arena closed = Arena.ofShared();
+        MemoryView<MemorySegment> closedScores =
+                Views.allocateF32(MemoryAllocators.ofArena(closed), 16);
+        closed.close();
+        assertThrows(
+                IllegalStateException.class,
+                () -> FlashAttention.softmaxRows(closedScores, 4, 4, 1f));
     }
 }

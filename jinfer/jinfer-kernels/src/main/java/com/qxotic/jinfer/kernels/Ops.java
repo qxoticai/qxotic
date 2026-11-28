@@ -9,6 +9,7 @@ import com.oracle.svm.shared.AlwaysInline;
 import com.qxotic.jinfer.Parallel;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 import java.nio.ByteOrder;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.IntVector;
@@ -46,11 +47,12 @@ public final class Ops {
             for (; i < size; i++) {
                 writeFloat(r.vseg(), r.vbase() + (thisOffset + i) * Float.BYTES, value);
             }
-            return;
+        } else {
+            for (int i = 0; i < size; i++) {
+                writeFloat(r.vseg(), r.vbase() + (thisOffset + i) * Float.BYTES, value);
+            }
         }
-        for (int i = 0; i < size; i++) {
-            writeFloat(r.vseg(), r.vbase() + (thisOffset + i) * Float.BYTES, value);
-        }
+        Reference.reachabilityFence(view);
     }
 
     /** Leaky ReLU in place: negative lanes scale by {@code slope} (HiFi-GAN vocoder). */
@@ -74,13 +76,14 @@ public final class Ops {
                 float value = readFloat(r.vseg(), byteOff);
                 writeFloat(r.vseg(), byteOff, value < 0f ? value * slope : value);
             }
-            return;
+        } else {
+            for (int i = 0; i < size; i++) {
+                long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
+                float value = readFloat(r.vseg(), byteOff);
+                writeFloat(r.vseg(), byteOff, value < 0f ? value * slope : value);
+            }
         }
-        for (int i = 0; i < size; i++) {
-            long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
-            float value = readFloat(r.vseg(), byteOff);
-            writeFloat(r.vseg(), byteOff, value < 0f ? value * slope : value);
-        }
+        Reference.reachabilityFence(view);
     }
 
     /** {@code view[i] = tanh(view[i])} over {@code size} elements - the waveform soft-clip. */
@@ -93,17 +96,23 @@ public final class Ops {
             MemoryView<MemorySegment> src, int rows, int cols, MemoryView<MemorySegment> dst) {
         Raw s = Raw.f32(src, "src");
         Raw d = Raw.f32(dst, "dst");
-        Parallel.forLoop(
-                cols,
-                c -> {
-                    for (int t = 0; t < rows; t++) {
-                        writeFloat(
-                                d.vseg(),
-                                d.vbase() + ((long) c * rows + t) * Float.BYTES,
-                                readFloat(
-                                        s.vseg(), s.vbase() + ((long) t * cols + c) * Float.BYTES));
-                    }
-                });
+        try {
+            Parallel.forLoop(
+                    cols,
+                    c -> {
+                        for (int t = 0; t < rows; t++) {
+                            writeFloat(
+                                    d.vseg(),
+                                    d.vbase() + ((long) c * rows + t) * Float.BYTES,
+                                    readFloat(
+                                            s.vseg(),
+                                            s.vbase() + ((long) t * cols + c) * Float.BYTES));
+                        }
+                    });
+        } finally {
+            Reference.reachabilityFence(src);
+            Reference.reachabilityFence(dst);
+        }
     }
 
     /** Reverse the channel order of every row in place ([frames][channels]) - the flow's Flip. */
@@ -119,6 +128,7 @@ public final class Ops {
                 writeFloat(r.vseg(), high, swap);
             }
         }
+        Reference.reachabilityFence(view);
     }
 
     /**
@@ -139,6 +149,8 @@ public final class Ops {
                     d.vbase() + (dstOff + (long) j * dstStride) * Float.BYTES,
                     readFloat(s.vseg(), s.vbase() + (srcOff + j) * Float.BYTES));
         }
+        Reference.reachabilityFence(dst);
+        Reference.reachabilityFence(src);
     }
 
     /** Clamp {@code view[thisOffset..thisOffset+size)} to {@code [lo, hi]} in place. */
@@ -160,13 +172,14 @@ public final class Ops {
                 float value = readFloat(r.vseg(), byteOff);
                 writeFloat(r.vseg(), byteOff, value < lo ? lo : value > hi ? hi : value);
             }
-            return;
+        } else {
+            for (int i = 0; i < size; i++) {
+                long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
+                float value = readFloat(r.vseg(), byteOff);
+                writeFloat(r.vseg(), byteOff, value < lo ? lo : value > hi ? hi : value);
+            }
         }
-        for (int i = 0; i < size; i++) {
-            long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
-            float value = readFloat(r.vseg(), byteOff);
-            writeFloat(r.vseg(), byteOff, value < lo ? lo : value > hi ? hi : value);
-        }
+        Reference.reachabilityFence(view);
     }
 
     public static void divideInPlace(
@@ -185,12 +198,13 @@ public final class Ops {
                 long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
                 writeFloat(r.vseg(), byteOff, readFloat(r.vseg(), byteOff) / value);
             }
-            return;
+        } else {
+            for (int i = 0; i < size; i++) {
+                long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
+                writeFloat(r.vseg(), byteOff, readFloat(r.vseg(), byteOff) / value);
+            }
         }
-        for (int i = 0; i < size; i++) {
-            long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
-            writeFloat(r.vseg(), byteOff, readFloat(r.vseg(), byteOff) / value);
-        }
+        Reference.reachabilityFence(view);
     }
 
     /** Multiply {@code view[thisOffset..thisOffset+size)} by a scalar, in place. */
@@ -210,12 +224,13 @@ public final class Ops {
                 long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
                 writeFloat(r.vseg(), byteOff, readFloat(r.vseg(), byteOff) * value);
             }
-            return;
+        } else {
+            for (int i = 0; i < size; i++) {
+                long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
+                writeFloat(r.vseg(), byteOff, readFloat(r.vseg(), byteOff) * value);
+            }
         }
-        for (int i = 0; i < size; i++) {
-            long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
-            writeFloat(r.vseg(), byteOff, readFloat(r.vseg(), byteOff) * value);
-        }
+        Reference.reachabilityFence(view);
     }
 
     /** Elementwise {@code target *= factors} over dense FP32 spans. */
@@ -243,6 +258,8 @@ public final class Ops {
             long fb = f.vbase() + (factorsOffset + i) * Float.BYTES;
             writeFloat(t.vseg(), tb, readFloat(t.vseg(), tb) * readFloat(f.vseg(), fb));
         }
+        Reference.reachabilityFence(target);
+        Reference.reachabilityFence(factors);
     }
 
     /**
@@ -258,26 +275,31 @@ public final class Ops {
             MemoryView<MemorySegment> dst) {
         Raw s = Raw.f32(src, "src");
         Raw d = Raw.f32(dst, "dst");
-        Parallel.forLoop(
-                rows,
-                t -> {
-                    for (int f = 0; f < width; f++) {
-                        for (int c = 0; c < channels; c++) {
-                            writeFloat(
-                                    d.vseg(),
-                                    d.vbase()
-                                            + ((long) t * width * channels + f * channels + c)
-                                                    * Float.BYTES,
-                                    readFloat(
-                                            s.vseg(),
-                                            s.vbase()
-                                                    + ((long) c * rows * width
-                                                                    + (long) t * width
-                                                                    + f)
-                                                            * Float.BYTES));
+        try {
+            Parallel.forLoop(
+                    rows,
+                    t -> {
+                        for (int f = 0; f < width; f++) {
+                            for (int c = 0; c < channels; c++) {
+                                writeFloat(
+                                        d.vseg(),
+                                        d.vbase()
+                                                + ((long) t * width * channels + f * channels + c)
+                                                        * Float.BYTES,
+                                        readFloat(
+                                                s.vseg(),
+                                                s.vbase()
+                                                        + ((long) c * rows * width
+                                                                        + (long) t * width
+                                                                        + f)
+                                                                * Float.BYTES));
+                            }
                         }
-                    }
-                });
+                    });
+        } finally {
+            Reference.reachabilityFence(src);
+            Reference.reachabilityFence(dst);
+        }
     }
 
     /**
@@ -295,36 +317,43 @@ public final class Ops {
         Raw s = Raw.f32(src, "src");
         Raw d = Raw.f32(dst, "dst");
         int outputX = Math.max(1, patchesX / merge), outputY = Math.max(1, patchesY / merge);
-        Parallel.forLoop(
-                Math.multiplyExact(outputX, outputY),
-                row -> {
-                    int outputYIndex = row / outputX, outputXIndex = row % outputX, samples = 0;
-                    long destinationBase = (long) row * dim;
-                    fillInPlace(dst, destinationBase, dim, 0f); // dst is a sum, not an accumulator
-                    for (int my = 0; my < merge; my++) {
-                        int y = outputYIndex * merge + my;
-                        if (y >= patchesY) continue;
-                        for (int mx = 0; mx < merge; mx++) {
-                            int x = outputXIndex * merge + mx;
-                            if (x >= patchesX) continue;
-                            long sourceBase = ((long) y * patchesX + x) * dim;
-                            for (int i = 0; i < dim; i++) {
-                                long destinationOffset =
-                                        d.vbase() + (destinationBase + i) * Float.BYTES;
-                                writeFloat(
-                                        d.vseg(),
-                                        destinationOffset,
-                                        readFloat(d.vseg(), destinationOffset)
-                                                + readFloat(
-                                                        s.vseg(),
-                                                        s.vbase()
-                                                                + (sourceBase + i) * Float.BYTES));
+        try {
+            Parallel.forLoop(
+                    Math.multiplyExact(outputX, outputY),
+                    row -> {
+                        int outputYIndex = row / outputX, outputXIndex = row % outputX, samples = 0;
+                        long destinationBase = (long) row * dim;
+                        fillInPlace(dst, destinationBase, dim, 0f); // dst is a sum, not an
+                        // accumulator
+                        for (int my = 0; my < merge; my++) {
+                            int y = outputYIndex * merge + my;
+                            if (y >= patchesY) continue;
+                            for (int mx = 0; mx < merge; mx++) {
+                                int x = outputXIndex * merge + mx;
+                                if (x >= patchesX) continue;
+                                long sourceBase = ((long) y * patchesX + x) * dim;
+                                for (int i = 0; i < dim; i++) {
+                                    long destinationOffset =
+                                            d.vbase() + (destinationBase + i) * Float.BYTES;
+                                    writeFloat(
+                                            d.vseg(),
+                                            destinationOffset,
+                                            readFloat(d.vseg(), destinationOffset)
+                                                    + readFloat(
+                                                            s.vseg(),
+                                                            s.vbase()
+                                                                    + (sourceBase + i)
+                                                                            * Float.BYTES));
+                                }
+                                samples++;
                             }
-                            samples++;
                         }
-                    }
-                    divideInPlace(dst, destinationBase, dim, samples);
-                });
+                        divideInPlace(dst, destinationBase, dim, samples);
+                    });
+        } finally {
+            Reference.reachabilityFence(src);
+            Reference.reachabilityFence(dst);
+        }
     }
 
     /**
@@ -341,14 +370,20 @@ public final class Ops {
             int positionSize) {
         Raw.f32(values, "values");
         Raw.f32(positions, "positions");
-        Parallel.forLoop(
-                count,
-                patch -> {
-                    int x = patch % patchesX, y = patch / patchesX;
-                    long tokenBase = (long) patch * dim;
-                    addInPlace(values, tokenBase, positions, (long) x * dim, dim);
-                    addInPlace(values, tokenBase, positions, (long) (positionSize + y) * dim, dim);
-                });
+        try {
+            Parallel.forLoop(
+                    count,
+                    patch -> {
+                        int x = patch % patchesX, y = patch / patchesX;
+                        long tokenBase = (long) patch * dim;
+                        addInPlace(values, tokenBase, positions, (long) x * dim, dim);
+                        addInPlace(
+                                values, tokenBase, positions, (long) (positionSize + y) * dim, dim);
+                    });
+        } finally {
+            Reference.reachabilityFence(values);
+            Reference.reachabilityFence(positions);
+        }
     }
 
     public static void addInPlace(
@@ -388,15 +423,17 @@ public final class Ops {
                         readFloat(a.vseg(), a.vbase() + (thisOffset + i) * Float.BYTES)
                                 + readFloat(b.vseg(), b.vbase() + (thatOffset + i) * Float.BYTES));
             }
-            return;
+        } else {
+            for (int i = 0; i < size; i++) {
+                writeFloat(
+                        a.vseg(),
+                        a.vbase() + (thisOffset + i) * Float.BYTES,
+                        readFloat(a.vseg(), a.vbase() + (thisOffset + i) * Float.BYTES)
+                                + readFloat(b.vseg(), b.vbase() + (thatOffset + i) * Float.BYTES));
+            }
         }
-        for (int i = 0; i < size; i++) {
-            writeFloat(
-                    a.vseg(),
-                    a.vbase() + (thisOffset + i) * Float.BYTES,
-                    readFloat(a.vseg(), a.vbase() + (thisOffset + i) * Float.BYTES)
-                            + readFloat(b.vseg(), b.vbase() + (thatOffset + i) * Float.BYTES));
-        }
+        Reference.reachabilityFence(view);
+        Reference.reachabilityFence(that);
     }
 
     /**
@@ -445,6 +482,8 @@ public final class Ops {
                                         b.vseg(), b.vbase() + (biasOffset + col) * Float.BYTES));
             }
         }
+        Reference.reachabilityFence(view);
+        Reference.reachabilityFence(bias);
     }
 
     /**
@@ -457,6 +496,7 @@ public final class Ops {
             long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
             writeFloat(r.vseg(), byteOff, mapFunction.apply(readFloat(r.vseg(), byteOff)));
         }
+        Reference.reachabilityFence(view);
     }
 
     /**
@@ -509,6 +549,9 @@ public final class Ops {
                     readFloat(b.vseg(), b.vbase() + (baseOff + i) * Float.BYTES)
                             + scale * readFloat(a.vseg(), a.vbase() + (long) i * Float.BYTES));
         }
+        Reference.reachabilityFence(out);
+        Reference.reachabilityFence(base);
+        Reference.reachabilityFence(add);
     }
 
     /** Dot product of two dense FP32 spans. */
@@ -547,6 +590,8 @@ public final class Ops {
                     readFloat(ar.vseg(), ar.vbase() + (aOffset + i) * Float.BYTES)
                             * readFloat(br.vseg(), br.vbase() + (bOffset + i) * Float.BYTES);
         }
+        Reference.reachabilityFence(a);
+        Reference.reachabilityFence(b);
         return result;
     }
 
@@ -567,13 +612,14 @@ public final class Ops {
                 float g = readFloat(r.vseg(), byteOff);
                 writeFloat(r.vseg(), byteOff, (float) (g / (1.0 + Math.exp(-g))));
             }
-            return;
+        } else {
+            for (int i = 0; i < size; i++) {
+                long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
+                float g = readFloat(r.vseg(), byteOff);
+                writeFloat(r.vseg(), byteOff, (float) (g / (1.0 + Math.exp(-g))));
+            }
         }
-        for (int i = 0; i < size; i++) {
-            long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
-            float g = readFloat(r.vseg(), byteOff);
-            writeFloat(r.vseg(), byteOff, (float) (g / (1.0 + Math.exp(-g))));
-        }
+        Reference.reachabilityFence(view);
     }
 
     /** Fused {@code gate[i] = silu(gate[i]) * up[i]} (SwiGLU); mutates {@code gate}. */
@@ -631,14 +677,16 @@ public final class Ops {
                                                 u.vseg(),
                                                 u.vbase() + (thatOffset + i) * Float.BYTES)));
             }
-            return;
+        } else {
+            for (int i = 0; i < size; i++) {
+                long gByte = g.vbase() + (thisOffset + i) * Float.BYTES;
+                float gv = readFloat(g.vseg(), gByte);
+                float uv = readFloat(u.vseg(), u.vbase() + (thatOffset + i) * Float.BYTES);
+                writeFloat(g.vseg(), gByte, (float) (gv / (1.0 + Math.exp(-gv)) * uv));
+            }
         }
-        for (int i = 0; i < size; i++) {
-            long gByte = g.vbase() + (thisOffset + i) * Float.BYTES;
-            float gv = readFloat(g.vseg(), gByte);
-            float uv = readFloat(u.vseg(), u.vbase() + (thatOffset + i) * Float.BYTES);
-            writeFloat(g.vseg(), gByte, (float) (gv / (1.0 + Math.exp(-gv)) * uv));
-        }
+        Reference.reachabilityFence(gate);
+        Reference.reachabilityFence(up);
     }
 
     /** In-place ReLU-squared over {@code size} elements: {@code max(0,x)^2} (Nemotron-H FFN). */
@@ -661,14 +709,15 @@ public final class Ops {
                 v = v > 0f ? v : 0f;
                 writeFloat(r.vseg(), byteOff, v * v);
             }
-            return;
+        } else {
+            for (int i = 0; i < size; i++) {
+                long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
+                float v = readFloat(r.vseg(), byteOff);
+                v = v > 0f ? v : 0f;
+                writeFloat(r.vseg(), byteOff, v * v);
+            }
         }
-        for (int i = 0; i < size; i++) {
-            long byteOff = r.vbase() + (thisOffset + i) * Float.BYTES;
-            float v = readFloat(r.vseg(), byteOff);
-            v = v > 0f ? v : 0f;
-            writeFloat(r.vseg(), byteOff, v * v);
-        }
+        Reference.reachabilityFence(view);
     }
 
     // njuffa minimax-rational tanh coefficients (the "cutoff" variant). One source of truth,
@@ -741,7 +790,9 @@ public final class Ops {
                 maxIndex = i;
             }
         }
-        return Math.toIntExact(maxIndex - thisOffset); // token id fits int (vocab < 2^31)
+        int result = Math.toIntExact(maxIndex - thisOffset); // token id fits int (vocab < 2^31)
+        Reference.reachabilityFence(view);
+        return result;
     }
 
     /**
@@ -785,15 +836,18 @@ public final class Ops {
                                 readFloat(yr.vseg(), yr.vbase() + (thatOffset + i) * Float.BYTES),
                                 readFloat(xr.vseg(), xr.vbase() + (thisOffset + i) * Float.BYTES)));
             }
-            return;
+        } else {
+            for (int i = 0; i < size; ++i) {
+                writeFloat(
+                        xr.vseg(),
+                        xr.vbase() + (thisOffset + i) * Float.BYTES,
+                        a * readFloat(yr.vseg(), yr.vbase() + (thatOffset + i) * Float.BYTES)
+                                + readFloat(
+                                        xr.vseg(), xr.vbase() + (thisOffset + i) * Float.BYTES));
+            }
         }
-        for (int i = 0; i < size; ++i) {
-            writeFloat(
-                    xr.vseg(),
-                    xr.vbase() + (thisOffset + i) * Float.BYTES,
-                    a * readFloat(yr.vseg(), yr.vbase() + (thatOffset + i) * Float.BYTES)
-                            + readFloat(xr.vseg(), xr.vbase() + (thisOffset + i) * Float.BYTES));
-        }
+        Reference.reachabilityFence(x);
+        Reference.reachabilityFence(that);
     }
 
     /**
@@ -823,29 +877,33 @@ public final class Ops {
                         r.vbase() + i * Float.BYTES,
                         readFloat(r.vseg(), r.vbase() + i * Float.BYTES) / sum);
             }
-            return;
-        }
-        int upperBound = F_SPECIES.loopBound(size);
-        int i = 0;
-        float max = Float.NEGATIVE_INFINITY;
-        if (upperBound > 0) {
-            FloatVector acc = FloatVector.broadcast(F_SPECIES, Float.NEGATIVE_INFINITY);
-            for (; i < upperBound; i += F_SPECIES.length()) {
-                acc =
-                        acc.max(
-                                FloatVector.fromMemorySegment(
-                                        F_SPECIES,
-                                        r.vseg(),
-                                        r.vbase() + (thisOffset + i) * Float.BYTES,
-                                        ByteOrder.LITTLE_ENDIAN));
+        } else {
+            int upperBound = F_SPECIES.loopBound(size);
+            int i = 0;
+            float max = Float.NEGATIVE_INFINITY;
+            if (upperBound > 0) {
+                FloatVector acc = FloatVector.broadcast(F_SPECIES, Float.NEGATIVE_INFINITY);
+                for (; i < upperBound; i += F_SPECIES.length()) {
+                    acc =
+                            acc.max(
+                                    FloatVector.fromMemorySegment(
+                                            F_SPECIES,
+                                            r.vseg(),
+                                            r.vbase() + (thisOffset + i) * Float.BYTES,
+                                            ByteOrder.LITTLE_ENDIAN));
+                }
+                max = acc.reduceLanes(VectorOperators.MAX);
             }
-            max = acc.reduceLanes(VectorOperators.MAX);
+            for (; i < size; i++) {
+                max =
+                        Math.max(
+                                max,
+                                readFloat(r.vseg(), r.vbase() + (thisOffset + i) * Float.BYTES));
+            }
+            double sum = expSumInPlace(r, thisOffset, size, max);
+            divideInPlace(view, thisOffset, size, (float) sum);
         }
-        for (; i < size; i++) {
-            max = Math.max(max, readFloat(r.vseg(), r.vbase() + (thisOffset + i) * Float.BYTES));
-        }
-        double sum = expSumInPlace(r, thisOffset, size, max);
-        divideInPlace(view, thisOffset, size, (float) sum);
+        Reference.reachabilityFence(view);
     }
 
     /**

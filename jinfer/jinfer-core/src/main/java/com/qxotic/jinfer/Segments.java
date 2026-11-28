@@ -134,11 +134,19 @@ public final class Segments {
     }
 
     /**
+     * True when AOT-compiled into a native image. Held in build-time-initialized {@link Segments}
+     * (never in run-time-initialized kernel classes) so AOT compilation folds image-only branches
+     * to compile-time constants.
+     */
+    public static final boolean IN_NATIVE_IMAGE =
+            System.getProperty("org.graalvm.nativeimage.imagecode") != null;
+
+    /**
      * Whether the active compiler intrinsifies the Vector API well enough to trust it on hot paths:
      * the compiler's own answer, what {@code -Djinfer.vector.jit=auto} resolves to.
      */
     public static boolean vectorJitDetected() {
-        if (System.getProperty("org.graalvm.nativeimage.imagecode") != null) {
+        if (IN_NATIVE_IMAGE) {
             // Native image (this also covers build-time class initialization, where the
             // property is set to "buildtime"): Graal AOT-compiles the Vector API well.
             return true;

@@ -8,6 +8,7 @@ import static com.qxotic.jinfer.Segments.writeFloat;
 import com.qxotic.jinfer.Parallel;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 import java.nio.ByteOrder;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.VectorSpecies;
@@ -79,12 +80,13 @@ public final class Activations {
                 long base = raw.vbase() + (long) (offset + i) * Float.BYTES;
                 writeFloat(raw.vseg(), base, geluApprox(readFloat(raw.vseg(), base)));
             }
-            return;
+        } else {
+            for (int i = 0; i < n; i++) {
+                long base = raw.vbase() + (long) (offset + i) * Float.BYTES;
+                writeFloat(raw.vseg(), base, gelu(readFloat(raw.vseg(), base)));
+            }
         }
-        for (int i = 0; i < n; i++) {
-            long base = raw.vbase() + (long) (offset + i) * Float.BYTES;
-            writeFloat(raw.vseg(), base, gelu(readFloat(raw.vseg(), base)));
-        }
+        Reference.reachabilityFence(value);
     }
 
     /**
@@ -124,13 +126,15 @@ public final class Activations {
                         g.vbase() + (long) (gateOff + i) * Float.BYTES,
                         geluApprox(gv) * uv);
             }
-            return;
+        } else {
+            for (int i = 0; i < n; i++) {
+                float gv = readFloat(g.vseg(), g.vbase() + (long) (gateOff + i) * Float.BYTES);
+                float uv = readFloat(u.vseg(), u.vbase() + (long) (upOff + i) * Float.BYTES);
+                writeFloat(g.vseg(), g.vbase() + (long) (gateOff + i) * Float.BYTES, gelu(gv) * uv);
+            }
         }
-        for (int i = 0; i < n; i++) {
-            float gv = readFloat(g.vseg(), g.vbase() + (long) (gateOff + i) * Float.BYTES);
-            float uv = readFloat(u.vseg(), u.vbase() + (long) (upOff + i) * Float.BYTES);
-            writeFloat(g.vseg(), g.vbase() + (long) (gateOff + i) * Float.BYTES, gelu(gv) * uv);
-        }
+        Reference.reachabilityFence(gate);
+        Reference.reachabilityFence(up);
     }
 
     /**
@@ -155,6 +159,8 @@ public final class Activations {
                     gb,
                     activated * readFloat(u.vseg(), u.vbase() + (upOff + i) * Float.BYTES));
         }
+        Reference.reachabilityFence(gate);
+        Reference.reachabilityFence(up);
     }
 
     /** {@code out[i] = packed[i] * sigmoid(packed[n + i])} over two contiguous halves. */
@@ -174,6 +180,8 @@ public final class Activations {
                     o.vbase() + (outOff + i) * Float.BYTES,
                     first * FastMath.sigmoid(second));
         }
+        Reference.reachabilityFence(out);
+        Reference.reachabilityFence(packed);
     }
 
     /**
@@ -234,16 +242,18 @@ public final class Activations {
                         g.vbase() + (long) (gateOff + i) * Float.BYTES,
                         clampedSwigluApprox(gv, uv));
             }
-            return;
+        } else {
+            for (int i = 0; i < n; i++) {
+                float gv = readFloat(g.vseg(), g.vbase() + (long) (gateOff + i) * Float.BYTES);
+                float uv = readFloat(u.vseg(), u.vbase() + (long) (upOff + i) * Float.BYTES);
+                writeFloat(
+                        g.vseg(),
+                        g.vbase() + (long) (gateOff + i) * Float.BYTES,
+                        clampedSwiglu(gv, uv));
+            }
         }
-        for (int i = 0; i < n; i++) {
-            float gv = readFloat(g.vseg(), g.vbase() + (long) (gateOff + i) * Float.BYTES);
-            float uv = readFloat(u.vseg(), u.vbase() + (long) (upOff + i) * Float.BYTES);
-            writeFloat(
-                    g.vseg(),
-                    g.vbase() + (long) (gateOff + i) * Float.BYTES,
-                    clampedSwiglu(gv, uv));
-        }
+        Reference.reachabilityFence(gate);
+        Reference.reachabilityFence(up);
     }
 
     /** Fused {@code gate[i] = silu(gate[i]) * up[i]} over {@code n} elements (SwiGLU). */
@@ -321,13 +331,16 @@ public final class Activations {
                         o.vbase() + (outOff + i) * Float.BYTES,
                         tanhSigmoidApprox(fv, gv));
             }
-            return;
+        } else {
+            for (int i = 0; i < n; i++) {
+                float fv = readFloat(f.vseg(), f.vbase() + (filterOff + i) * Float.BYTES);
+                float gv = readFloat(g.vseg(), g.vbase() + (gateOff + i) * Float.BYTES);
+                writeFloat(o.vseg(), o.vbase() + (outOff + i) * Float.BYTES, tanhSigmoid(fv, gv));
+            }
         }
-        for (int i = 0; i < n; i++) {
-            float fv = readFloat(f.vseg(), f.vbase() + (filterOff + i) * Float.BYTES);
-            float gv = readFloat(g.vseg(), g.vbase() + (gateOff + i) * Float.BYTES);
-            writeFloat(o.vseg(), o.vbase() + (outOff + i) * Float.BYTES, tanhSigmoid(fv, gv));
-        }
+        Reference.reachabilityFence(out);
+        Reference.reachabilityFence(filter);
+        Reference.reachabilityFence(gate);
     }
 
     /** In-place logit soft-cap {@code x = cap * tanh(x / cap)} (no-op when {@code cap <= 0}). */
@@ -352,11 +365,12 @@ public final class Activations {
                 long b = r.vbase() + (long) (off + i) * Float.BYTES;
                 writeFloat(r.vseg(), b, cap * Ops.tanhApprox(readFloat(r.vseg(), b) * inv));
             }
-            return;
+        } else {
+            for (int i = 0; i < n; i++) {
+                long b = r.vbase() + (long) (off + i) * Float.BYTES;
+                writeFloat(r.vseg(), b, cap * (float) Math.tanh(readFloat(r.vseg(), b) / cap));
+            }
         }
-        for (int i = 0; i < n; i++) {
-            long b = r.vbase() + (long) (off + i) * Float.BYTES;
-            writeFloat(r.vseg(), b, cap * (float) Math.tanh(readFloat(r.vseg(), b) / cap));
-        }
+        Reference.reachabilityFence(t);
     }
 }

@@ -19,6 +19,7 @@ import com.qxotic.jota.BFloat16;
 import com.qxotic.jota.DataType;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 import java.nio.ByteOrder;
 import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.FloatVector;
@@ -86,6 +87,8 @@ public final class Convert {
                 d.vseg(),
                 d.vbase() + dstElemOff * Float.BYTES,
                 count * Float.BYTES);
+        Reference.reachabilityFence(src);
+        Reference.reachabilityFence(dst);
     }
 
     /**
@@ -119,6 +122,8 @@ public final class Convert {
                     d.vbase() + (dstElemOff + i) * Float.BYTES,
                     readFloat16(s.vseg(), s.vbase() + (srcElemOff + i) * F16_BYTES));
         }
+        Reference.reachabilityFence(src);
+        Reference.reachabilityFence(dst);
     }
 
     /** BF16 -> F32 over an element span. */
@@ -156,6 +161,8 @@ public final class Convert {
                     BFloat16.toFloat(
                             readShort(s.vseg(), s.vbase() + (srcElemOff + i) * F16_BYTES)));
         }
+        Reference.reachabilityFence(src);
+        Reference.reachabilityFence(dst);
     }
 
     /**
@@ -177,6 +184,8 @@ public final class Convert {
                     Float.floatToFloat16(
                             readFloat(s.vseg(), s.vbase() + (srcElemOff + i) * Float.BYTES)));
         }
+        Reference.reachabilityFence(src);
+        Reference.reachabilityFence(dst);
     }
 
     /**
@@ -227,6 +236,8 @@ public final class Convert {
             idx += chunk;
             rem -= chunk;
         }
+        Reference.reachabilityFence(src);
+        Reference.reachabilityFence(dst);
     }
 
     /** MXFP4 -> F32 over an element span. */
@@ -260,6 +271,8 @@ public final class Convert {
             index += chunk;
             written += chunk;
         }
+        Reference.reachabilityFence(src);
+        Reference.reachabilityFence(dst);
     }
 
     private static int mxfp4Value(int code) {
@@ -305,6 +318,8 @@ public final class Convert {
                     d.vbase() + (dstElemOff + i) * Float.BYTES,
                     MatMul.getLegacy(s.vseg(), s.vbase(), srcElemOff + i, dt));
         }
+        Reference.reachabilityFence(src);
+        Reference.reachabilityFence(dst);
     }
 
     /**
@@ -424,5 +439,7 @@ public final class Convert {
                 }
             }
         }
+        Reference.reachabilityFence(table);
+        Reference.reachabilityFence(dst);
     }
 }

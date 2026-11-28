@@ -9,6 +9,7 @@ import com.oracle.svm.shared.AlwaysInline;
 import com.qxotic.jinfer.Parallel;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 import java.nio.ByteOrder;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.VectorOperators;
@@ -50,6 +51,9 @@ public final class Norms {
                 w.vbase(),
                 size,
                 scale);
+        Reference.reachabilityFence(out);
+        Reference.reachabilityFence(x);
+        Reference.reachabilityFence(weight);
     }
 
     /**
@@ -98,6 +102,9 @@ public final class Norms {
             writeFloat(
                     o.vseg(), oBase + byteOff, normalized * readFloat(w.vseg(), wBase + byteOff));
         }
+        Reference.reachabilityFence(out);
+        Reference.reachabilityFence(x);
+        Reference.reachabilityFence(weight);
     }
 
     /**
@@ -153,9 +160,12 @@ public final class Norms {
     public static float sumOfSquares(MemoryView<MemorySegment> x, long xOffset, int size) {
         Raw xv = Raw.f32(x, "x");
         long xBase = xv.vbase() + xOffset * Float.BYTES;
-        return USE_VECTOR_API
-                ? sumOfSquaresVec(xv.vseg(), xBase, size)
-                : sumOfSquaresScalar(xv.vseg(), xBase, size);
+        float result =
+                USE_VECTOR_API
+                        ? sumOfSquaresVec(xv.vseg(), xBase, size)
+                        : sumOfSquaresScalar(xv.vseg(), xBase, size);
+        Reference.reachabilityFence(x);
+        return result;
     }
 
     /**
@@ -182,6 +192,9 @@ public final class Norms {
                 w.vbase(),
                 size,
                 scale);
+        Reference.reachabilityFence(out);
+        Reference.reachabilityFence(x);
+        Reference.reachabilityFence(weight);
     }
 
     /**
@@ -208,6 +221,8 @@ public final class Norms {
                     o.vbase() + (outOffset + i) * Float.BYTES,
                     readFloat(xv.vseg(), xv.vbase() + (xOffset + i) * Float.BYTES) / rms);
         }
+        Reference.reachabilityFence(out);
+        Reference.reachabilityFence(x);
     }
 
     /**
@@ -271,6 +286,10 @@ public final class Norms {
                                     * readFloat(g.vseg(), gBase + byteOff)
                             + readFloat(b.vseg(), bBase + byteOff));
         }
+        Reference.reachabilityFence(out);
+        Reference.reachabilityFence(x);
+        Reference.reachabilityFence(gamma);
+        Reference.reachabilityFence(beta);
     }
 
     /**
@@ -311,37 +330,44 @@ public final class Norms {
             float eps) {
         Raw xv = Raw.f32(x, "x");
         Raw w = Raw.f32(weight, "weight");
-        Parallel.forLoop(
-                0,
-                positions,
-                p -> {
-                    double mean = 0;
-                    for (int c = 0; c < channels; c++) {
-                        mean +=
-                                readFloat(
-                                        xv.vseg(),
-                                        xv.vbase() + ((long) c * positions + p) * Float.BYTES);
-                    }
-                    mean /= channels;
-                    double variance = 0;
-                    for (int c = 0; c < channels; c++) {
-                        double d =
-                                readFloat(
-                                                xv.vseg(),
-                                                xv.vbase()
-                                                        + ((long) c * positions + p) * Float.BYTES)
-                                        - mean;
-                        variance += d * d;
-                    }
-                    float inv = (float) (1.0 / Math.sqrt(variance / channels + eps));
-                    for (int c = 0; c < channels; c++) {
-                        long at = xv.vbase() + ((long) c * positions + p) * Float.BYTES;
-                        float normalized =
-                                (float) ((readFloat(xv.vseg(), at) - mean) * inv)
-                                        * readFloat(w.vseg(), w.vbase() + (long) c * Float.BYTES);
-                        writeFloat(xv.vseg(), at, Math.max(0f, normalized));
-                    }
-                });
+        try {
+            Parallel.forLoop(
+                    0,
+                    positions,
+                    p -> {
+                        double mean = 0;
+                        for (int c = 0; c < channels; c++) {
+                            mean +=
+                                    readFloat(
+                                            xv.vseg(),
+                                            xv.vbase() + ((long) c * positions + p) * Float.BYTES);
+                        }
+                        mean /= channels;
+                        double variance = 0;
+                        for (int c = 0; c < channels; c++) {
+                            double d =
+                                    readFloat(
+                                                    xv.vseg(),
+                                                    xv.vbase()
+                                                            + ((long) c * positions + p)
+                                                                    * Float.BYTES)
+                                            - mean;
+                            variance += d * d;
+                        }
+                        float inv = (float) (1.0 / Math.sqrt(variance / channels + eps));
+                        for (int c = 0; c < channels; c++) {
+                            long at = xv.vbase() + ((long) c * positions + p) * Float.BYTES;
+                            float normalized =
+                                    (float) ((readFloat(xv.vseg(), at) - mean) * inv)
+                                            * readFloat(
+                                                    w.vseg(), w.vbase() + (long) c * Float.BYTES);
+                            writeFloat(xv.vseg(), at, Math.max(0f, normalized));
+                        }
+                    });
+        } finally {
+            Reference.reachabilityFence(x);
+            Reference.reachabilityFence(weight);
+        }
     }
 
     // === Vector & scalar reduction and apply helpers ===

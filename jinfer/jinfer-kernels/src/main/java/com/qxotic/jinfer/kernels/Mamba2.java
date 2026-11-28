@@ -7,6 +7,7 @@ import com.qxotic.jinfer.Parallel;
 import com.qxotic.jinfer.telemetry.PerformanceCliff;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 
 /** Nemotron-H's diagonal Mamba2 selective scan and gated grouped RMS normalization. */
 public final class Mamba2 {
@@ -28,12 +29,23 @@ public final class Mamba2 {
         Raw cv = Raw.f32(conv, "conv"), zv = Raw.f32(z, "z"), tv = Raw.f32(dt, "dt");
         Raw av = Raw.f32(a, "a"), dv = Raw.f32(d, "d"), sv = Raw.f32(state, "state");
         Raw out = Raw.f32(output, "output");
-        if (VectorMamba2.appliesScan(stateSize)) {
-            VectorMamba2.scan(cv, zv, tv, av, dv, sv, out, rows, inner, heads, groups, stateSize);
-            return;
+        try {
+            if (VectorMamba2.appliesScan(stateSize)) {
+                VectorMamba2.scan(
+                        cv, zv, tv, av, dv, sv, out, rows, inner, heads, groups, stateSize);
+                return;
+            }
+            if (geometryUncovered(stateSize)) PerformanceCliff.MAMBA2_SCALAR.report();
+            scanScalar(cv, zv, tv, av, dv, sv, out, rows, inner, heads, groups, stateSize);
+        } finally {
+            Reference.reachabilityFence(conv);
+            Reference.reachabilityFence(z);
+            Reference.reachabilityFence(dt);
+            Reference.reachabilityFence(a);
+            Reference.reachabilityFence(d);
+            Reference.reachabilityFence(state);
+            Reference.reachabilityFence(output);
         }
-        if (geometryUncovered(stateSize)) PerformanceCliff.MAMBA2_SCALAR.report();
-        scanScalar(cv, zv, tv, av, dv, sv, out, rows, inner, heads, groups, stateSize);
     }
 
     /**
@@ -99,11 +111,17 @@ public final class Mamba2 {
             float eps) {
         Raw in = Raw.f32(input, "input"), w = Raw.f32(weight, "weight");
         Raw out = Raw.f32(output, "output");
-        if (VectorMamba2.appliesGroupedRmsNorm(inner / groups)) {
-            VectorMamba2.groupedRmsNorm(in, w, out, rows, inner, groups, eps);
-            return;
+        try {
+            if (VectorMamba2.appliesGroupedRmsNorm(inner / groups)) {
+                VectorMamba2.groupedRmsNorm(in, w, out, rows, inner, groups, eps);
+                return;
+            }
+            groupedRmsNormScalar(in, w, out, rows, inner, groups, eps);
+        } finally {
+            Reference.reachabilityFence(input);
+            Reference.reachabilityFence(weight);
+            Reference.reachabilityFence(output);
         }
-        groupedRmsNormScalar(in, w, out, rows, inner, groups, eps);
     }
 
     /** Scalar oracle and fallback for grouped RMS normalization. */

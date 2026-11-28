@@ -6,6 +6,7 @@ import static com.qxotic.jinfer.Segments.writeFloat;
 import com.qxotic.jinfer.Parallel;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 import java.util.Arrays;
 
 /**
@@ -142,6 +143,8 @@ public final class Moe {
                 counts[best]++;
             }
         }
+        Reference.reachabilityFence(selection);
+        Reference.reachabilityFence(weights);
     }
 
     /**
@@ -187,6 +190,8 @@ public final class Moe {
                 counts[best]++;
             }
         }
+        Reference.reachabilityFence(selection);
+        Reference.reachabilityFence(weights);
     }
 
     private static int firstUnpicked(int[] rowTopE, int rowBase, int picked, int experts) {
@@ -308,5 +313,6 @@ public final class Moe {
                                                 scaleRaw.vbase() + (long) e * Float.BYTES);
             }
         }
+        Reference.reachabilityFence(expertScale);
     }
 }

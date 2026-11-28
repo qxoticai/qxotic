@@ -17,6 +17,7 @@ import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.ref.Reference;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import jdk.incubator.vector.FloatVector;
@@ -31,13 +32,6 @@ import jdk.incubator.vector.VectorOperators;
 public final class FlashAttention {
 
     private static final ByteOrder LE = ByteOrder.LITTLE_ENDIAN;
-
-    /**
-     * True when AOT-compiled into a native image (property is set during the image build; this
-     * class initializes at build time there, so the flag folds to a constant either way).
-     */
-    static final boolean IN_NATIVE_IMAGE =
-            System.getProperty("org.graalvm.nativeimage.imagecode") != null;
 
     /** Q/K tile sizes for block-tiled prefill (cache-friendly inner loops). */
     static final int Br = 64;
@@ -63,18 +57,12 @@ public final class FlashAttention {
     record Src(Raw raw, boolean f16) {}
 
     private static Src src(MemoryView<MemorySegment> view, String name) {
-        Views.requireContiguous(view, name);
         DataType dt = view.dataType();
         if (dt != DataType.FP32 && dt != DataType.FP16) {
             throw new IllegalArgumentException(
                     name + ": expected FP32 or FP16 but was " + dt.name());
         }
-        MemorySegment segment = view.memory().base();
-        return new Src(
-                new Raw(
-                        Segments.vectorSegment(segment),
-                        Segments.vectorBase(segment) + view.byteOffset()),
-                dt == DataType.FP16);
+        return new Src(Raw.of(view, dt, name), dt == DataType.FP16);
     }
 
     /** Scalar element read of a source (the old virtual {@code getFloat}). */
@@ -115,17 +103,21 @@ public final class FlashAttention {
     }
 
     /**
-     * One {@link Buffers} per slot of the shared pool, made on first use. Indexed by the region's
-     * slot, not by thread: bounded by the thread budget, and never rooted in a worker thread.
-     * Process-wide and sized to the largest head seen, deliberately: a per-state scratch would need
-     * the prefill API to carry it through 15 model call sites, worth it only once a process cycles
-     * models with different head sizes.
+     * Run-time-initialized per-slot scratch holder. Kept separate from {@link FlashAttention} so
+     * the outer class stays build-time-initialized in native images (constants and
+     * {@code @NeverInline} tiles fold cleanly) while {@code BUFFERS} sizes by the running host's
+     * thread budget.
      */
-    private static final Buffers[] BUFFERS = new Buffers[Parallel.threads()];
+    static final class SlotBuffers {
+        private SlotBuffers() {}
+
+        static final Buffers[] BUFFERS = new Buffers[Parallel.threads()];
+        static final ThreadLocal<float[]> SOFTMAX_ROW = ThreadLocal.withInitial(() -> new float[0]);
+    }
 
     static Buffers buffers(int slot) {
-        Buffers b = BUFFERS[slot];
-        if (b == null) BUFFERS[slot] = b = new Buffers(); // one writer per slot at a time
+        Buffers b = SlotBuffers.BUFFERS[slot];
+        if (b == null) SlotBuffers.BUFFERS[slot] = b = new Buffers(); // one writer per slot
         return b;
     }
 
@@ -183,10 +175,6 @@ public final class FlashAttention {
     // (measured 9ns vs 0.19ns per element). A memory-in, memory-out @NeverInline helper would be
     // the other correct shape.
 
-    /** A thread's row of scores on the heap, where the vector exp runs. */
-    private static final ThreadLocal<float[]> SOFTMAX_ROW =
-            ThreadLocal.withInitial(() -> new float[0]);
-
     /**
      * Softmax of each row of a score matrix, in place: {@code rows} rows of {@code columns} F32
      * scores from the view's start, each first multiplied by {@code scale}. For attention computed
@@ -195,13 +183,15 @@ public final class FlashAttention {
      */
     public static void softmaxRows(
             MemoryView<MemorySegment> scores, int rows, int columns, float scale) {
+        Views.requireDense(scores, DataType.FP32, "scores");
+        Views.checkAlive(scores, "scores");
         MemorySegment segment = scores.memory().base();
         long at = scores.byteOffset();
         Parallel.forLoop(
                 rows,
                 row -> {
-                    float[] s = SOFTMAX_ROW.get();
-                    if (s.length < columns) SOFTMAX_ROW.set(s = new float[columns]);
+                    float[] s = SlotBuffers.SOFTMAX_ROW.get();
+                    if (s.length < columns) SlotBuffers.SOFTMAX_ROW.set(s = new float[columns]);
                     long from = at + (long) row * columns * Float.BYTES;
                     MemorySegment.copy(segment, FLOAT_LE, from, s, 0, columns);
                     for (int j = 0; j < columns; j++) s[j] *= scale;
@@ -439,7 +429,7 @@ public final class FlashAttention {
         // expands fine in isolation). Routing the converted vector through a tiny L1-hot scratch
         // array splits the dataflow into two independently-expandable components. JVM JIT expands
         // the fused form fine, so this detour is image-only.
-        float[] conv = IN_NATIVE_IMAGE ? new float[len] : null;
+        float[] conv = Segments.IN_NATIVE_IMAGE ? new float[len] : null;
         for (int d = 0; d < bound; d += len) {
             FloatVector o0 = loadF32(out, ob0 + d),
                     o1 = loadF32(out, ob1 + d),
@@ -448,7 +438,7 @@ public final class FlashAttention {
             for (int k = 0; k < nKeys; k++) {
                 int col = runStart + k;
                 FloatVector v;
-                if (IN_NATIVE_IMAGE) {
+                if (Segments.IN_NATIVE_IMAGE) {
                     loadF16(value, kvOff[col] + d).intoArray(conv, 0);
                     v = FloatVector.fromArray(sp, conv, 0);
                 } else {
@@ -1016,179 +1006,194 @@ public final class FlashAttention {
         boolean vec = Segments.USE_VECTOR_API; // qkTile/pvTile handle both F32 and F16 caches
         int nQBlocks = (seqLen + Br - 1) / Br;
 
-        Parallel.shared()
-                .run( // one (head, query block) tile per job: big and uneven, balanced one by one
-                        nHeads * nQBlocks,
-                        (idx, slot) -> {
-                            int h = idx / nQBlocks;
-                            int qStart = (idx % nQBlocks) * Br;
-                            Buffers buf = buffers(slot);
-                            float[] S = buf.s;
-                            float[] M = buf.m;
-                            double[] L = buf.l;
-                            int[] kvOff = buf.kvOff;
-                            int hHead = h * headSize;
-                            int kvHeadOffset = (h / kvMul) * headSize;
+        try {
+            Parallel.shared()
+                    .run( // one (head, query block) tile per job: big and uneven, balanced one by
+                            // one
+                            nHeads * nQBlocks,
+                            (idx, slot) -> {
+                                int h = idx / nQBlocks;
+                                int qStart = (idx % nQBlocks) * Br;
+                                Buffers buf = buffers(slot);
+                                float[] S = buf.s;
+                                float[] M = buf.m;
+                                double[] L = buf.l;
+                                int[] kvOff = buf.kvOff;
+                                int hHead = h * headSize;
+                                int kvHeadOffset = (h / kvMul) * headSize;
 
-                            int qEnd = Math.min(seqLen, qStart + Br);
-                            int BrRows = qEnd - qStart;
-                            for (int i = 0; i < BrRows; i++) {
-                                M[i] = Float.NEGATIVE_INFINITY;
-                                L[i] = 0.0;
-                                fillF32(
-                                        outRaw,
-                                        (long) (qStart + i) * queryDim + hHead,
-                                        headSize,
-                                        0f);
-                            }
-
-                            int blockMaxQ = startPos + qEnd - 1;
-                            for (int kvStart = 0; kvStart <= blockMaxQ; kvStart += Bc) {
-                                int kvEnd = Math.min(seqLen + startPos, kvStart + Bc);
-                                int BcRows = kvEnd - kvStart;
-                                if (BcRows <= 0) continue;
-                                for (int j = 0; j < BcRows; j++) {
-                                    kvOff[j] = (kvStart + j) * kvDim + kvHeadOffset;
-                                }
-                                // an F16 cache decodes to F32 scratch ONCE per block, exactly like
-                                // the
-                                // split prefill: 16x fewer conversions than the direct-F16 tiles
-                                // (once
-                                // per block instead of once per QT-group), and the F32 tiles unlock
-                                // the
-                                // unrolled qkTile64/Wide specializations. Bit-identical either way
-                                // - the
-                                // decoder is the same converter the direct tiles use.
-                                Src blockK = ck;
-                                Src blockV = cv;
-                                if (ck.f16()) {
-                                    Raw kd = buf.kDec(Bc * headSize);
-                                    Raw vd = buf.vDec(Bc * headSize);
-                                    decodeF16Run(ck, kvOff, BcRows, headSize, kd);
-                                    decodeF16Run(cv, kvOff, BcRows, headSize, vd);
-                                    for (int j = 0; j < BcRows; j++) kvOff[j] = j * headSize;
-                                    blockK = new Src(kd, false);
-                                    blockV = new Src(vd, false);
+                                int qEnd = Math.min(seqLen, qStart + Br);
+                                int BrRows = qEnd - qStart;
+                                for (int i = 0; i < BrRows; i++) {
+                                    M[i] = Float.NEGATIVE_INFINITY;
+                                    L[i] = 0.0;
+                                    fillF32(
+                                            outRaw,
+                                            (long) (qStart + i) * queryDim + hHead,
+                                            headSize,
+                                            0f);
                                 }
 
-                                for (int i0 = 0; i0 < BrRows; i0 += QT) {
-                                    int qr = Math.min(QT, BrRows - i0);
-                                    int qBase = (qStart + i0) * queryDim + hHead;
-                                    if (vec && qr == QT) {
-                                        qkTile(
-                                                qRaw,
-                                                qBase,
-                                                queryDim,
-                                                blockK,
-                                                kvOff,
-                                                0,
-                                                BcRows,
-                                                headSize,
-                                                scale,
-                                                S,
-                                                i0 * BcRows,
-                                                BcRows);
-                                    } else {
-                                        for (int t = 0; t < qr; t++) {
-                                            int qOffset = (qStart + i0 + t) * queryDim + hHead;
-                                            if (vec && !blockK.f16()) {
-                                                // tile-order math: chunk shape must not leak into
-                                                // scores
-                                                qkRowF32(
-                                                        qRaw,
-                                                        qOffset,
-                                                        blockK.raw(),
-                                                        kvOff,
-                                                        0,
-                                                        BcRows,
-                                                        headSize,
-                                                        scale,
-                                                        S,
-                                                        (i0 + t) * BcRows);
-                                                continue;
+                                int blockMaxQ = startPos + qEnd - 1;
+                                for (int kvStart = 0; kvStart <= blockMaxQ; kvStart += Bc) {
+                                    int kvEnd = Math.min(seqLen + startPos, kvStart + Bc);
+                                    int BcRows = kvEnd - kvStart;
+                                    if (BcRows <= 0) continue;
+                                    for (int j = 0; j < BcRows; j++) {
+                                        kvOff[j] = (kvStart + j) * kvDim + kvHeadOffset;
+                                    }
+                                    // an F16 cache decodes to F32 scratch ONCE per block, exactly
+                                    // like
+                                    // the
+                                    // split prefill: 16x fewer conversions than the direct-F16
+                                    // tiles
+                                    // (once
+                                    // per block instead of once per QT-group), and the F32 tiles
+                                    // unlock
+                                    // the
+                                    // unrolled qkTile64/Wide specializations. Bit-identical either
+                                    // way
+                                    // - the
+                                    // decoder is the same converter the direct tiles use.
+                                    Src blockK = ck;
+                                    Src blockV = cv;
+                                    if (ck.f16()) {
+                                        Raw kd = buf.kDec(Bc * headSize);
+                                        Raw vd = buf.vDec(Bc * headSize);
+                                        decodeF16Run(ck, kvOff, BcRows, headSize, kd);
+                                        decodeF16Run(cv, kvOff, BcRows, headSize, vd);
+                                        for (int j = 0; j < BcRows; j++) kvOff[j] = j * headSize;
+                                        blockK = new Src(kd, false);
+                                        blockV = new Src(vd, false);
+                                    }
+
+                                    for (int i0 = 0; i0 < BrRows; i0 += QT) {
+                                        int qr = Math.min(QT, BrRows - i0);
+                                        int qBase = (qStart + i0) * queryDim + hHead;
+                                        if (vec && qr == QT) {
+                                            qkTile(
+                                                    qRaw,
+                                                    qBase,
+                                                    queryDim,
+                                                    blockK,
+                                                    kvOff,
+                                                    0,
+                                                    BcRows,
+                                                    headSize,
+                                                    scale,
+                                                    S,
+                                                    i0 * BcRows,
+                                                    BcRows);
+                                        } else {
+                                            for (int t = 0; t < qr; t++) {
+                                                int qOffset = (qStart + i0 + t) * queryDim + hHead;
+                                                if (vec && !blockK.f16()) {
+                                                    // tile-order math: chunk shape must not leak
+                                                    // into
+                                                    // scores
+                                                    qkRowF32(
+                                                            qRaw,
+                                                            qOffset,
+                                                            blockK.raw(),
+                                                            kvOff,
+                                                            0,
+                                                            BcRows,
+                                                            headSize,
+                                                            scale,
+                                                            S,
+                                                            (i0 + t) * BcRows);
+                                                    continue;
+                                                }
+                                                for (int j = 0; j < BcRows; j++) {
+                                                    S[(i0 + t) * BcRows + j] =
+                                                            dotQK(
+                                                                            qRaw, qOffset, blockK,
+                                                                            kvOff[j], headSize)
+                                                                    * scale;
+                                                }
                                             }
-                                            for (int j = 0; j < BcRows; j++) {
-                                                S[(i0 + t) * BcRows + j] =
-                                                        dotQK(
-                                                                        qRaw, qOffset, blockK,
-                                                                        kvOff[j], headSize)
-                                                                * scale;
+                                        }
+                                    }
+
+                                    for (int i = 0; i < BrRows; i++) {
+                                        int globalQ = qStart + i + startPos;
+                                        int rowBase = i * BcRows;
+                                        // causal masking is a SUFFIX of the row (columns past
+                                        // globalQ):
+                                        // zeroing it directly replaces the -inf pass, and every
+                                        // live
+                                        // score
+                                        // stays finite - which is what lets the exp pass vectorize
+                                        int live = Math.min(BcRows, globalQ - kvStart + 1);
+                                        if (live <= 0) {
+                                            Arrays.fill(S, rowBase, rowBase + BcRows, 0f);
+                                            continue;
+                                        }
+                                        Arrays.fill(S, rowBase + live, rowBase + BcRows, 0f);
+                                        float blockMax = rowMax(S, rowBase, live);
+                                        float rowM = M[i];
+                                        double rowL = L[i];
+                                        float newMax = Math.max(rowM, blockMax);
+                                        if (newMax > rowM) {
+                                            float rst = FastMath.expNeg(rowM - newMax);
+                                            normalize(
+                                                    outRaw,
+                                                    (qStart + i) * queryDim + hHead,
+                                                    headSize,
+                                                    rst);
+                                            rowL *= rst;
+                                            rowM = newMax;
+                                        }
+                                        M[i] = rowM;
+                                        L[i] = rowL + expRowInPlace(S, rowBase, live, rowM);
+                                    }
+
+                                    for (int i0 = 0; i0 < BrRows; i0 += QT) {
+                                        int qr = Math.min(QT, BrRows - i0);
+                                        int oBase = (qStart + i0) * queryDim + hHead;
+                                        if (vec && qr == QT) {
+                                            pvTile(
+                                                    outRaw,
+                                                    oBase,
+                                                    queryDim,
+                                                    blockV,
+                                                    kvOff,
+                                                    0,
+                                                    BcRows,
+                                                    headSize,
+                                                    S,
+                                                    i0 * BcRows,
+                                                    BcRows);
+                                        } else {
+                                            for (int t = 0; t < qr; t++) {
+                                                int oOffset = (qStart + i0 + t) * queryDim + hHead;
+                                                int rowBase = (i0 + t) * BcRows;
+                                                for (int j = 0; j < BcRows; j++) {
+                                                    float p = S[rowBase + j];
+                                                    if (p != 0f)
+                                                        accumulate(
+                                                                outRaw, oOffset, blockV, kvOff[j],
+                                                                headSize, p);
+                                                }
                                             }
                                         }
                                     }
                                 }
 
                                 for (int i = 0; i < BrRows; i++) {
-                                    int globalQ = qStart + i + startPos;
-                                    int rowBase = i * BcRows;
-                                    // causal masking is a SUFFIX of the row (columns past globalQ):
-                                    // zeroing it directly replaces the -inf pass, and every live
-                                    // score
-                                    // stays finite - which is what lets the exp pass vectorize
-                                    int live = Math.min(BcRows, globalQ - kvStart + 1);
-                                    if (live <= 0) {
-                                        Arrays.fill(S, rowBase, rowBase + BcRows, 0f);
-                                        continue;
-                                    }
-                                    Arrays.fill(S, rowBase + live, rowBase + BcRows, 0f);
-                                    float blockMax = rowMax(S, rowBase, live);
-                                    float rowM = M[i];
-                                    double rowL = L[i];
-                                    float newMax = Math.max(rowM, blockMax);
-                                    if (newMax > rowM) {
-                                        float rst = FastMath.expNeg(rowM - newMax);
-                                        normalize(
-                                                outRaw,
-                                                (qStart + i) * queryDim + hHead,
-                                                headSize,
-                                                rst);
-                                        rowL *= rst;
-                                        rowM = newMax;
-                                    }
-                                    M[i] = rowM;
-                                    L[i] = rowL + expRowInPlace(S, rowBase, live, rowM);
+                                    normalize(
+                                            outRaw,
+                                            (qStart + i) * queryDim + hHead,
+                                            headSize,
+                                            (float) (1.0 / L[i]));
                                 }
-
-                                for (int i0 = 0; i0 < BrRows; i0 += QT) {
-                                    int qr = Math.min(QT, BrRows - i0);
-                                    int oBase = (qStart + i0) * queryDim + hHead;
-                                    if (vec && qr == QT) {
-                                        pvTile(
-                                                outRaw,
-                                                oBase,
-                                                queryDim,
-                                                blockV,
-                                                kvOff,
-                                                0,
-                                                BcRows,
-                                                headSize,
-                                                S,
-                                                i0 * BcRows,
-                                                BcRows);
-                                    } else {
-                                        for (int t = 0; t < qr; t++) {
-                                            int oOffset = (qStart + i0 + t) * queryDim + hHead;
-                                            int rowBase = (i0 + t) * BcRows;
-                                            for (int j = 0; j < BcRows; j++) {
-                                                float p = S[rowBase + j];
-                                                if (p != 0f)
-                                                    accumulate(
-                                                            outRaw, oOffset, blockV, kvOff[j],
-                                                            headSize, p);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            for (int i = 0; i < BrRows; i++) {
-                                normalize(
-                                        outRaw,
-                                        (qStart + i) * queryDim + hHead,
-                                        headSize,
-                                        (float) (1.0 / L[i]));
-                            }
-                        });
+                            });
+        } finally {
+            Reference.reachabilityFence(q);
+            Reference.reachabilityFence(out);
+            Reference.reachabilityFence(cK);
+            Reference.reachabilityFence(cV);
+        }
     }
 
     /**
@@ -1359,262 +1364,289 @@ public final class FlashAttention {
         int attStart = window > 0 ? Math.max(0, startPos - window + 1) : 0;
         int nQBlocks = (seqLen + Br - 1) / Br;
 
-        Parallel.shared()
-                .run( // one (head, query block) tile per job: big and uneven, balanced one by one
-                        nHeads * nQBlocks,
-                        (idx, slot) -> {
-                            int h = idx / nQBlocks;
-                            int qStart = (idx % nQBlocks) * Br;
-                            Buffers buffers = buffers(slot);
-                            float[] S = buffers.s;
-                            float[] M = buffers.m;
-                            double[] L = buffers.l;
-                            int[] kvOff = buffers.kvOff;
-                            int hHead = h * headSize;
-                            int kvHeadOffset = (h / kvMul) * headSize;
+        try {
+            Parallel.shared()
+                    .run( // one (head, query block) tile per job: big and uneven, balanced one by
+                            // one
+                            nHeads * nQBlocks,
+                            (idx, slot) -> {
+                                int h = idx / nQBlocks;
+                                int qStart = (idx % nQBlocks) * Br;
+                                Buffers buffers = buffers(slot);
+                                float[] S = buffers.s;
+                                float[] M = buffers.m;
+                                double[] L = buffers.l;
+                                int[] kvOff = buffers.kvOff;
+                                int hHead = h * headSize;
+                                int kvHeadOffset = (h / kvMul) * headSize;
 
-                            int qEnd = Math.min(seqLen, qStart + Br);
-                            int BrRows = qEnd - qStart;
-                            for (int i = 0; i < BrRows; i++) {
-                                M[i] = Float.NEGATIVE_INFINITY;
-                                L[i] = 0.0;
-                                fillF32(
-                                        outRaw,
-                                        (long) (qStart + i) * queryStride + hHead,
-                                        headSize,
-                                        0f);
-                            }
-
-                            int blockMaxQ =
-                                    bidir
-                                            ? startPos + seqLen - 1
-                                            : startPos + qEnd
-                                                    - 1; // bidir: every query sees all keys
-                            // a window leaves the key blocks wholly before this query block's first
-                            // row unseen: skipped, on the same block boundaries, they add exactly
-                            // the zeros they scored (a batch far longer than the window is
-                            // otherwise quadratic in its length)
-                            int firstKv = attStart;
-                            if (window > 0) {
-                                int lowest = Math.max(attStart, startPos + qStart - window + 1);
-                                firstKv = attStart + (lowest - attStart) / Bc * Bc;
-                            }
-                            for (int kvStart = firstKv; kvStart <= blockMaxQ; kvStart += Bc) {
-                                int kvEnd = Math.min(seqLen + startPos, kvStart + Bc);
-                                int BcRows = kvEnd - kvStart;
-                                if (BcRows <= 0) continue;
-
-                                // cache keys (stride kvDim, ring-addressed) come first, then this
-                                // chunk's
-                                // batch keys (stride batchKvStride)
-                                int cacheCount = Math.max(0, Math.min(BcRows, startPos - kvStart));
-                                for (int j = 0; j < BcRows; j++) {
-                                    int kvPos = kvStart + j;
-                                    kvOff[j] =
-                                            kvPos < startPos
-                                                    ? (ringMask != 0 ? (kvPos & ringMask) : kvPos)
-                                                                    * kvDim
-                                                            + kvHeadOffset
-                                                    : (kvPos - startPos) * batchKvStride
-                                                            + kvHeadOffset;
-                                }
-                                Src cacheK = ck;
-                                Src cacheV = cv;
-                                if (cacheCount > 0 && ck.f16()) {
-                                    Raw kd = buffers.kDec(Bc * headSize);
-                                    Raw vd = buffers.vDec(Bc * headSize);
-                                    decodeF16Run(ck, kvOff, cacheCount, headSize, kd);
-                                    decodeF16Run(cv, kvOff, cacheCount, headSize, vd);
-                                    for (int j = 0; j < cacheCount; j++) kvOff[j] = j * headSize;
-                                    cacheK = new Src(kd, false);
-                                    cacheV = new Src(vd, false);
+                                int qEnd = Math.min(seqLen, qStart + Br);
+                                int BrRows = qEnd - qStart;
+                                for (int i = 0; i < BrRows; i++) {
+                                    M[i] = Float.NEGATIVE_INFINITY;
+                                    L[i] = 0.0;
+                                    fillF32(
+                                            outRaw,
+                                            (long) (qStart + i) * queryStride + hHead,
+                                            headSize,
+                                            0f);
                                 }
 
-                                for (int i0 = 0; i0 < BrRows; i0 += QT) {
-                                    int qr = Math.min(QT, BrRows - i0);
-                                    int qBase = (qStart + i0) * queryStride + hHead;
-                                    if (vec && qr == QT) {
-                                        if (cacheCount > 0)
-                                            qkTile(
-                                                    qRaw,
-                                                    qBase,
-                                                    queryStride,
-                                                    cacheK,
-                                                    kvOff,
-                                                    0,
-                                                    cacheCount,
+                                int blockMaxQ =
+                                        bidir
+                                                ? startPos + seqLen - 1
+                                                : startPos + qEnd
+                                                        - 1; // bidir: every query sees all keys
+                                // a window leaves the key blocks wholly before this query block's
+                                // first
+                                // row unseen: skipped, on the same block boundaries, they add
+                                // exactly
+                                // the zeros they scored (a batch far longer than the window is
+                                // otherwise quadratic in its length)
+                                int firstKv = attStart;
+                                if (window > 0) {
+                                    int lowest = Math.max(attStart, startPos + qStart - window + 1);
+                                    firstKv = attStart + (lowest - attStart) / Bc * Bc;
+                                }
+                                for (int kvStart = firstKv; kvStart <= blockMaxQ; kvStart += Bc) {
+                                    int kvEnd = Math.min(seqLen + startPos, kvStart + Bc);
+                                    int BcRows = kvEnd - kvStart;
+                                    if (BcRows <= 0) continue;
+
+                                    // cache keys (stride kvDim, ring-addressed) come first, then
+                                    // this
+                                    // chunk's
+                                    // batch keys (stride batchKvStride)
+                                    int cacheCount =
+                                            Math.max(0, Math.min(BcRows, startPos - kvStart));
+                                    for (int j = 0; j < BcRows; j++) {
+                                        int kvPos = kvStart + j;
+                                        kvOff[j] =
+                                                kvPos < startPos
+                                                        ? (ringMask != 0
+                                                                                ? (kvPos & ringMask)
+                                                                                : kvPos)
+                                                                        * kvDim
+                                                                + kvHeadOffset
+                                                        : (kvPos - startPos) * batchKvStride
+                                                                + kvHeadOffset;
+                                    }
+                                    Src cacheK = ck;
+                                    Src cacheV = cv;
+                                    if (cacheCount > 0 && ck.f16()) {
+                                        Raw kd = buffers.kDec(Bc * headSize);
+                                        Raw vd = buffers.vDec(Bc * headSize);
+                                        decodeF16Run(ck, kvOff, cacheCount, headSize, kd);
+                                        decodeF16Run(cv, kvOff, cacheCount, headSize, vd);
+                                        for (int j = 0; j < cacheCount; j++)
+                                            kvOff[j] = j * headSize;
+                                        cacheK = new Src(kd, false);
+                                        cacheV = new Src(vd, false);
+                                    }
+
+                                    for (int i0 = 0; i0 < BrRows; i0 += QT) {
+                                        int qr = Math.min(QT, BrRows - i0);
+                                        int qBase = (qStart + i0) * queryStride + hHead;
+                                        if (vec && qr == QT) {
+                                            if (cacheCount > 0)
+                                                qkTile(
+                                                        qRaw,
+                                                        qBase,
+                                                        queryStride,
+                                                        cacheK,
+                                                        kvOff,
+                                                        0,
+                                                        cacheCount,
+                                                        headSize,
+                                                        scale,
+                                                        S,
+                                                        i0 * BcRows,
+                                                        BcRows);
+                                            if (cacheCount < BcRows)
+                                                qkTile(
+                                                        qRaw,
+                                                        qBase,
+                                                        queryStride,
+                                                        bk,
+                                                        kvOff,
+                                                        cacheCount,
+                                                        BcRows - cacheCount,
+                                                        headSize,
+                                                        scale,
+                                                        S,
+                                                        i0 * BcRows,
+                                                        BcRows);
+                                        } else {
+                                            for (int t = 0; t < qr; t++) {
+                                                int qOffset =
+                                                        (qStart + i0 + t) * queryStride + hHead;
+                                                // deliberately NOT qkRowF32: this path's models
+                                                // (lfm2,
+                                                // gptoss, llama chunked) hold their behavior gates
+                                                // against
+                                                // the historical dot fallback - swapping it flipped
+                                                // LFM2.5's
+                                                // borderline multi-turn tool loop. The causal path
+                                                // DOES
+                                                // use
+                                                // qkRowF32 (its byte gate demands tile-consistent
+                                                // rows);
+                                                // aligning this one belongs to the chunk-shape
+                                                // golden
+                                                // item.
+                                                for (int j = 0; j < BcRows; j++) {
+                                                    S[(i0 + t) * BcRows + j] =
+                                                            dotQK(
+                                                                            qRaw,
+                                                                            qOffset,
+                                                                            j < cacheCount
+                                                                                    ? cacheK
+                                                                                    : bk,
+                                                                            kvOff[j],
+                                                                            headSize)
+                                                                    * scale;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    for (int i = 0; i < BrRows; i++) {
+                                        int globalQ = qStart + i + startPos;
+                                        int qAttStart =
+                                                window > 0 ? Math.max(0, globalQ - window + 1) : 0;
+                                        int rowBase = i * BcRows;
+                                        // masking is a PREFIX (window) plus a SUFFIX (causal) of
+                                        // the
+                                        // row:
+                                        // zeroing them directly keeps every live score finite,
+                                        // which is
+                                        // what
+                                        // lets the exp pass vectorize (see expRowInPlace)
+                                        int lo = Math.min(BcRows, Math.max(0, qAttStart - kvStart));
+                                        int hi =
+                                                bidir
+                                                        ? BcRows
+                                                        : Math.min(BcRows, globalQ - kvStart + 1);
+                                        if (hi <= lo) {
+                                            Arrays.fill(S, rowBase, rowBase + BcRows, 0f);
+                                            continue;
+                                        }
+                                        Arrays.fill(S, rowBase, rowBase + lo, 0f);
+                                        Arrays.fill(S, rowBase + hi, rowBase + BcRows, 0f);
+                                        float blockMax = rowMax(S, rowBase + lo, hi - lo);
+                                        float rowM = M[i];
+                                        double rowL = L[i];
+                                        float newMax = Math.max(rowM, blockMax);
+                                        if (newMax > rowM) {
+                                            float rst = FastMath.expNeg(rowM - newMax);
+                                            normalize(
+                                                    outRaw,
+                                                    (qStart + i) * queryStride + hHead,
                                                     headSize,
-                                                    scale,
-                                                    S,
-                                                    i0 * BcRows,
-                                                    BcRows);
-                                        if (cacheCount < BcRows)
-                                            qkTile(
-                                                    qRaw,
-                                                    qBase,
-                                                    queryStride,
-                                                    bk,
-                                                    kvOff,
-                                                    cacheCount,
-                                                    BcRows - cacheCount,
-                                                    headSize,
-                                                    scale,
-                                                    S,
-                                                    i0 * BcRows,
-                                                    BcRows);
-                                    } else {
-                                        for (int t = 0; t < qr; t++) {
-                                            int qOffset = (qStart + i0 + t) * queryStride + hHead;
-                                            // deliberately NOT qkRowF32: this path's models (lfm2,
-                                            // gptoss, llama chunked) hold their behavior gates
-                                            // against
-                                            // the historical dot fallback - swapping it flipped
-                                            // LFM2.5's
-                                            // borderline multi-turn tool loop. The causal path DOES
-                                            // use
-                                            // qkRowF32 (its byte gate demands tile-consistent
-                                            // rows);
-                                            // aligning this one belongs to the chunk-shape golden
-                                            // item.
-                                            for (int j = 0; j < BcRows; j++) {
-                                                S[(i0 + t) * BcRows + j] =
-                                                        dotQK(
-                                                                        qRaw,
-                                                                        qOffset,
-                                                                        j < cacheCount
-                                                                                ? cacheK
-                                                                                : bk,
-                                                                        kvOff[j],
-                                                                        headSize)
-                                                                * scale;
+                                                    rst);
+                                            rowL *= rst;
+                                            rowM = newMax;
+                                        }
+                                        M[i] = rowM;
+                                        L[i] = rowL + expRowInPlace(S, rowBase + lo, hi - lo, rowM);
+                                    }
+
+                                    for (int i0 = 0; i0 < BrRows; i0 += QT) {
+                                        int qr = Math.min(QT, BrRows - i0);
+                                        int oBase = (qStart + i0) * queryStride + hHead;
+                                        if (vec && qr == QT) {
+                                            if (cacheCount > 0)
+                                                pvTile(
+                                                        outRaw,
+                                                        oBase,
+                                                        queryStride,
+                                                        cacheV,
+                                                        kvOff,
+                                                        0,
+                                                        cacheCount,
+                                                        headSize,
+                                                        S,
+                                                        i0 * BcRows,
+                                                        BcRows);
+                                            if (cacheCount < BcRows)
+                                                pvTile(
+                                                        outRaw,
+                                                        oBase,
+                                                        queryStride,
+                                                        bv,
+                                                        kvOff,
+                                                        cacheCount,
+                                                        BcRows - cacheCount,
+                                                        headSize,
+                                                        S,
+                                                        i0 * BcRows,
+                                                        BcRows);
+                                        } else {
+                                            for (int t = 0; t < qr; t++) {
+                                                int oOffset =
+                                                        (qStart + i0 + t) * queryStride + hHead;
+                                                int rowBase = (i0 + t) * BcRows;
+                                                for (int j = 0; j < BcRows; j++) {
+                                                    float p = S[rowBase + j];
+                                                    if (p != 0f)
+                                                        accumulate(
+                                                                outRaw,
+                                                                oOffset,
+                                                                j < cacheCount ? cacheV : bv,
+                                                                kvOff[j],
+                                                                headSize,
+                                                                p);
+                                                }
                                             }
                                         }
                                     }
                                 }
 
-                                for (int i = 0; i < BrRows; i++) {
-                                    int globalQ = qStart + i + startPos;
-                                    int qAttStart =
-                                            window > 0 ? Math.max(0, globalQ - window + 1) : 0;
-                                    int rowBase = i * BcRows;
-                                    // masking is a PREFIX (window) plus a SUFFIX (causal) of the
-                                    // row:
-                                    // zeroing them directly keeps every live score finite, which is
-                                    // what
-                                    // lets the exp pass vectorize (see expRowInPlace)
-                                    int lo = Math.min(BcRows, Math.max(0, qAttStart - kvStart));
-                                    int hi =
-                                            bidir
-                                                    ? BcRows
-                                                    : Math.min(BcRows, globalQ - kvStart + 1);
-                                    if (hi <= lo) {
-                                        Arrays.fill(S, rowBase, rowBase + BcRows, 0f);
-                                        continue;
-                                    }
-                                    Arrays.fill(S, rowBase, rowBase + lo, 0f);
-                                    Arrays.fill(S, rowBase + hi, rowBase + BcRows, 0f);
-                                    float blockMax = rowMax(S, rowBase + lo, hi - lo);
-                                    float rowM = M[i];
-                                    double rowL = L[i];
-                                    float newMax = Math.max(rowM, blockMax);
-                                    if (newMax > rowM) {
-                                        float rst = FastMath.expNeg(rowM - newMax);
+                                if (sinksRaw == null) {
+                                    for (int i = 0; i < BrRows; i++) {
                                         normalize(
                                                 outRaw,
                                                 (qStart + i) * queryStride + hHead,
                                                 headSize,
-                                                rst);
-                                        rowL *= rst;
-                                        rowM = newMax;
+                                                (float) (1.0 / L[i]));
                                     }
-                                    M[i] = rowM;
-                                    L[i] = rowL + expRowInPlace(S, rowBase + lo, hi - lo, rowM);
-                                }
-
-                                for (int i0 = 0; i0 < BrRows; i0 += QT) {
-                                    int qr = Math.min(QT, BrRows - i0);
-                                    int oBase = (qStart + i0) * queryStride + hHead;
-                                    if (vec && qr == QT) {
-                                        if (cacheCount > 0)
-                                            pvTile(
-                                                    outRaw,
-                                                    oBase,
-                                                    queryStride,
-                                                    cacheV,
-                                                    kvOff,
-                                                    0,
-                                                    cacheCount,
-                                                    headSize,
-                                                    S,
-                                                    i0 * BcRows,
-                                                    BcRows);
-                                        if (cacheCount < BcRows)
-                                            pvTile(
-                                                    outRaw,
-                                                    oBase,
-                                                    queryStride,
-                                                    bv,
-                                                    kvOff,
-                                                    cacheCount,
-                                                    BcRows - cacheCount,
-                                                    headSize,
-                                                    S,
-                                                    i0 * BcRows,
-                                                    BcRows);
-                                    } else {
-                                        for (int t = 0; t < qr; t++) {
-                                            int oOffset = (qStart + i0 + t) * queryStride + hHead;
-                                            int rowBase = (i0 + t) * BcRows;
-                                            for (int j = 0; j < BcRows; j++) {
-                                                float p = S[rowBase + j];
-                                                if (p != 0f)
-                                                    accumulate(
-                                                            outRaw,
-                                                            oOffset,
-                                                            j < cacheCount ? cacheV : bv,
-                                                            kvOff[j],
-                                                            headSize,
-                                                            p);
-                                            }
-                                        }
+                                } else {
+                                    // Fold the per-head sink: a virtual key (score=sink, value=0)
+                                    // adds
+                                    // exp(sink-newM) to the
+                                    // denominator only; out_i, currently scaled to running max
+                                    // M[i],
+                                    // rescales
+                                    // by exp(M[i]-newM).
+                                    float sink =
+                                            readFloat(
+                                                    sinksRaw.vseg(),
+                                                    sinksRaw.vbase() + h * Float.BYTES);
+                                    for (int i = 0; i < BrRows; i++) {
+                                        float newM = Math.max(M[i], sink);
+                                        float factor =
+                                                M[i] == Float.NEGATIVE_INFINITY
+                                                        ? 0f
+                                                        : (float) Math.exp(M[i] - newM);
+                                        double Lf = L[i] * factor + Math.exp(sink - newM);
+                                        float inv = Lf == 0.0 ? 0f : (float) (factor / Lf);
+                                        normalize(
+                                                outRaw,
+                                                (qStart + i) * queryStride + hHead,
+                                                headSize,
+                                                inv);
                                     }
                                 }
-                            }
-
-                            if (sinksRaw == null) {
-                                for (int i = 0; i < BrRows; i++) {
-                                    normalize(
-                                            outRaw,
-                                            (qStart + i) * queryStride + hHead,
-                                            headSize,
-                                            (float) (1.0 / L[i]));
-                                }
-                            } else {
-                                // Fold the per-head sink: a virtual key (score=sink, value=0) adds
-                                // exp(sink-newM) to the
-                                // denominator only; out_i, currently scaled to running max M[i],
-                                // rescales
-                                // by exp(M[i]-newM).
-                                float sink =
-                                        readFloat(
-                                                sinksRaw.vseg(),
-                                                sinksRaw.vbase() + h * Float.BYTES);
-                                for (int i = 0; i < BrRows; i++) {
-                                    float newM = Math.max(M[i], sink);
-                                    float factor =
-                                            M[i] == Float.NEGATIVE_INFINITY
-                                                    ? 0f
-                                                    : (float) Math.exp(M[i] - newM);
-                                    double Lf = L[i] * factor + Math.exp(sink - newM);
-                                    float inv = Lf == 0.0 ? 0f : (float) (factor / Lf);
-                                    normalize(
-                                            outRaw,
-                                            (qStart + i) * queryStride + hHead,
-                                            headSize,
-                                            inv);
-                                }
-                            }
-                        });
+                            });
+        } finally {
+            Reference.reachabilityFence(q);
+            Reference.reachabilityFence(out);
+            Reference.reachabilityFence(cK);
+            Reference.reachabilityFence(cV);
+            Reference.reachabilityFence(bK);
+            Reference.reachabilityFence(bV);
+            Reference.reachabilityFence(sinks);
+        }
     }
 
     /**
@@ -1755,95 +1787,110 @@ public final class FlashAttention {
                 Math.max(
                         1,
                         Math.min(RuntimeFlags.THREADS, range / RuntimeFlags.DECODE_BLOCK_SIZE + 1));
-        if (nParts == 1) {
-            rollingDecode(
-                    qRaw, outRaw, ck, cv, bk, bv, nHeads, position, attStart, headSize, kvDim,
-                    kvMul, scale, ringMask, sinksRaw);
-            return;
-        }
-        int blockSize = range / nParts;
-        int totalPartials = nParts * nHeads;
-        scratch.ensure(totalPartials, headSize);
-        Raw pO = scratch.oRaw();
-        float[] pM = scratch.m;
-        double[] pL = scratch.l;
+        try {
+            if (nParts == 1) {
+                rollingDecode(
+                        qRaw, outRaw, ck, cv, bk, bv, nHeads, position, attStart, headSize, kvDim,
+                        kvMul, scale, ringMask, sinksRaw);
+                return;
+            }
+            int blockSize = range / nParts;
+            int totalPartials = nParts * nHeads;
+            scratch.ensure(totalPartials, headSize);
+            Raw pO = scratch.oRaw();
+            float[] pM = scratch.m;
+            double[] pL = scratch.l;
 
-        // Each (partition, head) does an independent online softmax over its key slice into a
-        // partial.
-        Parallel.shared()
-                .run( // one (partition, head) per job
-                        totalPartials,
-                        (task, slot) -> {
-                            int p = task / nHeads, h = task - p * nHeads;
-                            int tStart = attStart + p * blockSize;
-                            int tEnd =
-                                    (p + 1 == nParts)
-                                            ? position + 1
-                                            : attStart + (p + 1) * blockSize;
-                            int kvHeadOffset = (h / kvMul) * headSize;
-                            int qOff = h * headSize;
-                            int oOff = task * headSize;
-                            fillF32(pO, oOff, headSize, 0f);
-                            float m = Float.NEGATIVE_INFINITY;
-                            double l = 0.0;
-                            for (int t = tStart; t < tEnd; t++) {
-                                boolean cur = bk != null && t >= position;
-                                int off =
-                                        cur
-                                                ? kvHeadOffset
-                                                : ((ringMask != 0 ? (t & ringMask) : t) * kvDim
-                                                        + kvHeadOffset);
-                                float score =
-                                        dotQK(qRaw, qOff, cur ? bk : ck, off, headSize) * scale;
-                                if (score > m) {
-                                    float rescale = (float) Math.exp(m - score);
-                                    normalize(pO, oOff, headSize, rescale);
-                                    l *= rescale;
-                                    m = score;
+            // Each (partition, head) does an independent online softmax over its key slice into a
+            // partial.
+            Parallel.shared()
+                    .run( // one (partition, head) per job
+                            totalPartials,
+                            (task, slot) -> {
+                                int p = task / nHeads, h = task - p * nHeads;
+                                int tStart = attStart + p * blockSize;
+                                int tEnd =
+                                        (p + 1 == nParts)
+                                                ? position + 1
+                                                : attStart + (p + 1) * blockSize;
+                                int kvHeadOffset = (h / kvMul) * headSize;
+                                int qOff = h * headSize;
+                                int oOff = task * headSize;
+                                fillF32(pO, oOff, headSize, 0f);
+                                float m = Float.NEGATIVE_INFINITY;
+                                double l = 0.0;
+                                for (int t = tStart; t < tEnd; t++) {
+                                    boolean cur = bk != null && t >= position;
+                                    int off =
+                                            cur
+                                                    ? kvHeadOffset
+                                                    : ((ringMask != 0 ? (t & ringMask) : t) * kvDim
+                                                            + kvHeadOffset);
+                                    float score =
+                                            dotQK(qRaw, qOff, cur ? bk : ck, off, headSize) * scale;
+                                    if (score > m) {
+                                        float rescale = (float) Math.exp(m - score);
+                                        normalize(pO, oOff, headSize, rescale);
+                                        l *= rescale;
+                                        m = score;
+                                    }
+                                    float prob = (float) Math.exp(score - m);
+                                    accumulate(pO, oOff, cur ? bv : cv, off, headSize, prob);
+                                    l += prob;
                                 }
-                                float prob = (float) Math.exp(score - m);
-                                accumulate(pO, oOff, cur ? bv : cv, off, headSize, prob);
-                                l += prob;
-                            }
-                            pM[task] = m;
-                            pL[task] = l;
-                        });
+                                pM[task] = m;
+                                pL[task] = l;
+                            });
 
-        // Merge the partitions' partials per head (two-pass online softmax), folding an optional
-        // sink.
-        Src pOSrc = new Src(pO, false);
-        Parallel.forLoop(
-                0,
-                nHeads,
-                h -> {
-                    int qOff = h * headSize;
-                    float gM = Float.NEGATIVE_INFINITY;
-                    for (int p = 0; p < nParts; p++) gM = Math.max(gM, pM[p * nHeads + h]);
-                    fillF32(outRaw, qOff, headSize, 0f);
-                    double gL = 0.0;
-                    for (int p = 0; p < nParts; p++) {
-                        int task = p * nHeads + h;
-                        float pm = pM[task];
-                        if (pm == Float.NEGATIVE_INFINITY) continue;
-                        float w = (float) Math.exp(pm - gM);
-                        accumulate(outRaw, qOff, pOSrc, task * headSize, headSize, w);
-                        gL += pL[task] * w;
-                    }
-                    if (sinksRaw == null) {
-                        normalize(outRaw, qOff, headSize, gL == 0.0 ? 0f : (float) (1.0 / gL));
-                    } else {
-                        float sink = readFloat(sinksRaw.vseg(), sinksRaw.vbase() + h * Float.BYTES);
-                        float newM = Math.max(gM, sink);
-                        float factor =
-                                gM == Float.NEGATIVE_INFINITY ? 0f : (float) Math.exp(gM - newM);
-                        double denom = gL * factor + Math.exp(sink - newM);
-                        normalize(
-                                outRaw,
-                                qOff,
-                                headSize,
-                                denom == 0.0 ? 0f : (float) (factor / denom));
-                    }
-                });
+            // Merge the partitions' partials per head (two-pass online softmax), folding an
+            // optional
+            // sink.
+            Src pOSrc = new Src(pO, false);
+            Parallel.forLoop(
+                    0,
+                    nHeads,
+                    h -> {
+                        int qOff = h * headSize;
+                        float gM = Float.NEGATIVE_INFINITY;
+                        for (int p = 0; p < nParts; p++) gM = Math.max(gM, pM[p * nHeads + h]);
+                        fillF32(outRaw, qOff, headSize, 0f);
+                        double gL = 0.0;
+                        for (int p = 0; p < nParts; p++) {
+                            int task = p * nHeads + h;
+                            float pm = pM[task];
+                            if (pm == Float.NEGATIVE_INFINITY) continue;
+                            float w = (float) Math.exp(pm - gM);
+                            accumulate(outRaw, qOff, pOSrc, task * headSize, headSize, w);
+                            gL += pL[task] * w;
+                        }
+                        if (sinksRaw == null) {
+                            normalize(outRaw, qOff, headSize, gL == 0.0 ? 0f : (float) (1.0 / gL));
+                        } else {
+                            float sink =
+                                    readFloat(sinksRaw.vseg(), sinksRaw.vbase() + h * Float.BYTES);
+                            float newM = Math.max(gM, sink);
+                            float factor =
+                                    gM == Float.NEGATIVE_INFINITY
+                                            ? 0f
+                                            : (float) Math.exp(gM - newM);
+                            double denom = gL * factor + Math.exp(sink - newM);
+                            normalize(
+                                    outRaw,
+                                    qOff,
+                                    headSize,
+                                    denom == 0.0 ? 0f : (float) (factor / denom));
+                        }
+                    });
+        } finally {
+            Reference.reachabilityFence(q);
+            Reference.reachabilityFence(out);
+            Reference.reachabilityFence(cK);
+            Reference.reachabilityFence(cV);
+            Reference.reachabilityFence(bK);
+            Reference.reachabilityFence(bV);
+            Reference.reachabilityFence(sinks);
+            Reference.reachabilityFence(scratch);
+        }
     }
 
     private FlashAttention() {}

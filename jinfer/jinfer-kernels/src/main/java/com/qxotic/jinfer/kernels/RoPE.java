@@ -5,6 +5,7 @@ import static com.qxotic.jinfer.Segments.writeFloat;
 
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 import java.util.function.IntUnaryOperator;
 
 /**
@@ -205,6 +206,8 @@ public final class RoPE {
                         (float) (Math.sin(row[j]) * amplitude));
             }
         }
+        Reference.reachabilityFence(cos);
+        Reference.reachabilityFence(sin);
     }
 
     // ---- rotate ------------------------------------------------------------
@@ -234,6 +237,9 @@ public final class RoPE {
             writeFloat(qv.vseg(), qv.vbase() + i * Float.BYTES, v0 * cv - v1 * sv);
             writeFloat(qv.vseg(), qv.vbase() + (i + 1) * Float.BYTES, v0 * sv + v1 * cv);
         }
+        Reference.reachabilityFence(q);
+        Reference.reachabilityFence(cos);
+        Reference.reachabilityFence(sin);
     }
 
     /**
@@ -260,6 +266,9 @@ public final class RoPE {
             writeFloat(qv.vseg(), qv.vbase() + i * Float.BYTES, v0 * cv - v1 * sv);
             writeFloat(qv.vseg(), qv.vbase() + (i + lanes) * Float.BYTES, v0 * sv + v1 * cv);
         }
+        Reference.reachabilityFence(q);
+        Reference.reachabilityFence(cos);
+        Reference.reachabilityFence(sin);
     }
 
     /**
@@ -285,5 +294,6 @@ public final class RoPE {
             writeFloat(raw.vseg(), first, a * cosine - b * sine);
             writeFloat(raw.vseg(), second, a * sine + b * cosine);
         }
+        Reference.reachabilityFence(value);
     }
 }

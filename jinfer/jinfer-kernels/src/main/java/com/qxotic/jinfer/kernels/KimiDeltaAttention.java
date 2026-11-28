@@ -8,6 +8,7 @@ import com.oracle.svm.shared.AlwaysInline;
 import com.qxotic.jinfer.Parallel;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 import java.nio.ByteOrder;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.VectorOperators;
@@ -39,22 +40,33 @@ public final class KimiDeltaAttention {
         Raw g = Raw.f32(gate, "gate");
         Raw b = Raw.f32(beta, "beta");
         int inner = heads * headDim;
-        Parallel.forLoop(
-                rows,
-                row -> {
-                    for (int head = 0; head < heads; head++) {
-                        float ah = get(av, head);
-                        set(b, row * heads + head, sigmoid(get(bp, row * heads + head)));
-                        int base = row * inner + head * headDim;
-                        for (int d = 0; d < headDim; d++) {
-                            float value = get(p, base + d) + get(dt, head * headDim + d);
-                            set(
-                                    g,
-                                    base + d,
-                                    safe ? lowerBound * sigmoid(value * ah) : ah * softplus(value));
+        try {
+            Parallel.forLoop(
+                    rows,
+                    row -> {
+                        for (int head = 0; head < heads; head++) {
+                            float ah = get(av, head);
+                            set(b, row * heads + head, sigmoid(get(bp, row * heads + head)));
+                            int base = row * inner + head * headDim;
+                            for (int d = 0; d < headDim; d++) {
+                                float value = get(p, base + d) + get(dt, head * headDim + d);
+                                set(
+                                        g,
+                                        base + d,
+                                        safe
+                                                ? lowerBound * sigmoid(value * ah)
+                                                : ah * softplus(value));
+                            }
                         }
-                    }
-                });
+                    });
+        } finally {
+            Reference.reachabilityFence(projection);
+            Reference.reachabilityFence(betaProjection);
+            Reference.reachabilityFence(dtBias);
+            Reference.reachabilityFence(a);
+            Reference.reachabilityFence(gate);
+            Reference.reachabilityFence(beta);
+        }
     }
 
     private static float softplus(float x) {
@@ -70,23 +82,28 @@ public final class KimiDeltaAttention {
             int headDim,
             float eps) {
         Raw qr = Raw.f32(q, "q"), kr = Raw.f32(k, "k");
-        Parallel.forLoop(
-                rows * heads,
-                vector -> {
-                    int base = vector * headDim;
-                    float qss = 0f, kss = 0f;
-                    for (int d = 0; d < headDim; d++) {
-                        float qv = get(qr, base + d), kv = get(kr, base + d);
-                        qss += qv * qv;
-                        kss += kv * kv;
-                    }
-                    float qi = 1.0f / (float) Math.sqrt(qss + eps);
-                    float ki = 1.0f / (float) Math.sqrt(kss + eps);
-                    for (int d = 0; d < headDim; d++) {
-                        set(qr, base + d, get(qr, base + d) * qi);
-                        set(kr, base + d, get(kr, base + d) * ki);
-                    }
-                });
+        try {
+            Parallel.forLoop(
+                    rows * heads,
+                    vector -> {
+                        int base = vector * headDim;
+                        float qss = 0f, kss = 0f;
+                        for (int d = 0; d < headDim; d++) {
+                            float qv = get(qr, base + d), kv = get(kr, base + d);
+                            qss += qv * qv;
+                            kss += kv * kv;
+                        }
+                        float qi = 1.0f / (float) Math.sqrt(qss + eps);
+                        float ki = 1.0f / (float) Math.sqrt(kss + eps);
+                        for (int d = 0; d < headDim; d++) {
+                            set(qr, base + d, get(qr, base + d) * qi);
+                            set(kr, base + d, get(kr, base + d) * ki);
+                        }
+                    });
+        } finally {
+            Reference.reachabilityFence(q);
+            Reference.reachabilityFence(k);
+        }
     }
 
     /** Stateful scan, sequential over rows and parallel over independent heads. */
@@ -107,10 +124,21 @@ public final class KimiDeltaAttention {
         Raw sr = Raw.f32(state, "state"), out = Raw.f32(output, "output");
         Raw dr = Raw.f32(decay, "decay");
         float scale = 1.0f / (float) Math.sqrt(headDim);
-        if (VectorGatedDeltaNet.applies(headDim)) {
-            scanVector(qr, kr, vr, gr, br, sr, out, dr, rows, heads, headDim, scale);
-        } else {
-            scanScalar(qr, kr, vr, gr, br, sr, out, dr, rows, heads, headDim, scale);
+        try {
+            if (VectorGatedDeltaNet.applies(headDim)) {
+                scanVector(qr, kr, vr, gr, br, sr, out, dr, rows, heads, headDim, scale);
+            } else {
+                scanScalar(qr, kr, vr, gr, br, sr, out, dr, rows, heads, headDim, scale);
+            }
+        } finally {
+            Reference.reachabilityFence(q);
+            Reference.reachabilityFence(k);
+            Reference.reachabilityFence(v);
+            Reference.reachabilityFence(gate);
+            Reference.reachabilityFence(beta);
+            Reference.reachabilityFence(state);
+            Reference.reachabilityFence(output);
+            Reference.reachabilityFence(decay);
         }
     }
 
@@ -412,22 +440,32 @@ public final class KimiDeltaAttention {
             float eps) {
         Raw in = Raw.f32(input, "input"), gate = Raw.f32(outputGate, "outputGate");
         Raw w = Raw.f32(weight, "weight"), out = Raw.f32(output, "output");
-        Parallel.forLoop(
-                rows * heads,
-                vector -> {
-                    int base = vector * headDim;
-                    float ss = 0f;
-                    for (int d = 0; d < headDim; d++) {
-                        float value = get(in, base + d);
-                        ss += value * value;
-                    }
-                    float inv = 1.0f / (float) Math.sqrt(ss / headDim + eps);
-                    for (int d = 0; d < headDim; d++)
-                        set(
-                                out,
-                                base + d,
-                                get(in, base + d) * inv * get(w, d) * sigmoid(get(gate, base + d)));
-                });
+        try {
+            Parallel.forLoop(
+                    rows * heads,
+                    vector -> {
+                        int base = vector * headDim;
+                        float ss = 0f;
+                        for (int d = 0; d < headDim; d++) {
+                            float value = get(in, base + d);
+                            ss += value * value;
+                        }
+                        float inv = 1.0f / (float) Math.sqrt(ss / headDim + eps);
+                        for (int d = 0; d < headDim; d++)
+                            set(
+                                    out,
+                                    base + d,
+                                    get(in, base + d)
+                                            * inv
+                                            * get(w, d)
+                                            * sigmoid(get(gate, base + d)));
+                    });
+        } finally {
+            Reference.reachabilityFence(input);
+            Reference.reachabilityFence(outputGate);
+            Reference.reachabilityFence(weight);
+            Reference.reachabilityFence(output);
+        }
     }
 
     /** Multiply each packed head vector by its scalar sigmoid gate. */
@@ -438,13 +476,19 @@ public final class KimiDeltaAttention {
             int heads,
             int headDim) {
         Raw v = Raw.f32(values, "values"), g = Raw.f32(gates, "gates");
-        Parallel.forLoop(
-                rows * heads,
-                vector -> {
-                    float scale = sigmoid(get(g, vector));
-                    int base = vector * headDim;
-                    for (int d = 0; d < headDim; d++) set(v, base + d, get(v, base + d) * scale);
-                });
+        try {
+            Parallel.forLoop(
+                    rows * heads,
+                    vector -> {
+                        float scale = sigmoid(get(g, vector));
+                        int base = vector * headDim;
+                        for (int d = 0; d < headDim; d++)
+                            set(v, base + d, get(v, base + d) * scale);
+                    });
+        } finally {
+            Reference.reachabilityFence(values);
+            Reference.reachabilityFence(gates);
+        }
     }
 
     private static float sigmoid(float value) {

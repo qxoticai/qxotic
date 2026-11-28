@@ -9,6 +9,7 @@ import com.qxotic.jinfer.Parallel;
 import com.qxotic.jinfer.Segments;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 import java.nio.ByteOrder;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,47 +44,53 @@ public final class Convolutions {
         Raw y = Raw.f32(out, "out");
         int timeOut = (timeIn - 1) / 2 + 1;
         int frequencyOut = (frequencyIn - 1) / 2 + 1;
-        Parallel.forLoop(
-                0,
-                outChannels,
-                oc -> {
-                    for (int ot = 0; ot < timeOut; ot++) {
-                        for (int of = 0; of < frequencyOut; of++) {
-                            float sum = 0f;
-                            for (int ic = 0; ic < inChannels; ic++) {
-                                int tapBase = (oc * inChannels + ic) * 9;
-                                for (int ky = 0; ky < 3; ky++) {
-                                    int it = 2 * ot - 1 + ky;
-                                    if (it < 0 || it >= timeIn) continue;
-                                    for (int kx = 0; kx < 3; kx++) {
-                                        int inf = 2 * of - 1 + kx;
-                                        if (inf < 0 || inf >= frequencyIn) continue;
-                                        sum +=
-                                                taps[tapBase + ky * 3 + kx]
-                                                        * readFloat(
-                                                                x.vseg(),
-                                                                x.vbase()
-                                                                        + ((long) ic
-                                                                                                * timeIn
-                                                                                                * frequencyIn
-                                                                                        + (long) it
-                                                                                                * frequencyIn
-                                                                                        + inf)
-                                                                                * Float.BYTES);
+        try {
+            Parallel.forLoop(
+                    0,
+                    outChannels,
+                    oc -> {
+                        for (int ot = 0; ot < timeOut; ot++) {
+                            for (int of = 0; of < frequencyOut; of++) {
+                                float sum = 0f;
+                                for (int ic = 0; ic < inChannels; ic++) {
+                                    int tapBase = (oc * inChannels + ic) * 9;
+                                    for (int ky = 0; ky < 3; ky++) {
+                                        int it = 2 * ot - 1 + ky;
+                                        if (it < 0 || it >= timeIn) continue;
+                                        for (int kx = 0; kx < 3; kx++) {
+                                            int inf = 2 * of - 1 + kx;
+                                            if (inf < 0 || inf >= frequencyIn) continue;
+                                            sum +=
+                                                    taps[tapBase + ky * 3 + kx]
+                                                            * readFloat(
+                                                                    x.vseg(),
+                                                                    x.vbase()
+                                                                            + ((long) ic
+                                                                                                    * timeIn
+                                                                                                    * frequencyIn
+                                                                                            + (long)
+                                                                                                            it
+                                                                                                    * frequencyIn
+                                                                                            + inf)
+                                                                                    * Float.BYTES);
+                                        }
                                     }
                                 }
+                                writeFloat(
+                                        y.vseg(),
+                                        y.vbase()
+                                                + ((long) oc * timeOut * frequencyOut
+                                                                + (long) ot * frequencyOut
+                                                                + of)
+                                                        * Float.BYTES,
+                                        sum);
                             }
-                            writeFloat(
-                                    y.vseg(),
-                                    y.vbase()
-                                            + ((long) oc * timeOut * frequencyOut
-                                                            + (long) ot * frequencyOut
-                                                            + of)
-                                                    * Float.BYTES,
-                                    sum);
                         }
-                    }
-                });
+                    });
+        } finally {
+            Reference.reachabilityFence(in);
+            Reference.reachabilityFence(out);
+        }
     }
 
     /**
@@ -101,29 +108,38 @@ public final class Convolutions {
         Raw x = Raw.f32(in, "in");
         Raw w = Raw.f32(taps, "taps");
         Raw y = Raw.f32(out, "out");
-        Parallel.forLoop(
-                time,
-                t -> {
-                    for (int c = 0; c < channels; c++) {
-                        float sum = 0f;
-                        for (int k = 0; k < kernel; k++) {
-                            int source = t - kernel + 1 + k;
-                            if (source < 0) continue;
-                            sum +=
-                                    readFloat(
-                                                    w.vseg(),
-                                                    w.vbase()
-                                                            + ((long) c * kernel + k) * Float.BYTES)
-                                            * readFloat(
-                                                    x.vseg(),
-                                                    x.vbase()
-                                                            + ((long) source * channels + c)
-                                                                    * Float.BYTES);
+        try {
+            Parallel.forLoop(
+                    time,
+                    t -> {
+                        for (int c = 0; c < channels; c++) {
+                            float sum = 0f;
+                            for (int k = 0; k < kernel; k++) {
+                                int source = t - kernel + 1 + k;
+                                if (source < 0) continue;
+                                sum +=
+                                        readFloat(
+                                                        w.vseg(),
+                                                        w.vbase()
+                                                                + ((long) c * kernel + k)
+                                                                        * Float.BYTES)
+                                                * readFloat(
+                                                        x.vseg(),
+                                                        x.vbase()
+                                                                + ((long) source * channels + c)
+                                                                        * Float.BYTES);
+                            }
+                            writeFloat(
+                                    y.vseg(),
+                                    y.vbase() + ((long) t * channels + c) * Float.BYTES,
+                                    sum);
                         }
-                        writeFloat(
-                                y.vseg(), y.vbase() + ((long) t * channels + c) * Float.BYTES, sum);
-                    }
-                });
+                    });
+        } finally {
+            Reference.reachabilityFence(in);
+            Reference.reachabilityFence(taps);
+            Reference.reachabilityFence(out);
+        }
     }
 
     /**
@@ -166,20 +182,28 @@ public final class Convolutions {
         Parallel parallel = Parallel.shared();
         int bands = Math.min(channels, 2 * parallel.width());
         int lanes = USE_VECTOR_API ? F_SPECIES.length() : 1;
-        parallel.run(
-                bands,
-                (band, slot) ->
-                        depthwiseSiluBand(
-                                x,
-                                w,
-                                b,
-                                state,
-                                out,
-                                rows,
-                                channels,
-                                kernel,
-                                bandEdge(channels, bands, lanes, band),
-                                bandEdge(channels, bands, lanes, band + 1)));
+        try {
+            parallel.run(
+                    bands,
+                    (band, slot) ->
+                            depthwiseSiluBand(
+                                    x,
+                                    w,
+                                    b,
+                                    state,
+                                    out,
+                                    rows,
+                                    channels,
+                                    kernel,
+                                    bandEdge(channels, bands, lanes, band),
+                                    bandEdge(channels, bands, lanes, band + 1)));
+        } finally {
+            Reference.reachabilityFence(input);
+            Reference.reachabilityFence(taps);
+            Reference.reachabilityFence(bias);
+            Reference.reachabilityFence(history);
+            Reference.reachabilityFence(output);
+        }
     }
 
     /** Vector-aligned start of {@code band}; the last band ends at {@code channels}. */
@@ -353,44 +377,65 @@ public final class Convolutions {
         int groups = (outChannels + GROUP - 1) / GROUP;
 
         // Units write disjoint slices of `out` and only read `in`, so no synchronization is needed.
-        Parallel.forLoop(
-                0,
-                groups * tiles,
-                unit -> {
-                    int firstChannel = (unit / tiles) * GROUP;
-                    int channels = Math.min(GROUP, outChannels - firstChannel);
-                    int from = (unit % tiles) * TILE, to = Math.min(time, from + TILE);
-                    if (from >= to) return;
+        try {
+            Parallel.forLoop(
+                    0,
+                    groups * tiles,
+                    unit -> {
+                        int firstChannel = (unit / tiles) * GROUP;
+                        int channels = Math.min(GROUP, outChannels - firstChannel);
+                        int from = (unit % tiles) * TILE, to = Math.min(time, from + TILE);
+                        if (from >= to) return;
 
-                    // Every tap is in range exactly while t is at least pad from the start and
-                    // reach from the end (they differ by one for an even kernel, whose "same"
-                    // padding is asymmetric); the interior is therefore branch-free, and the two
-                    // edges are a few samples wide.
-                    int reach = (kernel - 1) * dilation - pad;
-                    int bodyFrom = Math.max(from, pad), bodyTo = Math.min(to, time - reach);
-                    if (bodyTo < bodyFrom) bodyTo = bodyFrom;
+                        // Every tap is in range exactly while t is at least pad from the start and
+                        // reach from the end (they differ by one for an even kernel, whose "same"
+                        // padding is asymmetric); the interior is therefore branch-free, and the
+                        // two
+                        // edges are a few samples wide.
+                        int reach = (kernel - 1) * dilation - pad;
+                        int bodyFrom = Math.max(from, pad), bodyTo = Math.min(to, time - reach);
+                        if (bodyTo < bodyFrom) bodyTo = bodyFrom;
 
-                    if (channels == GROUP)
-                        group(
-                                inRaw,
-                                inChannels,
-                                outRaw,
-                                time,
-                                kernel,
-                                dilation,
-                                pad,
-                                taps,
-                                tapsPerOutput,
-                                biasRaw,
-                                firstChannel,
-                                bodyFrom,
-                                bodyTo);
-                    for (int oc = firstChannel; oc < firstChannel + channels; oc++) {
-                        float biasValue = biasOf(biasRaw, oc);
-                        int tapRow = oc * tapsPerOutput;
-                        long outRow = (long) oc * time;
-                        if (channels != GROUP)
-                            body(
+                        if (channels == GROUP)
+                            group(
+                                    inRaw,
+                                    inChannels,
+                                    outRaw,
+                                    time,
+                                    kernel,
+                                    dilation,
+                                    pad,
+                                    taps,
+                                    tapsPerOutput,
+                                    biasRaw,
+                                    firstChannel,
+                                    bodyFrom,
+                                    bodyTo);
+                        for (int oc = firstChannel; oc < firstChannel + channels; oc++) {
+                            float biasValue = biasOf(biasRaw, oc);
+                            int tapRow = oc * tapsPerOutput;
+                            long outRow = (long) oc * time;
+                            if (channels != GROUP)
+                                body(
+                                        inRaw,
+                                        inChannels,
+                                        outRaw,
+                                        time,
+                                        kernel,
+                                        dilation,
+                                        pad,
+                                        taps,
+                                        tapRow,
+                                        biasValue,
+                                        outRow,
+                                        bodyFrom,
+                                        bodyTo);
+                            // Clamp both edge spans to the tile's [from, to): when pad >= the tile
+                            // span (pad > time is the extreme) bodyFrom overshoots `to`, and an
+                            // unclamped edge would write outputs past the row - through
+                            // GLOBAL_SEGMENT
+                            // that is an unchecked wild write.
+                            edge(
                                     inRaw,
                                     inChannels,
                                     outRaw,
@@ -402,42 +447,29 @@ public final class Convolutions {
                                     tapRow,
                                     biasValue,
                                     outRow,
-                                    bodyFrom,
-                                    bodyTo);
-                        // Clamp both edge spans to the tile's [from, to): when pad >= the tile
-                        // span (pad > time is the extreme) bodyFrom overshoots `to`, and an
-                        // unclamped edge would write outputs past the row - through GLOBAL_SEGMENT
-                        // that is an unchecked wild write.
-                        edge(
-                                inRaw,
-                                inChannels,
-                                outRaw,
-                                time,
-                                kernel,
-                                dilation,
-                                pad,
-                                taps,
-                                tapRow,
-                                biasValue,
-                                outRow,
-                                from,
-                                Math.min(bodyFrom, to));
-                        edge(
-                                inRaw,
-                                inChannels,
-                                outRaw,
-                                time,
-                                kernel,
-                                dilation,
-                                pad,
-                                taps,
-                                tapRow,
-                                biasValue,
-                                outRow,
-                                Math.max(bodyTo, from),
-                                to);
-                    }
-                });
+                                    from,
+                                    Math.min(bodyFrom, to));
+                            edge(
+                                    inRaw,
+                                    inChannels,
+                                    outRaw,
+                                    time,
+                                    kernel,
+                                    dilation,
+                                    pad,
+                                    taps,
+                                    tapRow,
+                                    biasValue,
+                                    outRow,
+                                    Math.max(bodyTo, from),
+                                    to);
+                        }
+                    });
+        } finally {
+            Reference.reachabilityFence(in);
+            Reference.reachabilityFence(out);
+            Reference.reachabilityFence(bias);
+        }
     }
 
     /**
@@ -934,24 +966,31 @@ public final class Convolutions {
         // single position stays inline (a region costs more than the scan).
         Parallel parallel = Parallel.shared();
         int bands = seqLen == 1 ? 1 : Math.min(dim, 2 * parallel.width());
-        parallel.run(
-                bands,
-                (band, slot) ->
-                        scanChannels(
-                                ks,
-                                cs,
-                                ts,
-                                os,
-                                kb,
-                                cb,
-                                tb,
-                                ob,
-                                seqLen,
-                                dim,
-                                dConv,
-                                parts,
-                                (int) ((long) dim * band / bands),
-                                (int) ((long) dim * (band + 1) / bands)));
+        try {
+            parallel.run(
+                    bands,
+                    (band, slot) ->
+                            scanChannels(
+                                    ks,
+                                    cs,
+                                    ts,
+                                    os,
+                                    kb,
+                                    cb,
+                                    tb,
+                                    ob,
+                                    seqLen,
+                                    dim,
+                                    dConv,
+                                    parts,
+                                    (int) ((long) dim * band / bands),
+                                    (int) ((long) dim * (band + 1) / bands)));
+        } finally {
+            Reference.reachabilityFence(kernel);
+            Reference.reachabilityFence(convState);
+            Reference.reachabilityFence(packed);
+            Reference.reachabilityFence(out);
+        }
     }
 
     private static void scanChannels(
@@ -1098,5 +1137,8 @@ public final class Convolutions {
                 }
             }
         }
+        Reference.reachabilityFence(kernel);
+        Reference.reachabilityFence(packed);
+        Reference.reachabilityFence(out);
     }
 }

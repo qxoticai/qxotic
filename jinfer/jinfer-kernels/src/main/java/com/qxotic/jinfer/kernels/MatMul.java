@@ -26,6 +26,7 @@ import com.qxotic.jota.DataType;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -272,13 +273,19 @@ public final class MatMul {
      * A/C must not be the same region; in-place matmul is not expressible in the shaped contract.
      */
     private static void checkNotAliased(MemoryView<MemorySegment> a, MemoryView<MemorySegment> c) {
-        if (sameRegion(Raw.f32(a, "a"), 0, Raw.f32(c, "c"), 0))
+        if (sameRegion(a, 0, c, 0))
             throw new IllegalArgumentException("gemm: a and c must not alias the same region");
     }
 
     /** Aliasing by resolved address, so two views or two Memory objects over one region agree. */
-    private static boolean sameRegion(Raw a, long aOff, Raw c, long cOff) {
-        return a.vseg() == c.vseg() && a.vbase() + aOff * 4L == c.vbase() + cOff * 4L;
+    private static boolean sameRegion(
+            MemoryView<MemorySegment> a, long aOff, MemoryView<MemorySegment> c, long cOff) {
+        MemorySegment as = a.memory().base(), cs = c.memory().base();
+        if (as.isNative() && cs.isNative()) {
+            return as.address() + a.byteOffset() + aOff * 4L
+                    == cs.address() + c.byteOffset() + cOff * 4L;
+        }
+        return as == cs && a.byteOffset() + aOff * 4L == c.byteOffset() + cOff * 4L;
     }
 
     public static void mm(
@@ -300,87 +307,102 @@ public final class MatMul {
             throw new IllegalStateException("MatMul.mm called from inside a Parallel region");
         Raw av = Raw.f32(a, "a");
         Raw cv = Raw.f32(c, "c");
-        boolean inPlace = sameRegion(av, aOff, cv, cOff);
+        boolean inPlace = sameRegion(a, aOff, c, cOff);
         DataType dt = w.dataType();
         Views.requireContiguous(w, "w");
         MemorySegment ws = w.memory().base();
         long wBase = w.byteOffset();
+        MemorySegment as = a.memory().base();
+        long aByte = a.byteOffset() + aOff * Float.BYTES;
+        MemorySegment cs = c.memory().base();
+        long cByte = c.byteOffset() + cOff * Float.BYTES;
         if (SHARING) {
-            shareOnce(a.memory().base());
-            shareOnce(c.memory().base());
+            shareOnce(as);
+            shareOnce(cs);
         }
-        // Packed weights (JamPack) exist only because the native backend asked for them: no other
-        // rung can read the bytes, so this either runs on jam or is a hard error - never a silent
-        // fall-through to a kernel that would misread the layout.
-        if (dt instanceof JamPacked) {
-            if (!inPlace
-                    && jamApplies(dt, k, wOff)
-                    && NATIVE != null
-                    && NATIVE.mm(
-                            ws, wBase, wOff, dt, wStride, av, aOff, aStride, cv, cOff, cStride, m,
-                            n, k)) {
-                return;
+        try {
+            // Packed weights (JamPack) exist only because the native backend asked for them: no
+            // other rung can read the bytes, so this either runs on jam or is a hard error - never
+            // a silent fall-through to a kernel that would misread the layout.
+            if (dt instanceof JamPacked) {
+                if (!inPlace
+                        && jamApplies(dt, k, wOff)
+                        && NATIVE != null
+                        && NATIVE.mm(
+                                ws, wBase, wOff, dt, wStride, as, aByte, aStride, cs, cByte,
+                                cStride, m, n, k)) {
+                    return;
+                }
+                throw new IllegalStateException(
+                        "packed weight rejected by jam: "
+                                + dt
+                                + " m="
+                                + m
+                                + " n="
+                                + n
+                                + " k="
+                                + k
+                                + " wOff="
+                                + wOff);
             }
-            throw new IllegalStateException(
-                    "packed weight rejected by jam: "
-                            + dt
-                            + " m="
-                            + m
-                            + " n="
-                            + n
-                            + " k="
-                            + k
-                            + " wOff="
-                            + wOff);
+            // Prefill rungs: native jam -> Vector-API jam -> floor. Decode stays on the Java floor
+            // except Dispatch's slowDot types and AArch64 Q4_0/Q8_0: their native
+            // activation-requant + SDOT GEMV path is more than twice as fast as byte-to-F32 Vector
+            // API dots.
+            boolean slowDot = !FAST_VECTOR_JIT && bytePackedDot(dt);
+            boolean nativeQ4Decode = NATIVE_Q4_DECODE && dt == DataType.Q4_0 && NATIVE != null;
+            boolean nativeQ8Decode = NATIVE_Q8_DECODE && dt == DataType.Q8_0 && NATIVE != null;
+            boolean nativeMxfp4Decode =
+                    NATIVE_MXFP4_DECODE && dt == DataType.MXFP4 && NATIVE != null;
+            boolean nativeKqDecode = NATIVE_KQ_DECODE && bytePackedDot(dt) && NATIVE != null;
+            boolean nativeNvfp4Decode =
+                    NATIVE_NVFP4_DECODE && dt == DataType.NVFP4 && NATIVE != null;
+            boolean nativeLowbitDecode =
+                    NATIVE_LOWBIT_DECODE
+                            && (dt == DataType.Q2_0
+                                    || dt == DataType.PQ2_0
+                                    || dt == DataType.PTQ1_0)
+                            && NATIVE != null;
+            boolean jamDecode =
+                    n == 1
+                            && (!USE_VECTOR_API
+                                    || slowDot
+                                    || nativeQ4Decode
+                                    || nativeQ8Decode
+                                    || nativeMxfp4Decode
+                                    || nativeKqDecode
+                                    || nativeNvfp4Decode
+                                    || nativeLowbitDecode);
+            if ((n > 1 || jamDecode) && !inPlace && jamApplies(dt, k, wOff)) {
+                // x86 native has no NVFP4 prefill band yet, only row kernels: the Vector API rung's
+                // dequantize-then-F32 gemm is 1.4x faster there (LFM3-1.7B pp512 514 -> 840)
+                boolean vectorFirst = !ARM && dt == DataType.NVFP4 && n > 1 && VECTOR != null;
+                if (!vectorFirst
+                        && NATIVE != null
+                        && NATIVE.mm(
+                                ws, wBase, wOff, dt, wStride, as, aByte, aStride, cs, cByte,
+                                cStride, m, n, k)) {
+                    return;
+                }
+                if (VECTOR != null
+                        && VECTOR.mm(
+                                ws, wBase, wOff, dt, wStride, as, aByte, aStride, cs, cByte,
+                                cStride, m, n, k)) {
+                    return;
+                }
+                if (SCALAR != null
+                        && SCALAR.mm(
+                                ws, wBase, wOff, dt, wStride, as, aByte, aStride, cs, cByte,
+                                cStride, m, n, k)) {
+                    return;
+                }
+            }
+            mmFloor(w, wOff, wStride, av, aOff, aStride, cv, cOff, cStride, m, n, k, dt, inPlace);
+        } finally {
+            Reference.reachabilityFence(w);
+            Reference.reachabilityFence(a);
+            Reference.reachabilityFence(c);
         }
-        // Prefill rungs: native jam -> Vector-API jam -> floor. Decode stays on the Java floor
-        // except Dispatch's slowDot types and AArch64 Q4_0/Q8_0: their native activation-requant +
-        // SDOT GEMV path is more than twice as fast as byte-to-F32 Vector API dots.
-        boolean slowDot = !FAST_VECTOR_JIT && bytePackedDot(dt);
-        boolean nativeQ4Decode = NATIVE_Q4_DECODE && dt == DataType.Q4_0 && NATIVE != null;
-        boolean nativeQ8Decode = NATIVE_Q8_DECODE && dt == DataType.Q8_0 && NATIVE != null;
-        boolean nativeMxfp4Decode = NATIVE_MXFP4_DECODE && dt == DataType.MXFP4 && NATIVE != null;
-        boolean nativeKqDecode = NATIVE_KQ_DECODE && bytePackedDot(dt) && NATIVE != null;
-        boolean nativeNvfp4Decode = NATIVE_NVFP4_DECODE && dt == DataType.NVFP4 && NATIVE != null;
-        boolean nativeLowbitDecode =
-                NATIVE_LOWBIT_DECODE
-                        && (dt == DataType.Q2_0 || dt == DataType.PQ2_0 || dt == DataType.PTQ1_0)
-                        && NATIVE != null;
-        boolean jamDecode =
-                n == 1
-                        && (!USE_VECTOR_API
-                                || slowDot
-                                || nativeQ4Decode
-                                || nativeQ8Decode
-                                || nativeMxfp4Decode
-                                || nativeKqDecode
-                                || nativeNvfp4Decode
-                                || nativeLowbitDecode);
-        if ((n > 1 || jamDecode) && !inPlace && jamApplies(dt, k, wOff)) {
-            // x86 native has no NVFP4 prefill band yet, only row kernels: the Vector API rung's
-            // dequantize-then-F32 gemm is 1.4x faster there (LFM3-1.7B pp512 514 -> 840)
-            boolean vectorFirst = !ARM && dt == DataType.NVFP4 && n > 1 && VECTOR != null;
-            if (!vectorFirst
-                    && NATIVE != null
-                    && NATIVE.mm(
-                            ws, wBase, wOff, dt, wStride, av, aOff, aStride, cv, cOff, cStride, m,
-                            n, k)) {
-                return;
-            }
-            if (VECTOR != null
-                    && VECTOR.mm(
-                            ws, wBase, wOff, dt, wStride, av, aOff, aStride, cv, cOff, cStride, m,
-                            n, k)) {
-                return;
-            }
-            if (SCALAR != null
-                    && SCALAR.mm(
-                            ws, wBase, wOff, dt, wStride, av, aOff, aStride, cv, cOff, cStride, m,
-                            n, k)) {
-                return;
-            }
-        }
-        mmFloor(w, wOff, wStride, av, aOff, aStride, cv, cOff, cStride, m, n, k, dt, inPlace);
     }
 
     /** The floor with the jam rungs removed - mm's tail, and the jam parity test's seam. */
@@ -399,62 +421,66 @@ public final class MatMul {
             int k,
             DataType dt,
             boolean inPlace) {
-        if (dt.elementsPerBlock() > 1) {
-            Raw wv = Raw.of(w, dt, "w");
-            // block-quantized weights: element offsets fold to block bytes (rows are k long and
-            // k % epb == 0 for quant weights, so wOff/wStride are block-aligned)
-            long epb = dt.elementsPerBlock();
-            run(
-                    wv.vseg(),
-                    wv.vbase() + wOff / epb * dt.byteSize(),
-                    (long) wStride / epb * dt.byteSize(),
-                    av,
-                    aOff,
-                    aStride,
-                    cv,
-                    cOff,
-                    cStride,
-                    m,
-                    n,
-                    k,
-                    dt,
-                    inPlace);
-        } else if (dt == DataType.BF16 || dt == DataType.FP16) {
-            Raw wv = Raw.of(w, dt, "w");
-            run(
-                    wv.vseg(),
-                    wv.vbase() + wOff * 2L,
-                    (long) wStride * 2,
-                    av,
-                    aOff,
-                    aStride,
-                    cv,
-                    cOff,
-                    cStride,
-                    m,
-                    n,
-                    k,
-                    dt,
-                    inPlace);
-        } else if (dt == DataType.FP32) {
-            Raw wv = Raw.f32(w, "w");
-            run(
-                    wv.vseg(),
-                    wv.vbase() + wOff * 4L,
-                    (long) wStride * 4,
-                    av,
-                    aOff,
-                    aStride,
-                    cv,
-                    cOff,
-                    cStride,
-                    m,
-                    n,
-                    k,
-                    DataType.FP32,
-                    inPlace);
-        } else {
-            throw new UnsupportedOperationException("matmul weight dtype " + dt);
+        try {
+            if (dt.elementsPerBlock() > 1) {
+                Raw wv = Raw.of(w, dt, "w");
+                // block-quantized weights: element offsets fold to block bytes (rows are k long and
+                // k % epb == 0 for quant weights, so wOff/wStride are block-aligned)
+                long epb = dt.elementsPerBlock();
+                run(
+                        wv.vseg(),
+                        wv.vbase() + wOff / epb * dt.byteSize(),
+                        (long) wStride / epb * dt.byteSize(),
+                        av,
+                        aOff,
+                        aStride,
+                        cv,
+                        cOff,
+                        cStride,
+                        m,
+                        n,
+                        k,
+                        dt,
+                        inPlace);
+            } else if (dt == DataType.BF16 || dt == DataType.FP16) {
+                Raw wv = Raw.of(w, dt, "w");
+                run(
+                        wv.vseg(),
+                        wv.vbase() + wOff * 2L,
+                        (long) wStride * 2,
+                        av,
+                        aOff,
+                        aStride,
+                        cv,
+                        cOff,
+                        cStride,
+                        m,
+                        n,
+                        k,
+                        dt,
+                        inPlace);
+            } else if (dt == DataType.FP32) {
+                Raw wv = Raw.f32(w, "w");
+                run(
+                        wv.vseg(),
+                        wv.vbase() + wOff * 4L,
+                        (long) wStride * 4,
+                        av,
+                        aOff,
+                        aStride,
+                        cv,
+                        cOff,
+                        cStride,
+                        m,
+                        n,
+                        k,
+                        DataType.FP32,
+                        inPlace);
+            } else {
+                throw new UnsupportedOperationException("matmul weight dtype " + dt);
+            }
+        } finally {
+            Reference.reachabilityFence(w);
         }
     }
 
@@ -2151,7 +2177,10 @@ public final class MatMul {
     }
 
     /**
-     * One JAM backend over Raw pointers; {@code false} = runtime decline (caller falls through).
+     * One JAM backend over real operand segments; {@code false} = runtime decline (caller falls
+     * through). Passing the real segments (rather than {@code GLOBAL_SEGMENT}) keeps JAM's bounds,
+     * writability, confinement, reachability-fence, and FFM shared-arena pinning active on {@code
+     * a} and {@code c}.
      */
     private static final class JamMm {
         private final JAM jam;
@@ -2166,11 +2195,11 @@ public final class MatMul {
                 long wOff,
                 DataType dt,
                 int wStride,
-                Raw av,
-                long aOff,
+                MemorySegment as,
+                long aByte,
                 int aStride,
-                Raw cv,
-                long cOff,
+                MemorySegment cs,
+                long cByte,
                 int cStride,
                 int m,
                 int n,
@@ -2183,12 +2212,12 @@ public final class MatMul {
                             wByte,
                             jamTag(dt),
                             wStride,
-                            av.vseg(),
-                            av.vbase() + aOff * Float.BYTES,
+                            as,
+                            aByte,
                             JAM.F32,
                             aStride,
-                            cv.vseg(),
-                            cv.vbase() + cOff * Float.BYTES,
+                            cs,
+                            cByte,
                             JAM.F32,
                             cStride,
                             m,

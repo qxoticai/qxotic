@@ -5,6 +5,7 @@ import static com.qxotic.jinfer.kernels.Oracles.f32;
 import static com.qxotic.jinfer.kernels.Oracles.f32View;
 import static com.qxotic.jinfer.kernels.Oracles.q8;
 import static com.qxotic.jinfer.kernels.Oracles.q8View;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.qxotic.format.gguf.GGMLType;
 import com.qxotic.jam.JAM;
@@ -114,6 +115,51 @@ class MatMulJamParityTest {
                     name + " n=" + n + " m=" + m + " k=" + k,
                     JAM_ABS_TOL);
         }
+    }
+
+    @Test
+    void jamRungsEnforceRealBoundsAndWritabilityOnActivationsAndResult() {
+        int m = 8, n = 4, k = 32;
+        MemorySegment wSeg = q8(arena, m, k, 1);
+        MemoryView<MemorySegment> w = q8View(wSeg, (long) m * k);
+        MemorySegment aSeg = f32(arena, n * k, 2);
+        MemorySegment cSeg = arena.allocate(4L * n * m, 64);
+
+        MemoryView<MemorySegment> readOnlyC = f32View(cSeg.asReadOnly(), (long) n * m);
+        assertThrows(
+                UnsupportedOperationException.class,
+                () ->
+                        MatMul.mm(
+                                w,
+                                0,
+                                k,
+                                f32View(aSeg, (long) n * k),
+                                0,
+                                k,
+                                readOnlyC,
+                                0,
+                                m,
+                                m,
+                                n,
+                                k));
+
+        MemoryView<MemorySegment> tooSmallA = f32View(aSeg.asSlice(0, 4L * (n * k - 1)), n * k - 1);
+        assertThrows(
+                IndexOutOfBoundsException.class,
+                () ->
+                        MatMul.mm(
+                                w,
+                                0,
+                                k,
+                                tooSmallA,
+                                0,
+                                k,
+                                f32View(cSeg, (long) n * m),
+                                0,
+                                m,
+                                m,
+                                n,
+                                k));
     }
 
     @Test

@@ -1,12 +1,20 @@
 package com.qxotic.jinfer.kernels;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.qxotic.jinfer.Segments;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Properties;
+import java.util.stream.Stream;
 import jdk.incubator.vector.VectorSpecies;
 import org.junit.jupiter.api.Test;
 
@@ -27,16 +35,13 @@ final class VectorSpeciesConstantTest {
 
     @Test
     void kernelsUseTheCanonicalSpeciesConstant() {
+        List<Class<?>> kernels = kernelClasses();
+        assertFalse(
+                kernels.isEmpty(),
+                "found no kernel classes to check - this law must not pass vacuously");
+
         List<String> offenders = new ArrayList<>();
-        for (Class<?> kernel :
-                List.of(
-                        FlashAttention.class,
-                        MatMul.class,
-                        Convert.class,
-                        Ops.class,
-                        Norms.class,
-                        Activations.class,
-                        Convolutions.class)) {
+        for (Class<?> kernel : kernels) {
             for (Method method : kernel.getDeclaredMethods()) {
                 for (Class<?> parameter : method.getParameterTypes()) {
                     if (VectorSpecies.class.isAssignableFrom(parameter)) {
@@ -57,5 +62,90 @@ final class VectorSpeciesConstantTest {
                                 + " de-intrinsify whenever the JIT compiles them standalone - read"
                                 + " Segments.F_SPECIES in the body instead: "
                                 + offenders);
+    }
+
+    @Test
+    void runTimeInitializedNativeImageClassesExistAndHoldNoBuildTimeConstants() throws Exception {
+        List<String> runTimeClasses =
+                runTimeInitializedClasses(
+                        "META-INF/native-image/com.qxotic/jinfer-kernels/native-image.properties");
+        assertFalse(runTimeClasses.isEmpty(), "expected run-time-initialized classes");
+        assertFalse(
+                runTimeClasses.contains(FlashAttention.class.getName()),
+                "FlashAttention must stay build-time-initialized (keep only its scratch holder"
+                        + " run-time-initialized)");
+        for (String name : runTimeClasses) {
+            Class<?> cls =
+                    Class.forName(name, false, VectorSpeciesConstantTest.class.getClassLoader());
+            for (Field field : cls.getDeclaredFields()) {
+                assertFalse(
+                        VectorSpecies.class.isAssignableFrom(field.getType()),
+                        () ->
+                                "run-time-initialized class "
+                                        + name
+                                        + " must not hold VectorSpecies field "
+                                        + field.getName());
+                assertFalse(
+                        field.getName().contains("NATIVE_IMAGE"),
+                        () ->
+                                "run-time-initialized class "
+                                        + name
+                                        + " must not hold build-time flag "
+                                        + field.getName()
+                                        + " - read Segments.IN_NATIVE_IMAGE instead");
+            }
+        }
+        List<String> coreRunTime =
+                runTimeInitializedClasses(
+                        "META-INF/native-image/com.qxotic/jinfer-core/native-image.properties");
+        assertFalse(
+                coreRunTime.contains(Segments.class.getName()),
+                "Segments must stay build-time-initialized so F_SPECIES and IN_NATIVE_IMAGE fold");
+    }
+
+    private static List<String> runTimeInitializedClasses(String resource) throws IOException {
+        try (InputStream in =
+                VectorSpeciesConstantTest.class.getClassLoader().getResourceAsStream(resource)) {
+            assertTrue(in != null, "missing native-image resource: " + resource);
+            Properties props = new Properties();
+            props.load(in);
+            String args = props.getProperty("Args", "");
+            List<String> classes = new ArrayList<>();
+            for (String token : args.split("\\s+")) {
+                if (!token.startsWith("--initialize-at-run-time=")) continue;
+                String list = token.substring("--initialize-at-run-time=".length());
+                for (String entry : list.split(",")) {
+                    String name = entry.strip();
+                    if (!name.isEmpty()) classes.add(name);
+                }
+            }
+            return classes;
+        }
+    }
+
+    /** Every kernel class in this package, auto-discovered off build output (as InlinePinsTest). */
+    private static List<Class<?>> kernelClasses() {
+        Path root =
+                Path.of("target", "classes", "com", "qxotic", "jinfer", "kernels").toAbsolutePath();
+        if (!Files.isDirectory(root)) return List.of();
+        List<Class<?>> classes = new ArrayList<>();
+        try (Stream<Path> files = Files.list(root)) {
+            for (Path file : files.sorted().toList()) {
+                String name = file.getFileName().toString();
+                if (!name.endsWith(".class") || name.contains("$")) continue;
+                try {
+                    classes.add(
+                            Class.forName(
+                                    "com.qxotic.jinfer.kernels."
+                                            + name.substring(
+                                                    0, name.length() - ".class".length())));
+                } catch (ClassNotFoundException | NoClassDefFoundError skip) {
+                    // backend-gated class absent from this classpath
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return classes;
     }
 }

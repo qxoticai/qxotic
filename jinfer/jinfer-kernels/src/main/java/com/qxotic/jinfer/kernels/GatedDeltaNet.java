@@ -9,6 +9,7 @@ import com.qxotic.jinfer.Parallel;
 import com.qxotic.jinfer.telemetry.PerformanceCliff;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
 import java.nio.ByteOrder;
 import jdk.incubator.vector.FloatVector;
 
@@ -27,18 +28,24 @@ public final class GatedDeltaNet {
             int heads,
             int headDim) {
         Raw in = Raw.f32(packed, "packed"), qo = Raw.f32(q, "q"), go = Raw.f32(gate, "gate");
-        Parallel.forLoop(
-                rows,
-                row -> {
-                    int srcRow = row * 2 * heads * headDim, dstRow = row * heads * headDim;
-                    for (int head = 0; head < heads; head++) {
-                        int src = srcRow + 2 * head * headDim, dst = dstRow + head * headDim;
-                        for (int d = 0; d < headDim; d++) {
-                            set(qo, dst + d, get(in, src + d));
-                            set(go, dst + d, get(in, src + headDim + d));
+        try {
+            Parallel.forLoop(
+                    rows,
+                    row -> {
+                        int srcRow = row * 2 * heads * headDim, dstRow = row * heads * headDim;
+                        for (int head = 0; head < heads; head++) {
+                            int src = srcRow + 2 * head * headDim, dst = dstRow + head * headDim;
+                            for (int d = 0; d < headDim; d++) {
+                                set(qo, dst + d, get(in, src + d));
+                                set(go, dst + d, get(in, src + headDim + d));
+                            }
                         }
-                    }
-                });
+                    });
+        } finally {
+            Reference.reachabilityFence(packed);
+            Reference.reachabilityFence(q);
+            Reference.reachabilityFence(gate);
+        }
     }
 
     /** {@link #sigmoidMultiply(MemoryView, MemoryView, int, int)} over one span of {@code size}. */
@@ -58,7 +65,12 @@ public final class GatedDeltaNet {
             int rows,
             int rowDim) {
         Raw v = Raw.f32(values, "values"), g = Raw.f32(gate, "gate");
-        Parallel.forLoop(rows, row -> sigmoidMultiplyRow(v, g, (long) row * rowDim, rowDim));
+        try {
+            Parallel.forLoop(rows, row -> sigmoidMultiplyRow(v, g, (long) row * rowDim, rowDim));
+        } finally {
+            Reference.reachabilityFence(values);
+            Reference.reachabilityFence(gate);
+        }
     }
 
     private static void sigmoidMultiplyRow(Raw v, Raw g, long start, int size) {
@@ -99,39 +111,48 @@ public final class GatedDeltaNet {
         Raw vo = Raw.f32(v, "v");
         int kOff = groups * headDim, vOff = 2 * groups * headDim;
         float scale = (float) (1.0 / Math.sqrt(headDim));
-        Parallel.forLoop(
-                rows,
-                row -> {
-                    int cBase = row * convChannels;
-                    int gBase = row * groups * headDim;
-                    int hBase = row * heads * headDim;
-                    for (int group = 0; group < groups; group++) {
-                        float qss = 0f, kss = 0f;
-                        int go = group * headDim;
-                        for (int d = 0; d < headDim; d++) {
-                            float qv = get(cx, cBase + go + d);
-                            float kv = get(cx, cBase + kOff + go + d);
-                            qss += qv * qv;
-                            kss += kv * kv;
+        try {
+            Parallel.forLoop(
+                    rows,
+                    row -> {
+                        int cBase = row * convChannels;
+                        int gBase = row * groups * headDim;
+                        int hBase = row * heads * headDim;
+                        for (int group = 0; group < groups; group++) {
+                            float qss = 0f, kss = 0f;
+                            int go = group * headDim;
+                            for (int d = 0; d < headDim; d++) {
+                                float qv = get(cx, cBase + go + d);
+                                float kv = get(cx, cBase + kOff + go + d);
+                                qss += qv * qv;
+                                kss += kv * kv;
+                            }
+                            float qi = (float) (1.0 / Math.sqrt(qss + eps)) * scale;
+                            float ki = (float) (1.0 / Math.sqrt(kss + eps));
+                            for (int d = 0; d < headDim; d++) {
+                                set(qg, gBase + go + d, get(cx, cBase + go + d) * qi);
+                                set(kg, gBase + go + d, get(cx, cBase + kOff + go + d) * ki);
+                            }
                         }
-                        float qi = (float) (1.0 / Math.sqrt(qss + eps)) * scale;
-                        float ki = (float) (1.0 / Math.sqrt(kss + eps));
-                        for (int d = 0; d < headDim; d++) {
-                            set(qg, gBase + go + d, get(cx, cBase + go + d) * qi);
-                            set(kg, gBase + go + d, get(cx, cBase + kOff + go + d) * ki);
+                        for (int head = 0; head < heads; head++) {
+                            int dst = hBase + head * headDim;
+                            int src = gBase + (head % groups) * headDim;
+                            int vs = cBase + vOff + head * headDim;
+                            for (int d = 0; d < headDim; d++) {
+                                set(qo, dst + d, get(qg, src + d));
+                                set(ko, dst + d, get(kg, src + d));
+                                set(vo, dst + d, get(cx, vs + d));
+                            }
                         }
-                    }
-                    for (int head = 0; head < heads; head++) {
-                        int dst = hBase + head * headDim;
-                        int src = gBase + (head % groups) * headDim;
-                        int vs = cBase + vOff + head * headDim;
-                        for (int d = 0; d < headDim; d++) {
-                            set(qo, dst + d, get(qg, src + d));
-                            set(ko, dst + d, get(kg, src + d));
-                            set(vo, dst + d, get(cx, vs + d));
-                        }
-                    }
-                });
+                    });
+        } finally {
+            Reference.reachabilityFence(conv);
+            Reference.reachabilityFence(qGroup);
+            Reference.reachabilityFence(kGroup);
+            Reference.reachabilityFence(q);
+            Reference.reachabilityFence(k);
+            Reference.reachabilityFence(v);
+        }
     }
 
     /** gate = softplus(alpha + dtBias) * A; beta = sigmoid(betaProjection). */
@@ -158,6 +179,12 @@ public final class GatedDeltaNet {
             float b = get(br, i);
             set(bo, i, 1.0f / (1.0f + (float) Math.exp(-b)));
         }
+        Reference.reachabilityFence(alpha);
+        Reference.reachabilityFence(betaProjection);
+        Reference.reachabilityFence(dtBias);
+        Reference.reachabilityFence(a);
+        Reference.reachabilityFence(gate);
+        Reference.reachabilityFence(beta);
     }
 
     /** Stateful delta recurrence, sequential over rows and parallel over independent heads. */
@@ -178,12 +205,24 @@ public final class GatedDeltaNet {
         Raw gr = Raw.f32(gate, "gate"), br = Raw.f32(beta, "beta");
         Raw sr = Raw.f32(state, "state"), or = Raw.f32(output, "output");
         Raw skr = Raw.f32(sk, "sk"), dr = Raw.f32(delta, "delta");
-        if (VectorGatedDeltaNet.applies(headDim)) {
-            VectorGatedDeltaNet.scan(qr, kr, vr, gr, br, sr, or, skr, dr, rows, heads, headDim);
-            return;
+        try {
+            if (VectorGatedDeltaNet.applies(headDim)) {
+                VectorGatedDeltaNet.scan(qr, kr, vr, gr, br, sr, or, skr, dr, rows, heads, headDim);
+                return;
+            }
+            if (geometryUncovered(headDim)) PerformanceCliff.GDN_SCALAR.report();
+            scanScalar(qr, kr, vr, gr, br, sr, or, skr, dr, rows, heads, headDim);
+        } finally {
+            Reference.reachabilityFence(q);
+            Reference.reachabilityFence(k);
+            Reference.reachabilityFence(v);
+            Reference.reachabilityFence(gate);
+            Reference.reachabilityFence(beta);
+            Reference.reachabilityFence(state);
+            Reference.reachabilityFence(output);
+            Reference.reachabilityFence(sk);
+            Reference.reachabilityFence(delta);
         }
-        if (geometryUncovered(headDim)) PerformanceCliff.GDN_SCALAR.report();
-        scanScalar(qr, kr, vr, gr, br, sr, or, skr, dr, rows, heads, headDim);
     }
 
     /**
@@ -260,16 +299,23 @@ public final class GatedDeltaNet {
             float eps) {
         Raw in = Raw.f32(input, "input"), zr = Raw.f32(z, "z");
         Raw w = Raw.f32(weight, "weight"), out = Raw.f32(output, "output");
-        Parallel.forLoop(
-                rows,
-                row -> {
-                    for (int head = 0; head < heads; head++) {
-                        int base = (row * heads + head) * headDim;
-                        float ss = Norms.sumOfSquares(input, base, headDim);
-                        float inv = (float) (1.0 / Math.sqrt(ss / headDim + eps));
-                        gatedScale(in, zr, w, out, base, headDim, inv);
-                    }
-                });
+        try {
+            Parallel.forLoop(
+                    rows,
+                    row -> {
+                        for (int head = 0; head < heads; head++) {
+                            int base = (row * heads + head) * headDim;
+                            float ss = Norms.sumOfSquares(input, base, headDim);
+                            float inv = (float) (1.0 / Math.sqrt(ss / headDim + eps));
+                            gatedScale(in, zr, w, out, base, headDim, inv);
+                        }
+                    });
+        } finally {
+            Reference.reachabilityFence(input);
+            Reference.reachabilityFence(z);
+            Reference.reachabilityFence(weight);
+            Reference.reachabilityFence(output);
+        }
     }
 
     /** {@code out = in * inv * w * silu(z)} over one head. */
