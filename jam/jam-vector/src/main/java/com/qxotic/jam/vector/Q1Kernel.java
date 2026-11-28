@@ -72,17 +72,22 @@ final class Q1Kernel {
      * order. Lane counts of 4/8/16 all divide 64, so a bit chunk never straddles the two longs.
      */
     private static void dequantizeRow(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
         int kblocks = dim1 / QK;
         long firstBlock = rowElemOffset / QK;
         int lanes = F_SPECIES.length();
         for (int blk = 0; blk < kblocks; blk++) {
-            long bo = (firstBlock + blk) * BYTES;
-            int dBits = Float.floatToRawIntBits(readFloat16(w, bo));
+            long bo = wb + (firstBlock + blk) * BYTES;
+            int dBits = Float.floatToRawIntBits(readFloat16(ws, bo));
             // MEASURED (see Q1_0FloatTensor.vectorDot): the shared readLong helper compiles
             // slower in these bit-unpack loops - keep the local little-endian layout read.
-            long lo = w.get(LONG_LE, bo + 2);
-            long hi = w.get(LONG_LE, bo + 10);
+            long lo = ws.get(LONG_LE, bo + 2);
+            long hi = ws.get(LONG_LE, bo + 10);
             long base = dstBase + (long) blk * QK * 4;
             for (int g = 0; g < QK; g += lanes) {
                 long bits = g < 64 ? lo >>> g : hi >>> (g - 64);

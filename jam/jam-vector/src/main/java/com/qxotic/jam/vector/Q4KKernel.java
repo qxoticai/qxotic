@@ -107,24 +107,27 @@ final class Q4KKernel {
 
     /** Dequantize one Q4_K weight row run (block-aligned) into {@code dst} at {@code dstBase}. */
     static void dequantizeRow(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
         int kblocks = dim1 / BLOCK;
         long firstBlock = rowElemOffset / BLOCK;
-        final MemorySegment ws = VectorSupport.vectorSegment(w);
-        final long wb = VectorSupport.vectorBase(w);
         for (int blk = 0; blk < kblocks; blk++) {
-            long b = (firstBlock + blk) * TYPE;
-            float d = readFloat16(w, b);
-            float dmin = readFloat16(w, b + 2);
-            long packedSc = packedScales(w, b + 4);
-            long packedMn = packedMins(w, b + 4);
+            long b = wb + (firstBlock + blk) * TYPE;
+            float d = readFloat16(ws, b);
+            float dmin = readFloat16(ws, b + 2);
+            long packedSc = packedScales(ws, b + 4);
+            long packedMn = packedMins(ws, b + 4);
             long o = dstBase + (long) blk * BLOCK * 4;
             for (int g = 0; g < 4; g++) {
                 float sc0 = d * (int) ((packedSc >>> (16 * g)) & 0xFF);
                 float mn0 = -(dmin * (int) ((packedMn >>> (16 * g)) & 0xFF));
                 float sc1 = d * (int) ((packedSc >>> (16 * g + 8)) & 0xFF);
                 float mn1 = -(dmin * (int) ((packedMn >>> (16 * g + 8)) & 0xFF));
-                long qs = wb + b + 16 + g * 32, og = o + g * 64 * 4L;
+                long qs = b + 16 + g * 32, og = o + g * 64 * 4L;
                 // per 16-byte chunk: low nibbles -> 16 elements, high nibbles -> 16 elements at +32
                 pair(ws, qs, sc0, mn0, sc1, mn1, dst, og);
                 pair(ws, qs + 16, sc0, mn0, sc1, mn1, dst, og + 16 * 4L);

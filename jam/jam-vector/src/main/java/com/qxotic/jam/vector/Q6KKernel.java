@@ -56,28 +56,31 @@ final class Q6KKernel {
 
     /** Dequantize one Q6_K weight row run (block-aligned) into {@code dst} at {@code dstBase}. */
     static void dequantizeRow(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
         int kblocks = dim1 / BLOCK;
         long firstBlock = rowElemOffset / BLOCK;
-        final MemorySegment ws = VectorSupport.vectorSegment(w);
-        final long wb = VectorSupport.vectorBase(w);
         for (int blk = 0; blk < kblocks; blk++) {
-            long b = (firstBlock + blk) * TYPE;
-            float d = readFloat16(w, b + 208);
+            long b = wb + (firstBlock + blk) * TYPE;
+            float d = readFloat16(ws, b + 208);
             long sc = b + 192;
             long o = dstBase + (long) blk * BLOCK * 4;
             // 16 groups of 16 elements. The 6-bit unpack runs in 32-bit lanes: a byte shift
             // costs C2 a 5-uop widen/shift/mask/pack sequence, an int shift one uop (measured
             // 4.9 vs 16 Gelem/s decode).
             for (int h = 0; h < 2; h++) {
-                long ql = wb + b + h * 64, qh = wb + b + 128 + h * 32, s8 = sc + h * 8;
+                long ql = b + h * 64, qh = b + 128 + h * 32, s8 = sc + h * 8;
                 long oh = o + h * 128 * 4L;
                 for (int c = 0; c < 2; c++) {
                     long qlc = ql + c * 16, qhc = qh + c * 16, oc = oh + c * 16 * 4L;
-                    group(ws, qlc, 0, qhc, 0, d * readByte(w, s8 + c), dst, oc);
-                    group(ws, qlc + 32, 0, qhc, 2, d * readByte(w, s8 + 2 + c), dst, oc + 32 * 4L);
-                    group(ws, qlc, 4, qhc, 4, d * readByte(w, s8 + 4 + c), dst, oc + 64 * 4L);
-                    group(ws, qlc + 32, 4, qhc, 6, d * readByte(w, s8 + 6 + c), dst, oc + 96 * 4L);
+                    group(ws, qlc, 0, qhc, 0, d * readByte(ws, s8 + c), dst, oc);
+                    group(ws, qlc + 32, 0, qhc, 2, d * readByte(ws, s8 + 2 + c), dst, oc + 32 * 4L);
+                    group(ws, qlc, 4, qhc, 4, d * readByte(ws, s8 + 4 + c), dst, oc + 64 * 4L);
+                    group(ws, qlc + 32, 4, qhc, 6, d * readByte(ws, s8 + 6 + c), dst, oc + 96 * 4L);
                 }
             }
         }

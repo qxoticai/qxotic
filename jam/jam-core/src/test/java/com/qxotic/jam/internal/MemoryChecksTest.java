@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class MemoryChecksTest {
@@ -30,6 +32,45 @@ class MemoryChecksTest {
 
         assertThrows(
                 IllegalStateException.class, () -> MemoryChecks.requireNative(segment, "operand"));
+    }
+
+    @Test
+    void nativeRequirementRejectsCrossThreadConfinedSegments() throws Exception {
+        CountDownLatch allocated = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<MemorySegment> foreign = new AtomicReference<>();
+        Thread owner =
+                Thread.ofPlatform()
+                        .start(
+                                () -> {
+                                    try (Arena confined = Arena.ofConfined()) {
+                                        foreign.set(confined.allocate(16));
+                                        allocated.countDown();
+                                        done.await();
+                                    } catch (InterruptedException e) {
+                                        Thread.currentThread().interrupt();
+                                    }
+                                });
+        try {
+            allocated.await();
+            assertThrows(
+                    WrongThreadException.class,
+                    () -> MemoryChecks.requireNative(foreign.get(), "operand"));
+        } finally {
+            done.countDown();
+            owner.join();
+        }
+    }
+
+    @Test
+    void writableRequirementRejectsReadOnlySegments() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment rw = arena.allocate(16);
+            assertDoesNotThrow(() -> MemoryChecks.requireWritable(rw, "result R"));
+            assertThrows(
+                    UnsupportedOperationException.class,
+                    () -> MemoryChecks.requireWritable(rw.asReadOnly(), "result R"));
+        }
     }
 
     @Test

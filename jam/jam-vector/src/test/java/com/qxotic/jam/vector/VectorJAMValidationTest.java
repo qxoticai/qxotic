@@ -7,6 +7,8 @@ import com.qxotic.jam.JAM;
 import com.qxotic.jam.internal.GGMLType;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class VectorJAMValidationTest {
@@ -59,6 +61,54 @@ class VectorJAMValidationTest {
                     IllegalStateException.class, () -> mm(closed(weightBytes(JAM.Q8_0)), a, r));
             assertThrows(IllegalStateException.class, () -> mm(w, closed(A_BYTES), r));
             assertThrows(IllegalStateException.class, () -> mm(w, a, closed(R_BYTES)));
+        }
+    }
+
+    @Test
+    void rejectsReadOnlyResultButAllowsReadOnlyInputs() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment w = weight(arena, JAM.Q8_0);
+            MemorySegment a = arena.allocate(A_BYTES, 64);
+            MemorySegment r = arena.allocate(R_BYTES, 64);
+
+            assertEquals(JAM.OK, mm(w.asReadOnly(), a.asReadOnly(), r));
+            assertThrows(UnsupportedOperationException.class, () -> mm(w, a, r.asReadOnly()));
+        }
+    }
+
+    @Test
+    void rejectsCrossThreadConfinedOperand() throws Exception {
+        CountDownLatch ready = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<MemorySegment> foreignW = new AtomicReference<>();
+        AtomicReference<MemorySegment> foreignA = new AtomicReference<>();
+        AtomicReference<MemorySegment> foreignR = new AtomicReference<>();
+        Thread owner =
+                Thread.ofPlatform()
+                        .start(
+                                () -> {
+                                    try (Arena confined = Arena.ofConfined()) {
+                                        foreignW.set(weight(confined, JAM.Q8_0));
+                                        foreignA.set(confined.allocate(A_BYTES, 64));
+                                        foreignR.set(confined.allocate(R_BYTES, 64));
+                                        ready.countDown();
+                                        release.await();
+                                    } catch (InterruptedException e) {
+                                        Thread.currentThread().interrupt();
+                                    }
+                                });
+        try (Arena arena = Arena.ofConfined()) {
+            ready.await();
+            MemorySegment w = weight(arena, JAM.Q8_0);
+            MemorySegment a = arena.allocate(A_BYTES, 64);
+            MemorySegment r = arena.allocate(R_BYTES, 64);
+
+            assertThrows(WrongThreadException.class, () -> mm(foreignW.get(), a, r));
+            assertThrows(WrongThreadException.class, () -> mm(w, foreignA.get(), r));
+            assertThrows(WrongThreadException.class, () -> mm(w, a, foreignR.get()));
+        } finally {
+            release.countDown();
+            owner.join();
         }
     }
 

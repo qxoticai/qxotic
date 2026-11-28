@@ -71,6 +71,19 @@ class ScalarJAMValidationTest {
         }
     }
 
+    @Test
+    void rejectsReadOnlyResultButAllowsReadOnlyInputs() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment w = arena.allocate(weightBytes(), 64);
+            MemorySegment a = arena.allocate(A_BYTES, 64);
+            MemorySegment r = arena.allocate(R_BYTES, 64);
+            assertEquals(JAM.OK, mm(w.asReadOnly(), 0, a.asReadOnly(), 0, K, r, 0, M));
+            assertThrows(
+                    UnsupportedOperationException.class,
+                    () -> mm(w, 0, a, 0, K, r.asReadOnly(), 0, M));
+        }
+    }
+
     private static void refused(String operand, Runnable call) {
         IndexOutOfBoundsException e = assertThrows(IndexOutOfBoundsException.class, call::run);
         assertEquals(true, e.getMessage().contains(operand), e.getMessage());

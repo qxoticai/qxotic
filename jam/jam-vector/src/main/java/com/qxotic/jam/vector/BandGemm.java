@@ -10,6 +10,7 @@ import com.oracle.svm.shared.AlwaysInline;
 import com.qxotic.jam.JAM;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.ref.Reference;
 import java.nio.ByteOrder;
 import jdk.incubator.vector.FloatVector;
 
@@ -107,13 +108,19 @@ final class BandGemm {
     /**
      * Decode {@code count} elements of one weight row from element offset {@code rowElemOffset}
      * into F32 at byte offset {@code dstBase} of {@code dst} - the only part that differs between
-     * dtypes. {@code dst} is routed through {@link VectorSupport#vectorSegment}; the run always
-     * starts and ends on a quant-block boundary of the dtype.
+     * dtypes. Both {@code wSeg}/{@code wBase} and {@code dst}/{@code dstBase} are already routed
+     * through {@link VectorSupport#vectorSegment} / {@link VectorSupport#vectorBase}; the run
+     * always starts and ends on a quant-block boundary of the dtype.
      */
     @FunctionalInterface
     interface RowDequant {
         void dequantize(
-                MemorySegment w, long rowElemOffset, int count, MemorySegment dst, long dstBase);
+                MemorySegment wSeg,
+                long wBase,
+                long rowElemOffset,
+                int count,
+                MemorySegment dst,
+                long dstBase);
     }
 
     /**
@@ -157,7 +164,12 @@ final class BandGemm {
         if (n <= 0 || m <= 0) return;
         Plan plan = new Plan(n, m, k, Math.min(kcMax, k), scratch.width());
         MemorySegment packedA = scratch.packed((long) plan.tiles * NR * k);
-        new Gemm(w, wOff, a, aBase, aStride, o, oBase, oStride, deq, plan, scratch, packedA).run();
+        try {
+            new Gemm(w, wOff, a, aBase, aStride, o, oBase, oStride, deq, plan, scratch, packedA)
+                    .run();
+        } finally {
+            Reference.reachabilityFence(w);
+        }
     }
 
     /** The blocking of one gemm: k-blocks, panels, token splits and the task numbering. */
@@ -217,8 +229,8 @@ final class BandGemm {
 
     /** One gemm call: the operands, its plan, and the task bodies. */
     private static final class Gemm {
-        final MemorySegment w, a, o, pa;
-        final long wOff, aBase, oBase, pab;
+        final MemorySegment ws, a, o, pa;
+        final long wBase, wOff, aBase, oBase, pab;
         final int aStride, oStride;
         final RowDequant deq;
         final Plan plan;
@@ -237,7 +249,8 @@ final class BandGemm {
                 Plan plan,
                 Scratch scratch,
                 MemorySegment packedA) {
-            this.w = w;
+            this.ws = VectorSupport.vectorSegment(w);
+            this.wBase = VectorSupport.vectorBase(w);
             this.wOff = wOff;
             this.a = a;
             this.aBase = aBase;
@@ -316,7 +329,8 @@ final class BandGemm {
                 for (int i = 0; i < MR; i++) {
                     long dst = lin + (long) i * kcb * 4L;
                     if (row0 + i < plan.m)
-                        deq.dequantize(w, wOff + (long) (row0 + i) * plan.k + kOff, kcb, sv, dst);
+                        deq.dequantize(
+                                ws, wBase, wOff + (long) (row0 + i) * plan.k + kOff, kcb, sv, dst);
                     else sv.asSlice(dst, (long) kcb * 4L).fill((byte) 0);
                 }
                 interleave(sv, lin, sb + b * bandBytes, kcb);

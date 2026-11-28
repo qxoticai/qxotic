@@ -68,6 +68,7 @@ public final class ScalarJAM implements JAM {
                 || lda < k
                 || ldr < m) return EINVAL;
         if (m == 0 || n == 0) return OK;
+        MemoryChecks.requireWritable(r, "result R");
         // heap operands are fine here (every access is a checked accessor); the bounds are checked
         // up front all the same, so an undersized operand is refused whole, not mid-kernel
         MemoryChecks.checkSegment("weight W", w, wOff, wt, ldw, m, k);

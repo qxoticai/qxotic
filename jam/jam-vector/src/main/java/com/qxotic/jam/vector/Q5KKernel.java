@@ -56,18 +56,21 @@ final class Q5KKernel {
 
     /** Dequantize one Q5_K weight row run (block-aligned) into {@code dst} at {@code dstBase}. */
     static void dequantizeRow(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
         int kblocks = dim1 / BLOCK;
         long firstBlock = rowElemOffset / BLOCK;
-        final MemorySegment ws = VectorSupport.vectorSegment(w);
-        final long wb = VectorSupport.vectorBase(w);
         for (int blk = 0; blk < kblocks; blk++) {
-            long b = (firstBlock + blk) * TYPE;
-            float d = readFloat16(w, b);
-            float dmin = readFloat16(w, b + 2);
-            long sc = Q4KKernel.packedScales(w, b + 4);
-            long mn = Q4KKernel.packedMins(w, b + 4);
-            long qh = wb + b + 16, qs = wb + b + 48;
+            long b = wb + (firstBlock + blk) * TYPE;
+            float d = readFloat16(ws, b);
+            float dmin = readFloat16(ws, b + 2);
+            long sc = Q4KKernel.packedScales(ws, b + 4);
+            long mn = Q4KKernel.packedMins(ws, b + 4);
+            long qh = b + 16, qs = b + 48;
             long o = dstBase + (long) blk * BLOCK * 4;
             // Sub-block 2g is the low nibbles of bytes [32g, 32g+32) with bit 2g of qh, 2g+1 the
             // high nibbles with bit 2g+1. Every shift count is a literal at its call site, the

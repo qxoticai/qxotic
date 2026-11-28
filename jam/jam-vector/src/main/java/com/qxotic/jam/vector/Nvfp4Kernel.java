@@ -91,20 +91,25 @@ final class Nvfp4Kernel {
      * so element order is exact without cross-lane permutes. Scalar fallback for narrower vectors.
      */
     private static void dequantizeRow(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
         if (VectorSupport.F_SPECIES.vectorBitSize() == 512) {
-            dequantizeRow512(w, rowElemOffset, dim1, dst, dstBase);
+            dequantizeRow512(ws, wb, rowElemOffset, dim1, dst, dstBase);
             return;
         }
         int kblocks = dim1 / QK;
         long firstBlock = rowElemOffset / QK;
         for (int blk = 0; blk < kblocks; blk++) {
-            long bo = (firstBlock + blk) * BYTES;
+            long bo = wb + (firstBlock + blk) * BYTES;
             long base = dstBase + (long) blk * QK * 4;
             for (int s = 0; s < 4; s++) {
-                float d = ue4m3ToFp32(Byte.toUnsignedInt(readByte(w, bo + s)));
+                float d = ue4m3ToFp32(Byte.toUnsignedInt(readByte(ws, bo + s)));
                 for (int j = 0; j < 8; j++) {
-                    int packed = Byte.toUnsignedInt(readByte(w, bo + 4 + s * 8 + j));
+                    int packed = Byte.toUnsignedInt(readByte(ws, bo + 4 + s * 8 + j));
                     dst.set(
                             JAVA_FLOAT_UNALIGNED,
                             base + (s * 16 + j) * 4L,
@@ -120,23 +125,28 @@ final class Nvfp4Kernel {
 
     /** 512-bit vectorized dequant; see {@link #dequantizeRow}. */
     private static void dequantizeRow512(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
         int kblocks = dim1 / QK;
         long firstBlock = rowElemOffset / QK;
         ByteVector lut = ByteVector.fromArray(ByteVector.SPECIES_128, NVFP4_LUT, 0);
         for (int blk = 0; blk < kblocks; blk++) {
-            long bo = (firstBlock + blk) * BYTES;
+            long bo = wb + (firstBlock + blk) * BYTES;
             long base = dstBase + (long) blk * QK * 4;
-            float d0 = UE4M3[Byte.toUnsignedInt(readByte(w, bo))];
-            float d1 = UE4M3[Byte.toUnsignedInt(readByte(w, bo + 1))];
-            float d2 = UE4M3[Byte.toUnsignedInt(readByte(w, bo + 2))];
-            float d3 = UE4M3[Byte.toUnsignedInt(readByte(w, bo + 3))];
+            float d0 = UE4M3[Byte.toUnsignedInt(readByte(ws, bo))];
+            float d1 = UE4M3[Byte.toUnsignedInt(readByte(ws, bo + 1))];
+            float d2 = UE4M3[Byte.toUnsignedInt(readByte(ws, bo + 2))];
+            float d3 = UE4M3[Byte.toUnsignedInt(readByte(ws, bo + 3))];
             ByteVector p01 =
                     ByteVector.fromMemorySegment(
-                            ByteVector.SPECIES_128, w, bo + 4, ByteOrder.LITTLE_ENDIAN);
+                            ByteVector.SPECIES_128, ws, bo + 4, ByteOrder.LITTLE_ENDIAN);
             ByteVector p23 =
                     ByteVector.fromMemorySegment(
-                            ByteVector.SPECIES_128, w, bo + 4 + 16, ByteOrder.LITTLE_ENDIAN);
+                            ByteVector.SPECIES_128, ws, bo + 4 + 16, ByteOrder.LITTLE_ENDIAN);
             // Each packed vector holds two sub-blocks: lanes 0-7 are the first sub-block's
             // low/high nibbles, lanes 8-15 the second's. Element order per sub-block is
             // [lo(8), hi(8)], restored by the two-source 512-bit rearranges SHUF_A/SHUF_B

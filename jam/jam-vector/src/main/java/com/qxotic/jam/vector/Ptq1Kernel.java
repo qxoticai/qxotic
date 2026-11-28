@@ -52,15 +52,20 @@ final class Ptq1Kernel {
     // ponytail: scalar trit unpack, amortized over every column of the band; vectorize if a
     // short-prompt profile shows it.
     private static void dequantizeRow(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
         long firstBlock = rowElemOffset / QK;
         for (int blk = 0; blk < dim1 / QK; blk++) {
-            long bo = (firstBlock + blk) * BYTES;
-            float d = readFloat16(w, bo + D);
+            long bo = wb + (firstBlock + blk) * BYTES;
+            float d = readFloat16(ws, bo + D);
             long base = dstBase + (long) blk * QK * 4;
-            trits(w, bo, 16, 5, d, dst, base);
-            trits(w, bo + 16, 8, 5, d, dst, base + 80 * 4);
-            trits(w, bo + QH, 2, 4, d, dst, base + 120 * 4);
+            trits(ws, bo, 16, 5, d, dst, base);
+            trits(ws, bo + 16, 8, 5, d, dst, base + 80 * 4);
+            trits(ws, bo + QH, 2, 4, d, dst, base + 120 * 4);
         }
     }
 

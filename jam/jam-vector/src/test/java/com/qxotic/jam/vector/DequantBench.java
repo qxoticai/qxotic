@@ -25,12 +25,13 @@ final class DequantBench {
         for (D d : ds) {
             if (args.length > 0 && !d.name().equals(args[0])) continue;
             QuantWeights.Weight w = QuantWeights.encode(d.tag(), m, k, arena, rng);
+            MemorySegment ws = VectorSupport.vectorSegment(w.seg());
+            long wb = VectorSupport.vectorBase(w.seg());
             double best = 0;
             for (int rep = 0; rep < 150; rep++) {
                 long t0 = System.nanoTime();
                 for (int i = 0; i < 20; i++)
-                    for (int r = 0; r < m; r++)
-                        d.deq().dequantize(w.seg(), (long) r * k, k, sv, sb);
+                    for (int r = 0; r < m; r++) d.deq().dequantize(ws, wb, (long) r * k, k, sv, sb);
                 double dt = (System.nanoTime() - t0) / 1e9;
                 double eps = 20.0 * m * k / dt / 1e9;
                 if (eps > best) best = eps;

@@ -10,12 +10,20 @@ public final class MemoryChecks {
     public static void requireNative(MemorySegment segment, String name) {
         if (!segment.scope().isAlive())
             throw new IllegalStateException("jam.mm: " + name + " segment is not alive");
+        if (!segment.isAccessibleBy(Thread.currentThread()))
+            throw new WrongThreadException(
+                    "jam.mm: " + name + " segment is not accessible by the current thread");
         if (!segment.isNative())
             throw new IllegalArgumentException(
                     "jam.mm: "
                             + name
                             + " must be a NATIVE (off-heap) MemorySegment - heap/array-backed has"
                             + " no native address");
+    }
+
+    public static void requireWritable(MemorySegment segment, String name) {
+        if (segment.isReadOnly())
+            throw new UnsupportedOperationException("jam.mm: " + name + " segment is read-only");
     }
 
     public static void checkSegment(

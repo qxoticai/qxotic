@@ -2207,11 +2207,13 @@ final class Q8Kernel {
      * 34-byte block, two 16-byte int8 chunks scaled by the block's fp16 {@code d}.
      */
     static void dequantizeRow(
-            MemorySegment w, long rowElemOffset, int count, MemorySegment dst, long dstBase) {
-        // weights read through the absolute-address route like every other dequant: a vector load
-        // straight off the mapped segment miscompiles in the native image (GP fault)
-        final MemorySegment ws = VectorSupport.vectorSegment(w);
-        long blkOff = VectorSupport.vectorBase(w) + rowElemOffset / BLOCK * TYPE;
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int count,
+            MemorySegment dst,
+            long dstBase) {
+        long blkOff = wb + rowElemOffset / BLOCK * TYPE;
         long d = dstBase;
         for (int j = 0; j < count; j += BLOCK, blkOff += TYPE, d += (long) BLOCK * 4) {
             var vd = FloatVector.broadcast(F_SPECIES, readFloat16(ws, blkOff));

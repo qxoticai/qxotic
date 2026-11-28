@@ -89,6 +89,7 @@ public final class VectorJAM implements JAM {
         MemoryChecks.requireNative(w, "weight W");
         MemoryChecks.requireNative(a, "activation A");
         MemoryChecks.requireNative(r, "result R");
+        MemoryChecks.requireWritable(r, "result R");
         if (m <= 0 || n <= 0 || k <= 0 || ldw < k || lda < k || ldr < m)
             return EINVAL; // a shape no call can have, refused first as native does
         if (n == 1 || at != F32 || rt != F32 || VectorSupport.F_SPECIES.vectorBitSize() < 128)

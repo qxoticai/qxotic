@@ -57,11 +57,14 @@ final class Mxfp4Kernel {
 
     /** Dequantize one MXFP4 weight row (dim1 % 32 == 0) into {@code dst} at {@code dstBase}. */
     private static void dequantizeRow(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
         int kblocks = dim1 / QK;
         long firstBlock = rowElemOffset / QK;
-        final MemorySegment ws = VectorSupport.vectorSegment(w); // see Q8Kernel.dequantizeRow
-        final long wb = VectorSupport.vectorBase(w);
         for (int blk = 0; blk < kblocks; blk++) {
             long blockOffset = wb + (firstBlock + blk) * BYTES;
             float d = e8m0ToFp32Half(Byte.toUnsignedInt(readByte(ws, blockOffset)));

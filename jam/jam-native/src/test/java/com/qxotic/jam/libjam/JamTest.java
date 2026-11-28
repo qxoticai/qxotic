@@ -11,11 +11,14 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
@@ -757,6 +760,115 @@ class JamTest {
         } finally {
             if (before == null) System.clearProperty("jam.native.isa");
             else System.setProperty("jam.native.isa", before);
+        }
+    }
+
+    @Test
+    void rejectsReadOnlyResultButAllowsReadOnlyInputs() {
+        try (Arena ar = Arena.ofConfined()) {
+            int m = 4, n = 2, k = 16;
+            MemorySegment w = ar.allocate(4L * m * k);
+            MemorySegment a = ar.allocate(4L * n * k);
+            MemorySegment r = ar.allocate(4L * m * n);
+            assertEquals(JAM.OK, jam.mm(w.asReadOnly(), a.asReadOnly(), r, JAM.F32, m, n, k));
+            assertThrows(
+                    UnsupportedOperationException.class,
+                    () -> jam.mm(w, a, r.asReadOnly(), JAM.F32, m, n, k));
+        }
+    }
+
+    @Test
+    void rejectsCrossThreadConfinedOperand() throws Exception {
+        CountDownLatch ready = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<MemorySegment> foreign = new AtomicReference<>();
+        Thread owner =
+                Thread.ofPlatform()
+                        .start(
+                                () -> {
+                                    try (Arena confined = Arena.ofConfined()) {
+                                        foreign.set(confined.allocate(4L * 4 * 16));
+                                        ready.countDown();
+                                        release.await();
+                                    } catch (InterruptedException e) {
+                                        Thread.currentThread().interrupt();
+                                    }
+                                });
+        try (Arena ar = Arena.ofConfined()) {
+            ready.await();
+            MemorySegment local = ar.allocate(4L * 4 * 16);
+            assertThrows(
+                    WrongThreadException.class,
+                    () -> jam.mm(foreign.get(), local, local, JAM.F32, 4, 2, 16));
+            assertThrows(
+                    WrongThreadException.class,
+                    () -> jam.mm(local, foreign.get(), local, JAM.F32, 4, 2, 16));
+            assertThrows(
+                    WrongThreadException.class,
+                    () -> jam.mm(local, local, foreign.get(), JAM.F32, 4, 2, 16));
+        } finally {
+            release.countDown();
+            owner.join();
+        }
+    }
+
+    @Test
+    void ffmBindingPinsSharedArenaAcrossInFlightCall() throws Exception {
+        Assumptions.assumeTrue(
+                "ffm".equalsIgnoreCase(System.getProperty("jam.native.binding", "jni")),
+                "shared-arena downcall pinning is specific to the Panama FFM binding");
+        String beforeIsa = System.getProperty("jam.native.isa");
+        System.setProperty("jam.native.isa", "generic");
+        CountDownLatch inKernel = new CountDownLatch(1);
+        CountDownLatch closeChecked = new CountDownLatch(1);
+        JAM.Parallel pausingPool =
+                new JAM.Parallel() {
+                    @Override
+                    public int width() {
+                        return 2;
+                    }
+
+                    @Override
+                    public void run(int count, Job task) {
+                        inKernel.countDown();
+                        try {
+                            closeChecked.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        for (int i = 0; i < count; i++) task.run(i, 0);
+                    }
+                };
+        try (NativeJAM pausedJam = NativeJAM.create(pausingPool);
+                Arena shared = Arena.ofShared()) {
+            int m = 8, n = 4, k = 32;
+            MemorySegment w = shared.allocate(4L * m * k);
+            MemorySegment a = shared.allocate(4L * n * k);
+            MemorySegment r = shared.allocate(4L * m * n);
+            AtomicReference<Throwable> closerError = new AtomicReference<>();
+            Thread closer =
+                    Thread.ofPlatform()
+                            .start(
+                                    () -> {
+                                        try {
+                                            inKernel.await();
+                                            assertThrows(
+                                                    IllegalStateException.class,
+                                                    shared::close,
+                                                    "shared arena must stay pinned during FFM"
+                                                            + " jam_mm");
+                                        } catch (Throwable t) {
+                                            closerError.set(t);
+                                        } finally {
+                                            closeChecked.countDown();
+                                        }
+                                    });
+            assertEquals(JAM.OK, pausedJam.mm(w, a, r, JAM.F32, m, n, k));
+            closer.join();
+            assertNull(closerError.get());
+        } finally {
+            if (beforeIsa == null) System.clearProperty("jam.native.isa");
+            else System.setProperty("jam.native.isa", beforeIsa);
         }
     }
 }

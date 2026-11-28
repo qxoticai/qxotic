@@ -263,9 +263,9 @@ class VectorKernelTest {
             MemorySegment o = ar.allocate((long) n * m * 4, 64);
             RuntimeException boom = new IllegalStateException("row 100");
             com.qxotic.jam.vector.BandGemm.RowDequant throwing =
-                    (seg, row, count, dst, base) -> {
+                    (ws, wb, row, count, dst, base) -> {
                         if (row / k == 100) throw boom;
-                        Q8Kernel.dequantizeRow(seg, row, count, dst, base);
+                        Q8Kernel.dequantizeRow(ws, wb, row, count, dst, base);
                     };
             IllegalStateException thrown =
                     Assertions.assertThrows(

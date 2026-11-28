@@ -57,11 +57,13 @@ final class Q4Kernel {
      * (lo-8)*d into elements [0,16) and (hi-8)*d into [16,32).
      */
     static void dequantizeRow(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
-        // weights through the absolute-address route (see Q8Kernel.dequantizeRow: a vector load
-        // straight off the mapped segment miscompiles in the native image)
-        final MemorySegment ws = VectorSupport.vectorSegment(w);
-        long blkOff = VectorSupport.vectorBase(w) + rowElemOffset / BLOCK * TYPE;
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
+        long blkOff = wb + rowElemOffset / BLOCK * TYPE;
         long d = dstBase;
         for (int j = 0; j < dim1; j += BLOCK, blkOff += TYPE, d += (long) BLOCK * 4) {
             var vd = FloatVector.broadcast(F_SPECIES, readFloat16(ws, blkOff));

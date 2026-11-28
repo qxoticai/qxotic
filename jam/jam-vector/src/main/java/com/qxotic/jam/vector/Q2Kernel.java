@@ -59,13 +59,23 @@ final class Q2Kernel {
     }
 
     private static void dequantizeQ2_0(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
-        dequantizeRow(64, w, rowElemOffset, dim1, dst, dstBase);
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
+        dequantizeRow(64, ws, wb, rowElemOffset, dim1, dst, dstBase);
     }
 
     private static void dequantizePQ2_0(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
-        dequantizeRow(128, w, rowElemOffset, dim1, dst, dstBase);
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
+        dequantizeRow(128, ws, wb, rowElemOffset, dim1, dst, dstBase);
     }
 
     /**
@@ -74,7 +84,8 @@ final class Q2Kernel {
      */
     private static void dequantizeRow(
             int qk,
-            MemorySegment w,
+            MemorySegment ws,
+            long wb,
             long rowElemOffset,
             int dim1,
             MemorySegment dst,
@@ -83,11 +94,11 @@ final class Q2Kernel {
         long firstBlock = rowElemOffset / qk;
         int lanes = F_SPECIES.length();
         for (int blk = 0; blk < kblocks; blk++) {
-            long bo = (firstBlock + blk) * bytes;
-            float d = readFloat16(w, bo);
+            long bo = wb + (firstBlock + blk) * bytes;
+            float d = readFloat16(ws, bo);
             long base = dstBase + (long) blk * qk * 4;
             for (int g = 0; g < qk; g += lanes) {
-                long bits = w.get(LONG_LE, bo + 2 + g / 32 * 8) >>> (2 * g % 64);
+                long bits = ws.get(LONG_LE, bo + 2 + g / 32 * 8) >>> (2 * g % 64);
                 IntVector.broadcast(I_SPECIES, (int) bits)
                         .lanewise(VectorOperators.LSHR, LANE_SHIFT)
                         .and(3)

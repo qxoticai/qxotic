@@ -348,7 +348,7 @@ class HostPoolTest {
                     }
                 };
         ExecutorService pool = Executors.newFixedThreadPool(2);
-        try (Arena ar = Arena.ofConfined()) {
+        try (Arena ar = Arena.ofShared()) {
             NativeJAM jam = NativeJAM.create(parking);
             int m = 64, n = 4, k = 64;
             // Q8_0 prefill fans out twice (requant, then the kernel): the second fan-out is where a

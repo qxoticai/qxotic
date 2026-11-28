@@ -63,9 +63,13 @@ final class Q5Kernel {
      * 0..15 of {@code qh}, [16,32) from the high nibbles and bits 16..31.
      */
     static void dequantizeRow(
-            MemorySegment w, long rowElemOffset, int dim1, MemorySegment dst, long dstBase) {
-        final MemorySegment ws = VectorSupport.vectorSegment(w);
-        long blkOff = VectorSupport.vectorBase(w) + rowElemOffset / BLOCK * BYTES;
+            MemorySegment ws,
+            long wb,
+            long rowElemOffset,
+            int dim1,
+            MemorySegment dst,
+            long dstBase) {
+        long blkOff = wb + rowElemOffset / BLOCK * BYTES;
         long d = dstBase;
         for (int j = 0; j < dim1; j += BLOCK, blkOff += BYTES, d += (long) BLOCK * 4) {
             var vd = FloatVector.broadcast(F_SPECIES, readFloat16(ws, blkOff));

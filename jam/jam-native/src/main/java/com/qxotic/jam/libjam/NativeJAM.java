@@ -29,10 +29,13 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * per-slot scratch by the pool's width and every fan-out comes back through {@link #pfUpcall} onto
  * that pool. libjam creates no thread inside a JVM.
  *
- * <p>{@link #mm} rejects heap segments, bounds-checks each native {@link MemorySegment} against
- * what the kernel touches, and keeps them reachable across the native call. One native {@code
- * jam_mm} is reached via the JNI shim (default) or a Panama downcall, selected once via {@code
- * -Djam.native.binding} (or {@code JAM_NATIVE_BINDING}).
+ * <p>{@link #mm} rejects heap, closed, cross-thread confined, and read-only result segments,
+ * bounds-checks each native {@link MemorySegment} against what the kernel touches, and keeps them
+ * reachable across the native call. One native {@code jam_mm} is reached via the JNI shim (default)
+ * or a Panama downcall, selected once via {@code -Djam.native.binding} (or {@code
+ * JAM_NATIVE_BINDING}). The Panama binding passes operand {@link MemorySegment}s as {@code ADDRESS}
+ * parameters so shared arenas stay pinned across the call; the JNI binding passes raw addresses and
+ * relies on callers not closing a shared arena while a call is in flight.
  *
  * <p>{@code -Djam.native.isa} (or {@code JAM_NATIVE_ISA}) caps the kernel level by its jam.h name
  * ({@code generic}, {@code avx2}, {@code i8mm}, ...); unset, the best the machine has, the Apple
@@ -150,6 +153,7 @@ public final class NativeJAM implements JAM, AutoCloseable {
         MemoryChecks.requireNative(w, "weight W");
         MemoryChecks.requireNative(a, "activation A");
         MemoryChecks.requireNative(r, "result R");
+        MemoryChecks.requireWritable(r, "result R");
         if (m > 0 && n > 0 && k > 0 && ldw >= k && lda >= k
                 && ldr >= m) { // else native classifies (EINVAL)
             if ((wt & PACKED) != 0) {
@@ -170,14 +174,39 @@ public final class NativeJAM implements JAM, AutoCloseable {
             MemoryChecks.checkSegment(
                     "result R", r, rOff, rt, ldr, n, m); // [m×n] token-major: n tokens × m features
         }
-        long wa = w.address() + wOff, aa = a.address() + aOff, ra = r.address() + rOff;
         callLock.lock();
         try {
             long ctx = ctx();
             int status =
                     FFM
-                            ? mmFfm(ctx, wa, wt, ldw, aa, at, lda, ra, rt, ldr, m, n, k)
-                            : mmJni(ctx, wa, wt, ldw, aa, at, lda, ra, rt, ldr, m, n, k);
+                            ? mmFfm(
+                                    ctx,
+                                    sliceOrSelf(w, wOff),
+                                    wt,
+                                    ldw,
+                                    sliceOrSelf(a, aOff),
+                                    at,
+                                    lda,
+                                    sliceOrSelf(r, rOff),
+                                    rt,
+                                    ldr,
+                                    m,
+                                    n,
+                                    k)
+                            : mmJni(
+                                    ctx,
+                                    w.address() + wOff,
+                                    wt,
+                                    ldw,
+                                    a.address() + aOff,
+                                    at,
+                                    lda,
+                                    r.address() + rOff,
+                                    rt,
+                                    ldr,
+                                    m,
+                                    n,
+                                    k);
             Throwable failed = UPCALL_FAILURE.get();
             if (failed != null) { // a task threw inside a fan-out: the result is garbage
                 UPCALL_FAILURE.remove();
@@ -444,16 +473,25 @@ public final class NativeJAM implements JAM, AutoCloseable {
         PF_STUB = stub;
     }
 
-    /** Panama binding: downcall straight to {@code jam_mm}. */
+    /**
+     * Slice to {@code off} when in-bounds and non-zero. Valid calls have already passed {@code
+     * checkSegment}/{@code checkSpan}; invalid-shape or unknown-dtype calls fall through untouched
+     * so native classifies {@code EINVAL}/{@code EUNSUPPORTED} without touching operand memory.
+     */
+    private static MemorySegment sliceOrSelf(MemorySegment seg, long off) {
+        return off > 0 && off <= seg.byteSize() ? seg.asSlice(off) : seg;
+    }
+
+    /** Panama binding: downcall straight to {@code jam_mm} with session-pinned ADDRESS operands. */
     private static int mmFfm(
             long ctx,
-            long w,
+            MemorySegment w,
             int wt,
             int ldw,
-            long a,
+            MemorySegment a,
             int at,
             int lda,
-            long r,
+            MemorySegment r,
             int rt,
             int ldr,
             int m,
@@ -509,8 +547,8 @@ public final class NativeJAM implements JAM, AutoCloseable {
                         : bind(
                                 "jam_mm",
                                 FunctionDescriptor.of(
-                                        C_INT32, C_POINTER, C_POINTER, C_INT32, C_INT32, C_POINTER,
-                                        C_INT32, C_INT32, C_POINTER, C_INT32, C_INT32, C_INT32,
+                                        C_INT32, C_POINTER, ADDRESS, C_INT32, C_INT32, ADDRESS,
+                                        C_INT32, C_INT32, ADDRESS, C_INT32, C_INT32, C_INT32,
                                         C_INT32, C_INT32));
         // int32_t jam_pack_abi(void)
         MethodHandle abi = bind("jam_pack_abi", FunctionDescriptor.of(C_INT32));
