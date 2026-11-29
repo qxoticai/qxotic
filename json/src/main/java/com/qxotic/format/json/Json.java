@@ -312,7 +312,12 @@ public final class Json {
                     throw error("Unexpected character");
                 default:
                     if (ch == '-' || isDigit(ch)) {
-                        scanNumber();
+                        int start = pos;
+                        if (scanNumber() && !options.decimalsAsBigDecimal()) {
+                            if (Double.isInfinite(Double.parseDouble(lexeme(start)))) {
+                                throw errorAt(start, "Number out of double range", null);
+                            }
+                        }
                     } else {
                         throw error("Unexpected character");
                     }
@@ -584,7 +589,7 @@ public final class Json {
             int result = 0;
             for (int i = 0; i < 4; i++) {
                 char ch = next();
-                int digit = Character.digit(ch, 16);
+                int digit = ch < 128 ? Character.digit(ch, 16) : -1;
                 if (digit < 0) {
                     throw error("Invalid hex digit");
                 }
@@ -646,8 +651,6 @@ public final class Json {
             }
         }
 
-        private static final long LONG_OVERFLOW_THRESHOLD = Long.MAX_VALUE / 10;
-
         private Number parseNumber() {
             int start = pos;
             boolean hasDecimal = scanNumber();
@@ -668,21 +671,27 @@ public final class Json {
                 return d;
             }
 
-            // Integer - inline Long accumulation over validated digits
+            // Integer - accumulate negatively (JDK Long.parseLong idiom) so Long.MIN_VALUE never
+            // wraps
             int i = start;
             boolean negative = input.charAt(i) == '-';
             if (negative) i++;
+            long limit = negative ? Long.MIN_VALUE : -Long.MAX_VALUE;
+            long multmin = limit / 10;
 
             long value = 0;
             while (i < pos) {
                 int digit = input.charAt(i++) - '0';
-                if (value > LONG_OVERFLOW_THRESHOLD
-                        || (value == LONG_OVERFLOW_THRESHOLD && digit > (negative ? 8 : 7))) {
+                if (value < multmin) {
                     return new BigInteger(lexeme(start));
                 }
-                value = value * 10 + digit;
+                value *= 10;
+                if (value < limit + digit) {
+                    return new BigInteger(lexeme(start));
+                }
+                value -= digit;
             }
-            return negative ? -value : value;
+            return negative ? value : -value;
         }
 
         // === Utilities ===
@@ -1124,26 +1133,36 @@ public final class Json {
             }
 
             int start = position;
-            while (start > 0) {
+            int minStart = Math.max(0, position - 80);
+            while (start > minStart) {
                 char ch = input.charAt(start - 1);
                 if (ch == '\n' || ch == '\r') {
                     break;
                 }
                 start--;
             }
+            boolean leftEllipsis =
+                    start > 0 && input.charAt(start - 1) != '\n' && input.charAt(start - 1) != '\r';
 
             int end = position;
-            while (end < input.length()) {
+            int maxEnd = Math.min(input.length(), position + 80);
+            while (end < maxEnd) {
                 char ch = input.charAt(end);
                 if (ch == '\n' || ch == '\r') {
                     break;
                 }
                 end++;
             }
+            boolean rightEllipsis =
+                    end < input.length() && input.charAt(end) != '\n' && input.charAt(end) != '\r';
 
-            String lineText = input.subSequence(start, end).toString();
-            int caret = Math.max(0, Math.min(position - start, lineText.length()));
-            return base + "\n" + lineText + "\n" + " ".repeat(caret) + "^";
+            String snippet =
+                    (leftEllipsis ? "..." : "")
+                            + input.subSequence(start, end)
+                            + (rightEllipsis ? "..." : "");
+            int caret =
+                    (leftEllipsis ? 3 : 0) + Math.max(0, Math.min(position - start, end - start));
+            return base + "\n" + snippet + "\n" + " ".repeat(caret) + "^";
         }
     }
 

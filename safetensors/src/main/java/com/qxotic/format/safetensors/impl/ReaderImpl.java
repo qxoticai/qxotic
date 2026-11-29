@@ -267,7 +267,9 @@ class ReaderImpl {
      */
     static void validateTensors(Collection<TensorEntry> tensors) {
         List<TensorEntry> sorted = new ArrayList<>(tensors);
-        sorted.sort(Comparator.comparingLong(TensorEntry::byteOffset));
+        sorted.sort(
+                Comparator.comparingLong(TensorEntry::byteOffset)
+                        .thenComparingLong(TensorEntry::byteSize));
         long expectedOffset = 0;
         for (TensorEntry tensor : sorted) {
             long end = Math.addExact(tensor.byteOffset(), tensor.byteSize()); // a long, or throws

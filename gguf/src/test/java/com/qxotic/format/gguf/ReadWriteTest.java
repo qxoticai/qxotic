@@ -117,6 +117,29 @@ public class ReadWriteTest extends GGUFTest {
     }
 
     @Test
+    public void testTruncatedHeaderWithHugeCountsThrowsEofWithoutOom(@TempDir Path tempDir)
+            throws IOException {
+        // Valid magic + v3 + 50M tensor_count + 50M metadata_kv_count + 100 MiB key string length
+        ByteBuffer buf = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(0x46554747); // GGUF
+        buf.putInt(3); // version 3
+        buf.putLong(50_000_000L); // tensor_count
+        buf.putLong(50_000_000L); // metadata_kv_count
+        buf.putLong(100_000_000L); // first key string length
+        byte[] bytes = buf.array();
+
+        // Streaming channel path
+        assertThrows(
+                java.io.EOFException.class,
+                () -> GGUF.read(Channels.newChannel(new ByteArrayInputStream(bytes))));
+
+        // Seekable file path
+        Path file = tempDir.resolve("truncated.gguf");
+        Files.write(file, bytes);
+        assertThrows(java.io.EOFException.class, () -> GGUF.read(file));
+    }
+
+    @Test
     public void testHeaderIsLittleEndianRegardlessOfPlatform() throws IOException {
         byte[] ggufBytes = writeToBytes(Builder.newBuilder().putString("foo", "bar").build());
         // "GGUF" magic, then uint32 version 3, then uint64 tensor count 0 and kv count 1.

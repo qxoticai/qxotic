@@ -14,6 +14,16 @@ class JsonErrorHandlingTest {
     }
 
     @Test
+    void testLongSingleLineErrorSnippetIsBounded() {
+        String huge = "[" + "1,".repeat(50_000) + "@]";
+        Json.ParseException e = assertThrows(Json.ParseException.class, () -> Json.parse(huge));
+        assertTrue(
+                e.getMessage().length() < 400,
+                "unbounded error length: " + e.getMessage().length());
+        assertTrue(e.getMessage().contains("..."));
+    }
+
+    @Test
     void testErrorHasColumnNumber() {
         Json.ParseException e =
                 assertThrows(Json.ParseException.class, () -> Json.parse("{\"key\":,\n}"));

@@ -69,6 +69,13 @@ public class TensorEntryTest {
     }
 
     @Test
+    public void testCreateRejectsNegativeDimension() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> TensorEntry.create("weights", DType.F32, new long[] {2, -1}, 0));
+    }
+
+    @Test
     public void testWithOffsetRejectsNegativeOffset() {
         TensorEntry original = TensorEntry.create("weights", DType.F32, new long[] {10}, 100);
 

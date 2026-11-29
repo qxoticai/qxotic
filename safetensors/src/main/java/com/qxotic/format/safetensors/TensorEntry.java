@@ -17,6 +17,11 @@ public final class TensorEntry {
         if (byteOffset < 0) {
             throw new IllegalArgumentException("offset must be non-negative: " + byteOffset);
         }
+        for (long dim : shape) {
+            if (dim < 0) {
+                throw new IllegalArgumentException("shape dimensions must be non-negative: " + dim);
+            }
+        }
         this.name = name;
         this.dtype = dtype;
         this.shape = shape.clone();

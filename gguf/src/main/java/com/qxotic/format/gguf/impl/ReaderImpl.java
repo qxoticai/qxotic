@@ -10,9 +10,11 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.ReadableByteChannel;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
@@ -45,7 +47,7 @@ final class ReaderImpl {
         int tensorCount = readHeader(byteChannel); // gguf_header_t header;
         // Tensor infos, which can be used to locate the tensor data.
         // gguf_tensor_info_t tensor_infos[header.tensor_count];
-        Map<String, TensorEntry> tensorInfos = new LinkedHashMap<>(tensorCount);
+        Map<String, TensorEntry> tensorInfos = new LinkedHashMap<>(Math.min(tensorCount, 1024));
         for (int i = 0; i < tensorCount; ++i) {
             TensorEntry ti = readTensorEntry(byteChannel);
             if (tensorInfos.containsKey(ti.name())) {
@@ -212,15 +214,44 @@ final class ReaderImpl {
         return new String(readStringBytes(byteChannel), StandardCharsets.UTF_8);
     }
 
+    private static final int STREAM_INITIAL_BYTES = 64 * 1024;
+    private static final int STREAM_INITIAL_ELEMS = 4096;
+
+    private static void requireRemaining(ReadableByteChannel byteChannel, long requiredBytes)
+            throws IOException {
+        if (byteChannel instanceof SeekableByteChannel) {
+            SeekableByteChannel sbc = (SeekableByteChannel) byteChannel;
+            long remaining = sbc.size() - sbc.position();
+            if (requiredBytes > remaining) {
+                throw new EOFException("Unexpected end of stream: the file is truncated");
+            }
+        }
+    }
+
     private byte[] readStringBytes(ReadableByteChannel byteChannel) throws IOException {
         // A string in GGUF.
         // The length of the string, in bytes.
         int len =
                 plausible(
                         readLong(byteChannel), MAX_STRING_BYTES, "string length"); // uint64_t len;
-        // The string as a UTF-8 non-null-terminated string.
-        byte[] bytes = new byte[len]; // char string[len];
-        readBytes(byteChannel, bytes);
+        requireRemaining(byteChannel, len);
+        if (len <= STREAM_INITIAL_BYTES || byteChannel instanceof SeekableByteChannel) {
+            byte[] bytes = new byte[len]; // char string[len];
+            readBytes(byteChannel, bytes);
+            return bytes;
+        }
+        // Streaming channel: grow proportionally to bytes actually read so a tiny corrupt header
+        // cannot trigger a 256 MiB allocation before hitting EOF.
+        byte[] bytes = new byte[STREAM_INITIAL_BYTES];
+        int filled = 0;
+        while (filled < len) {
+            int chunk = Math.min(len - filled, bytes.length - filled);
+            readFully(byteChannel, ByteBuffer.wrap(bytes, filled, chunk));
+            filled += chunk;
+            if (filled < len && filled == bytes.length) {
+                bytes = Arrays.copyOf(bytes, Math.min(len, bytes.length * 2));
+            }
+        }
         return bytes;
     }
 
@@ -254,8 +285,9 @@ final class ReaderImpl {
                 plausible(readLong(byteChannel), MAX_COUNT, "metadata_kv_count");
         // The metadata key-value pairs.
         // gguf_metadata_kv_t metadata_kv[metadata_kv_count];
-        this.metadata = new LinkedHashMap<>(metadataKeyValueCount);
-        this.metadataTypes = new LinkedHashMap<>(metadataKeyValueCount);
+        int initialMetaCap = Math.min(metadataKeyValueCount, 1024);
+        this.metadata = new LinkedHashMap<>(initialMetaCap);
+        this.metadataTypes = new LinkedHashMap<>(initialMetaCap);
         for (int i = 0; i < metadataKeyValueCount; ++i) {
             // The key of the metadata. It is a standard GGUF string, with the following caveats:
             // - It must be a valid ASCII string.
@@ -327,58 +359,102 @@ final class ReaderImpl {
         this.metadataTypes.put(key, TypeDescriptor.array(componentType));
         // Number of elements, not bytes.
         int len = plausible(readLong(byteChannel), MAX_COUNT, "array length"); // uint64_t len;
+        int elemMinBytes;
+        switch (componentType) {
+            case UINT8:
+            case INT8:
+            case BOOL:
+                elemMinBytes = 1;
+                break;
+            case UINT16:
+            case INT16:
+                elemMinBytes = 2;
+                break;
+            case UINT32:
+            case INT32:
+            case FLOAT32:
+                elemMinBytes = 4;
+                break;
+            case UINT64:
+            case INT64:
+            case FLOAT64:
+            case STRING:
+                elemMinBytes = 8;
+                break;
+            default:
+                throw new GGUFFormatException("Found array of unknown type " + componentType);
+        }
+        requireRemaining(byteChannel, (long) len * elemMinBytes);
+        boolean direct = len <= STREAM_INITIAL_ELEMS || byteChannel instanceof SeekableByteChannel;
+        int init = direct ? len : STREAM_INITIAL_ELEMS;
         // The array of values.
         // gguf_metadata_value_t array[len];
         switch (componentType) {
             case UINT8:
             case INT8:
-                byte[] bytes = new byte[len];
+                byte[] bytes = new byte[init];
                 for (int i = 0; i < len; ++i) {
+                    if (i == bytes.length)
+                        bytes = Arrays.copyOf(bytes, Math.min(len, bytes.length * 2));
                     bytes[i] = readByte(byteChannel);
                 }
                 return bytes;
             case UINT16:
             case INT16:
-                short[] shorts = new short[len];
+                short[] shorts = new short[init];
                 for (int i = 0; i < len; ++i) {
+                    if (i == shorts.length)
+                        shorts = Arrays.copyOf(shorts, Math.min(len, shorts.length * 2));
                     shorts[i] = readShort(byteChannel);
                 }
                 return shorts;
             case UINT32:
             case INT32:
-                int[] ints = new int[len];
+                int[] ints = new int[init];
                 for (int i = 0; i < len; ++i) {
+                    if (i == ints.length)
+                        ints = Arrays.copyOf(ints, Math.min(len, ints.length * 2));
                     ints[i] = readInt(byteChannel);
                 }
                 return ints;
             case UINT64:
             case INT64:
-                long[] longs = new long[len];
+                long[] longs = new long[init];
                 for (int i = 0; i < len; ++i) {
+                    if (i == longs.length)
+                        longs = Arrays.copyOf(longs, Math.min(len, longs.length * 2));
                     longs[i] = readLong(byteChannel);
                 }
                 return longs;
             case FLOAT32:
-                float[] floats = new float[len];
+                float[] floats = new float[init];
                 for (int i = 0; i < len; ++i) {
+                    if (i == floats.length)
+                        floats = Arrays.copyOf(floats, Math.min(len, floats.length * 2));
                     floats[i] = readFloat(byteChannel);
                 }
                 return floats;
             case FLOAT64:
-                double[] doubles = new double[len];
+                double[] doubles = new double[init];
                 for (int i = 0; i < len; ++i) {
+                    if (i == doubles.length)
+                        doubles = Arrays.copyOf(doubles, Math.min(len, doubles.length * 2));
                     doubles[i] = readDouble(byteChannel);
                 }
                 return doubles;
             case BOOL:
-                boolean[] booleans = new boolean[len];
+                boolean[] booleans = new boolean[init];
                 for (int i = 0; i < len; ++i) {
+                    if (i == booleans.length)
+                        booleans = Arrays.copyOf(booleans, Math.min(len, booleans.length * 2));
                     booleans[i] = readBoolean(byteChannel);
                 }
                 return booleans;
             case STRING:
-                String[] strings = new String[len];
+                String[] strings = new String[init];
                 for (int i = 0; i < len; ++i) {
+                    if (i == strings.length)
+                        strings = Arrays.copyOf(strings, Math.min(len, strings.length * 2));
                     strings[i] = readString(byteChannel);
                 }
                 return strings;

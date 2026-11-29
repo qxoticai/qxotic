@@ -95,6 +95,28 @@ public class SafetensorsReadWriteTest extends SafetensorsTest {
     }
 
     @Test
+    public void testZeroByteTensorSharingStartOffsetAndReservedKey() throws IOException {
+        // Non-empty tensor first, 0-byte tensor second at offset 0: valid per upstream spec
+        Safetensors zeroShared =
+                Builder.newBuilder()
+                        .putTensor(TensorEntry.create("nonempty", DType.F32, new long[] {2}, 0))
+                        .putTensor(TensorEntry.create("empty", DType.F32, new long[] {0}, 0))
+                        .build();
+        SafetensorsTest.testSerialization(zeroShared);
+
+        // Reserved "__metadata__" tensor name must not clobber header metadata
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        Builder.newBuilder()
+                                .putMetadataKey("k", "v")
+                                .putTensor(
+                                        TensorEntry.create(
+                                                "__metadata__", DType.F32, new long[] {1}, 0))
+                                .build());
+    }
+
+    @Test
     public void testTensors() {
         Safetensors st =
                 Builder.newBuilder()

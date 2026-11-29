@@ -124,6 +124,24 @@ class JsonNumberTest {
     }
 
     @Test
+    void testMinLongBoundaryAndNegativeOverflowPromoteToBigInteger() {
+        assertEquals(Long.MIN_VALUE, Json.parse("-9223372036854775808"));
+        assertEquals(new BigInteger("-92233720368547758085"), Json.parse("-92233720368547758085"));
+        assertEquals(new BigInteger("-9223372036854775809"), Json.parse("-9223372036854775809"));
+        assertEquals(Long.MAX_VALUE, Json.parse("9223372036854775807"));
+        assertEquals(new BigInteger("9223372036854775808"), Json.parse("9223372036854775808"));
+    }
+
+    @Test
+    void testIsValidMatchesParseOnDoubleOverflowAndRejectsNonAsciiHexEscape() {
+        Json.ParseOptions doubles = Json.ParseOptions.defaults().decimalsAsBigDecimal(false);
+        assertFalse(Json.isValid("1e400", doubles));
+        assertThrows(Json.ParseException.class, () -> Json.parse("1e400", doubles));
+        // Arabic-Indic digit zero (U+0660) is not an ASCII hex digit per RFC 8259
+        assertThrows(Json.ParseException.class, () -> Json.parse("\"\\u\u0660000\""));
+    }
+
+    @Test
     void testLargeDecimal() {
         String json = "12345678901234567890.12345678901234567890";
         Object parsed = Json.parse(json);

@@ -65,6 +65,13 @@ final class WriterImpl {
             json.put(ReaderImpl.METADATA_KEY, metadata);
         }
         for (TensorEntry entry : tensorEntries) {
+            if (ReaderImpl.METADATA_KEY.equals(entry.name())) {
+                throw new IllegalArgumentException(
+                        "Tensor name cannot be reserved key '" + ReaderImpl.METADATA_KEY + "'");
+            }
+            if (json.containsKey(entry.name())) {
+                throw new IllegalArgumentException("Duplicate tensor name: " + entry.name());
+            }
             long start = entry.byteOffset();
             long end = Math.addExact(start, entry.byteSize());
             // insertion-ordered: Map.of iterates in a per-JVM random order, and the header bytes
