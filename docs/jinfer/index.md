@@ -88,7 +88,7 @@ Architecture dispatch comes from providers on the classpath.
 | Gemma 4 | chat, vision with an mmproj (E2B, E4B, 12B), E2B conformer audio, MTP |
 | EmbeddingGemma 2 | embeddings of text, and of images, audio and video with its mmproj |
 | Qwen 3 | embeddings, reranking |
-| Qwen 3.5 | chat, vision, MTP, decisions (d3), ternary weights (PrismML Ternary Bonsai 2) |
+| Qwen 3.5 | chat, vision, MTP, decisions (d3), ternary weights (PrismML Ternary Bonsai 2 and 2.5) |
 | LFM 2.5 | chat, embeddings, ColBERT reranking, VL projection |
 | LFM3 | chat, vision (LFM3-VL, Omni), audio input and spoken replies (Omni), decisions (d1, d1-Omni) |
 | Laguna XS 2.1 | chat |

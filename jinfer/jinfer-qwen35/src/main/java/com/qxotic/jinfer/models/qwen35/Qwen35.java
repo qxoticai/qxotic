@@ -252,7 +252,7 @@ public final class Qwen35
                     Views.checkAlive(weights.tokenEmbedding, "tokenEmbedding");
                     Convert.gatherToF32(
                             weights.tokenEmbedding, tokens, 0, rows, state.residual, 0, dim);
-                    if (hadamard != null) hadamard.inverse(state.residual, rows, dim);
+                    restore(weights.tokenEmbedding, state.residual, rows);
                     for (Placed placed : media)
                         Convert.copyF32(
                                 placed.rows(),
@@ -307,9 +307,9 @@ public final class Qwen35
                             weights.outputNorm,
                             dim,
                             configuration.rmsNormEps);
-                    MemoryView<MemorySegment> x = folded(state, state.normed, 1, dim);
-                    // the head's rows, dequantized into branch scratch ([b, dim], free on dense &
-                    // MoE)
+                    MemoryView<MemorySegment> x =
+                            headInput(state, weights.outputWeight, state.normed, 1);
+                    // the head's rows, dequantized into the branch scratch: [b, dim], free here
                     MemoryView<MemorySegment> scratch = state.branch;
                     int chunk =
                             Math.toIntExact(Math.min(tokens.length, scratch.logicalSize() / dim));
@@ -364,7 +364,7 @@ public final class Qwen35
         Views.checkAlive(weights.tokenEmbedding, "tokenEmbedding");
         Convert.gatherToF32(
                 weights.tokenEmbedding, tokens, 0, rows, state.residual, 0, c.embeddingLength);
-        if (hadamard != null) hadamard.inverse(state.residual, rows, c.embeddingLength);
+        restore(weights.tokenEmbedding, state.residual, rows);
         if (c.hasMtp()) {
             Convert.gatherToF32(
                     weights.nextn.tokenEmbedding,
@@ -374,6 +374,7 @@ public final class Qwen35
                     state.normed,
                     0,
                     c.embeddingLength);
+            restore(weights.nextn.tokenEmbedding, state.normed, rows);
             mtpInputs(state, state.normed, rows);
         }
         for (int layer = 0; layer < c.numberOfLayers; layer++)
@@ -514,23 +515,53 @@ public final class Qwen35
         RoPE.fill(state.ropeCos, state.ropeSin, ropePosition, 1, weights.ropeHalf, weights.rope);
         Norms.rmsnorm(state.mtpConcat, dim, hidden, 0, nextn.hiddenNorm, dim, c.rmsNormEps);
         Convert.copyToF32(nextn.tokenEmbedding, (long) token * dim, state.normed, 0, dim);
+        restore(nextn.tokenEmbedding, state.normed, 1);
         Norms.rmsnorm(state.mtpConcat, 0, state.normed, 0, nextn.embeddingNorm, dim, c.rmsNormEps);
         MatMul.gemv(nextn.inputProjection, state.mtpConcat, state.residual);
         decoderBlock(state, c.mtpLayer(), cachePosition, 1);
         Norms.rmsnorm(state.normed, 0, state.residual, 0, nextn.outputNorm, dim, c.rmsNormEps);
-        MatMul.gemv(nextn.outputWeight, state.normed, state.logits);
+        MatMul.gemv(
+                nextn.outputWeight,
+                headInput(state, nextn.outputWeight, state.normed, 1),
+                state.logits);
     }
 
-    /** The input a projection reads: {@code x} itself, or its rotation for a folded checkpoint. */
+    /**
+     * The input {@code head} reads: {@code x} itself, or its rotation when {@code head} is the
+     * folded checkpoint's output head (an MTP block's own head is not folded).
+     */
+    private MemoryView<MemorySegment> headInput(
+            State s, MemoryView<MemorySegment> head, MemoryView<MemorySegment> x, int rows) {
+        return hadamard != null && head == weights.outputWeight
+                ? hadamard.forward(x, s.rotated, rows, configuration.embeddingLength)
+                : x;
+    }
+
+    /** The input a projection of {@code layer} reads: {@code x} itself, or its rotation. */
     private MemoryView<MemorySegment> folded(
-            State s, MemoryView<MemorySegment> x, int rows, int width) {
-        return hadamard == null ? x : hadamard.forward(x, s.rotated, rows, width);
+            State s, int layer, MemoryView<MemorySegment> x, int rows, int width) {
+        return isFolded(layer) ? hadamard.forward(x, s.rotated, rows, width) : x;
+    }
+
+    /** Whether {@code layer}'s projections are folded: an MTP block's own weights never are. */
+    private boolean isFolded(int layer) {
+        return hadamard != null && layer < configuration.numberOfLayers;
+    }
+
+    /**
+     * Rows just looked up in {@code table}, back to the model's basis in place: a folded
+     * checkpoint's token embedding stores them rotated, an MTP block's own table does not.
+     */
+    private void restore(
+            MemoryView<MemorySegment> table, MemoryView<MemorySegment> rows, int count) {
+        if (hadamard != null && table == weights.tokenEmbedding)
+            hadamard.inverse(rows, count, configuration.embeddingLength);
     }
 
     private void attention(State s, int layer, int startPos, int rows) {
         Configuration c = configuration;
         int dim = c.embeddingLength, qDim = c.queryDim(), kvDim = c.kvDim();
-        MemoryView<MemorySegment> x = folded(s, s.normed, rows, dim);
+        MemoryView<MemorySegment> x = folded(s, layer, s.normed, rows, dim);
         MatMul.gemm(weights.attnQ[layer], x, s.packedQ, rows);
         MatMul.gemm(weights.attnK[layer], x, s.k, rows);
         MatMul.gemm(weights.attnV[layer], x, s.v, rows);
@@ -616,14 +647,17 @@ public final class Qwen35
                     c.numberOfHeads / c.numberOfKeyValueHeads);
         GatedDeltaNet.sigmoidMultiply(s.attentionOut, s.attentionGate, rows, qDim);
         MatMul.gemm(
-                weights.attnOutput[layer], folded(s, s.attentionOut, rows, qDim), s.branch, rows);
+                weights.attnOutput[layer],
+                folded(s, layer, s.attentionOut, rows, qDim),
+                s.branch,
+                rows);
     }
 
     private void delta(State s, int layer, int rows) {
         Configuration c = configuration;
         int dim = c.embeddingLength, inner = c.ssmInnerSize, heads = c.ssmTimeStepRank;
         int headDim = c.headVDim(), channels = c.convChannels();
-        MemoryView<MemorySegment> x = folded(s, s.normed, rows, dim);
+        MemoryView<MemorySegment> x = folded(s, layer, s.normed, rows, dim);
         MatMul.gemm(weights.attnQkv[layer], x, s.ssmQkv, rows);
         MatMul.gemm(weights.attnGate[layer], x, s.z, rows);
         MatMul.gemm(weights.ssmAlpha[layer], s.normed, s.alpha, rows);
@@ -681,19 +715,23 @@ public final class Qwen35
                 headDim,
                 c.rmsNormEps);
         MemoryView<MemorySegment> out =
-                hadamard == null
-                        ? s.ssmTmp
-                        : hadamard.forwardDeltaOut(s.ssmTmp, s.rotated, rows, inner);
+                isFolded(layer)
+                        ? hadamard.forwardDeltaOut(s.ssmTmp, s.rotated, rows, inner)
+                        : s.ssmTmp;
         MatMul.gemm(weights.ssmOut[layer], out, s.branch, rows);
     }
 
     private void denseFfn(State s, int layer, int rows) {
         Configuration c = configuration;
-        MemoryView<MemorySegment> x = folded(s, s.normed, rows, c.embeddingLength);
+        MemoryView<MemorySegment> x = folded(s, layer, s.normed, rows, c.embeddingLength);
         MatMul.gemm(weights.ffnGate[layer], x, s.hidden, rows);
         MatMul.gemm(weights.ffnUp[layer], x, s.hidden2, rows);
         Activations.siluMultiplyRows(s.hidden, s.hidden2, rows, c.hiddenDim);
-        MatMul.gemm(weights.ffnDown[layer], folded(s, s.hidden, rows, c.hiddenDim), s.branch, rows);
+        MatMul.gemm(
+                weights.ffnDown[layer],
+                folded(s, layer, s.hidden, rows, c.hiddenDim),
+                s.branch,
+                rows);
     }
 
     private void moe(State s, int layer, int rows) {
@@ -773,7 +811,10 @@ public final class Qwen35
                     dim,
                     configuration.rmsNormEps);
         }
-        MatMul.gemv(weights.outputWeight, folded(state, state.normed, 1, dim), state.logits);
+        MatMul.gemv(
+                weights.outputWeight,
+                headInput(state, weights.outputWeight, state.normed, 1),
+                state.logits);
         return state.logits;
     }
 
@@ -795,7 +836,10 @@ public final class Qwen35
                         configuration.rmsNormEps);
         }
         MatMul.gemm(
-                weights.outputWeight, folded(state, state.normed, rows, dim), destination, rows);
+                weights.outputWeight,
+                headInput(state, weights.outputWeight, state.normed, rows),
+                destination,
+                rows);
         Reference.reachabilityFence(state);
     }
 

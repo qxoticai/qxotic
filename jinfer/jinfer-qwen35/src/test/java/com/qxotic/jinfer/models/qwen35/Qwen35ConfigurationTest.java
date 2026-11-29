@@ -98,7 +98,7 @@ final class Qwen35ConfigurationTest {
         assertTrue(failure.getMessage().contains(message), failure::getMessage);
     }
 
-    private static Builder metadata() {
+    static Builder metadata() {
         return Builder.newBuilder()
                 .putString("general.architecture", "qwen35")
                 .putInteger("qwen35.context_length", 128)

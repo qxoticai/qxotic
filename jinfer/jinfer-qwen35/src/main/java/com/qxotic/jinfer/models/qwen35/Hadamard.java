@@ -20,13 +20,14 @@ import java.util.Set;
 import jdk.incubator.vector.FloatVector;
 
 /**
- * Prism's folded Hadamard rotation (GGUF {@code prism.hadamard.*}, version 2, as read by
+ * Prism's folded Hadamard rotation (GGUF {@code prism.hadamard.*}, versions 1 and 2, as read by
  * llama.cpp's {@code load_hparams_hadamard}). A folded weight is stored as {@code W·D·H}: {@code D}
  * a ±1 diagonal per input width, {@code H} the normalized Sylvester Walsh-Hadamard matrix over
  * blocks of the input. Both are their own inverses, so {@code W·x = W_f·(H·(D·x))}: the model is
  * unchanged, only its weights live in a basis that quantizes to ternary better. The token embedding
- * stores rotated rows, restored after lookup as {@code D·(H·z)}, and doubles as the folded output
- * head.
+ * stores rotated rows, restored after lookup as {@code D·(H·z)}. Version 1 folds a separate output
+ * head; in version 2 the token embedding doubles as the folded head. An MTP block's own weights are
+ * not folded, but it shares the latent embedding and the folded head.
  */
 final class Hadamard {
 
@@ -62,15 +63,21 @@ final class Hadamard {
         if (!gguf.containsKey("prism.hadamard.version")) return null;
         int version = gguf.getValue(int.class, "prism.hadamard.version");
         boolean tied = gguf.getValueOrDefault(boolean.class, "prism.hadamard.tied_output", false);
-        if (version != 2 || !tied || tensorNames.contains("output.weight"))
-            throw unsupported("version " + version + " (only 2, tied output, is supported)");
+        boolean ownHead = tensorNames.contains("output.weight");
+        if (!(version == 1 ? !tied && ownHead : version == 2 && tied && !ownHead))
+            throw unsupported(
+                    "version %d with tied_output=%b and %s output.weight"
+                                    .formatted(version, tied, ownHead ? "an" : "no")
+                            + " (supported: 1 with its own head, 2 tied with none)");
         require(gguf, "transform", "normalized-sylvester-walsh-hadamard");
         require(gguf, "axis", "input-last-dimension");
-        if (c.isMoE() || c.hasMtp()) throw unsupported("MoE or MTP checkpoints");
+        if (c.isMoE()) throw unsupported("MoE checkpoints");
         int block = gguf.getValue(int.class, "prism.hadamard.block_size");
         if (block <= 0 || (block & (block - 1)) != 0) throw unsupported("block_size " + block);
 
+        // the decoder's projections and an untied head; an MTP block's own weights stay unfolded
         Set<String> expected = new HashSet<>();
+        if (ownHead) expected.add("output.weight");
         for (int i = 0; i < c.numberOfLayers(); i++) {
             String[] kinds =
                     c.isFullAttention()[i]

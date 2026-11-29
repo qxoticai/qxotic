@@ -41,8 +41,8 @@ GGUF models, `Q8_0` recommended, of these families:
 
 | Capability | Families |
 |---|---|
-| chat | Gemma 4, Qwen 3.5+, LFM 2.5, LFM3, gpt-oss, Llama 3+, Granite 4.1+, Ministral 3, SmolLM3, MiniCPM5, Laguna, Mellum 2, Ling 3, Nemotron-H, Ternary Bonsai 2 |
-| vision | Gemma 4, Qwen 3.5+, LFM 2.5, LFM3, Ternary Bonsai 2 |
+| chat | Gemma 4, Qwen 3.5+, LFM 2.5, LFM3, gpt-oss, Llama 3+, Granite 4.1+, Ministral 3, SmolLM3, MiniCPM5, Laguna, Mellum 2, Ling 3, Nemotron-H, Ternary Bonsai 2 and 2.5 |
+| vision | Gemma 4, Qwen 3.5+, LFM 2.5, LFM3, Ternary Bonsai 2 and 2.5 |
 | audio input | Gemma 4, LFM3-Omni |
 | embeddings | EmbeddingGemma 2 (text, images, audio, video), Qwen 3, LFM 2.5 |
 | reranking | Qwen 3, LFM 2.5 |
