@@ -4,6 +4,7 @@ import com.qxotic.jinfer.chat.DecisionModel.Option;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.SequencedMap;
 import java.util.function.Function;
 
@@ -34,16 +35,18 @@ public sealed interface Question<A extends Answer> {
      * in lower case with spaces: {@code TECH_SUPPORT} as "tech support".
      */
     static <E extends Enum<E>> Choice<E> choice(String text, Class<E> type) {
-        return choice(text, List.of(type.getEnumConstants()), Question::readable);
+        return choice(text, enumConstants(type), Question::readable);
     }
 
     /** Pick one of {@code options}. */
     static Choice<String> choice(String text, String... options) {
+        Objects.requireNonNull(options, "options");
         return new Choice<>(text, List.of(options), Option.of(options));
     }
 
     /** Pick one option by label, each with its description. */
     static Choice<String> choice(String text, SequencedMap<String, String> descriptions) {
+        Objects.requireNonNull(descriptions, "descriptions");
         return new Choice<>(text, List.copyOf(descriptions.keySet()), described(descriptions));
     }
 
@@ -51,11 +54,15 @@ public sealed interface Question<A extends Answer> {
      * Pick one of {@code options}, whatever the caller acts on, each shown by its {@code label}.
      */
     static <E> Choice<E> choice(String text, List<E> options, Function<? super E, String> label) {
-        return new Choice<>(text, options, labelled(options, label));
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(label, "label");
+        List<E> copy = List.copyOf(options);
+        return new Choice<>(text, copy, labelled(copy, label));
     }
 
     /** Where on the scale of {@code levels}, lowest first, the input falls. */
     static Rating<String> rating(String text, String... levels) {
+        Objects.requireNonNull(levels, "levels");
         return new Rating<>(text, List.of(levels), Option.of(levels));
     }
 
@@ -64,12 +71,13 @@ public sealed interface Question<A extends Answer> {
      * model as {@link #choice(String, Class)} reads them.
      */
     static <E extends Enum<E>> Rating<E> rating(String text, Class<E> type) {
-        List<E> levels = List.of(type.getEnumConstants());
+        List<E> levels = enumConstants(type);
         return new Rating<>(text, levels, labelled(levels, Question::readable));
     }
 
     /** Levels by label, lowest first, each with its description. */
     static Rating<String> rating(String text, SequencedMap<String, String> descriptions) {
+        Objects.requireNonNull(descriptions, "descriptions");
         return new Rating<>(text, List.copyOf(descriptions.keySet()), described(descriptions));
     }
 
@@ -116,6 +124,15 @@ public sealed interface Question<A extends Answer> {
             if (levels.size() < 2)
                 throw new IllegalArgumentException("a rating needs at least 2 levels");
         }
+    }
+
+    private static <E extends Enum<E>> List<E> enumConstants(Class<E> type) {
+        Objects.requireNonNull(type, "type");
+        E[] constants = type.getEnumConstants();
+        if (constants == null) {
+            throw new IllegalArgumentException("not an enum type: " + type.getName());
+        }
+        return List.of(constants);
     }
 
     private static String readable(Enum<?> constant) {

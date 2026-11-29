@@ -102,6 +102,17 @@ class OptionsTest {
         assertThrows(
                 Options.UsageException.class,
                 () -> Options.parse("server", "-m", "m", "--with", "media=a", "--with", "media=b"));
+        assertThrows(
+                Options.UsageException.class,
+                () ->
+                        Options.parse(
+                                "server",
+                                "-m",
+                                "m",
+                                "--with",
+                                "tokenizer=a.gguf",
+                                "--with",
+                                "tokenizer=b.gguf"));
     }
 
     /**

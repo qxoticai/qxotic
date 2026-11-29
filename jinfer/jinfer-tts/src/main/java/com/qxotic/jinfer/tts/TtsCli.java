@@ -70,37 +70,56 @@ public final class TtsCli {
         }
 
         List<Path> extracted = new ArrayList<>();
-        // the runtime's best cross-thread arena: ofShared on the JVM, ofAuto in a native image,
-        // where a shared arena cannot be closed and Arenas.close is the best-effort release
-        Arena arena = Arenas.newCrossThread();
+        // Close the arena BEFORE closing archive (FileChannel) so Windows mmap teardown never
+        // races an open mapping, and clean up every extracted temp file even if one fails.
+        Throwable primary = null;
         try (archive) {
-            Map<String, Path> companions =
-                    resolveCompanions(options.companions(), archive, extracted);
-            String source =
-                    options.model() == null ? SELF_ARCHIVE + DEFAULT_ENTRY : options.model();
-            SpeechSynthesisModel<?, ?, ?> model;
-            if (archived(source)) {
-                SelfArchive.Entry entry = archive.entry(entryName(source));
-                GGUF gguf;
-                try (ReadableByteChannel header = archive.channel(entry)) {
-                    gguf = GGUF.read(header);
+            // the runtime's best cross-thread arena: ofShared on the JVM, ofAuto in a native image,
+            // where a shared arena cannot be closed and Arenas.close is the best-effort release
+            Arena arena = Arenas.newCrossThread();
+            try {
+                Map<String, Path> companions =
+                        resolveCompanions(options.companions(), archive, extracted);
+                String source =
+                        options.model() == null ? SELF_ARCHIVE + DEFAULT_ENTRY : options.model();
+                SpeechSynthesisModel<?, ?, ?> model;
+                if (archived(source)) {
+                    SelfArchive.Entry entry = archive.entry(entryName(source));
+                    GGUF gguf;
+                    try (ReadableByteChannel header = archive.channel(entry)) {
+                        gguf = GGUF.read(header);
+                    }
+                    model =
+                            Models.loadSpeech(
+                                    archive.fileChannel(),
+                                    gguf,
+                                    entry.offset(),
+                                    entry.size(),
+                                    archive.path(),
+                                    arena,
+                                    companions);
+                } else {
+                    model = Models.loadSpeech(Path.of(source), arena, companions);
                 }
-                model =
-                        Models.loadSpeech(
-                                archive.fileChannel(),
-                                gguf,
-                                entry.offset(),
-                                entry.size(),
-                                archive.path(),
-                                arena,
-                                companions);
-            } else {
-                model = Models.loadSpeech(Path.of(source), arena, companions);
+                use(model, options);
+            } finally {
+                Arenas.close(arena);
             }
-            use(model, options);
+        } catch (Throwable failure) {
+            primary = failure;
+            throw failure;
         } finally {
-            Arenas.close(arena);
-            for (Path path : extracted) Files.deleteIfExists(path);
+            IOException firstDeleteError = null;
+            for (Path path : extracted) {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException deleteError) {
+                    if (primary != null) primary.addSuppressed(deleteError);
+                    else if (firstDeleteError == null) firstDeleteError = deleteError;
+                    else firstDeleteError.addSuppressed(deleteError);
+                }
+            }
+            if (primary == null && firstDeleteError != null) throw firstDeleteError;
         }
     }
 
@@ -154,9 +173,10 @@ public final class TtsCli {
         double elapsed = (System.nanoTime() - start) / 1e9;
         Files.write(options.output(), AudioCodec.wav(audio));
         double seconds = audio.pcm().length / (double) audio.channels() / audio.sampleRate();
+        double realtime = elapsed > 0 ? seconds / elapsed : 0.0;
         System.out.printf(
                 "wrote %s%n%.2f s of audio in %.2f s (%.1fx realtime)%n",
-                options.output().toAbsolutePath(), seconds, elapsed, seconds / elapsed);
+                options.output().toAbsolutePath(), seconds, elapsed, realtime);
     }
 
     private static void printFirstAudio(long start) {

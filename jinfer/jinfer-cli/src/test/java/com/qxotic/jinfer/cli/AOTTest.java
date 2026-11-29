@@ -126,4 +126,12 @@ final class AOTTest {
         Files.writeString(file, "new and longer weights");
         assertNull(AOT.match(List.of(actual), file), "same filename is not an identity");
     }
+
+    @Test
+    void tokenizerFromWrapsCorruptGgufAsIllegalArgument(@TempDir Path dir) throws Exception {
+        Path corrupt = Files.writeString(dir.resolve("corrupt.gguf"), "NOT_A_GGUF_HEADER_AT_ALL");
+        IllegalArgumentException err =
+                assertThrows(IllegalArgumentException.class, () -> AOT.tokenizerFrom(corrupt));
+        assertTrue(err.getMessage().contains("cannot load tokenizer"), err.getMessage());
+    }
 }

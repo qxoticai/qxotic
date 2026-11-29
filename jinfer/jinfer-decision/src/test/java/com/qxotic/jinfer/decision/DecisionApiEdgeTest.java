@@ -190,6 +190,33 @@ final class DecisionApiEdgeTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> new Answer.Rating<>(List.of("a"), List.of(0.5f, 0.5f)));
+        assertThrows(IllegalArgumentException.class, () -> new Answer.Predicate(Float.NaN));
+        assertThrows(IllegalArgumentException.class, () -> new Answer.Predicate(-0.01f));
+        assertThrows(IllegalArgumentException.class, () -> new Answer.Predicate(1.01f));
+        assertThrows(
+                IllegalArgumentException.class, () -> new Answer.Choice<>(List.of(), List.of()));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new Answer.Choice<>(List.of("only"), List.of(1f)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new Answer.Choice<>(List.of("a", "b"), List.of(Float.NaN, 0.5f)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new Answer.Rating<>(List.of("only"), List.of(1f)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new Answer.Rating<>(List.of("a", "b"), List.of(-0.1f, 1.1f)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new Answers(new Question<?>[] {Question.predicate("?")}, new float[0][]));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> Answers.answer(Question.predicate("?"), new float[] {0.5f}));
+        @SuppressWarnings({"rawtypes", "unchecked"})
+        Class rawEnum = Enum.class;
+        assertThrows(IllegalArgumentException.class, () -> Question.choice("q", rawEnum));
+        assertThrows(IllegalArgumentException.class, () -> Question.rating("q", rawEnum));
         // probabilities are copied: a caller's list cannot change an answer under it
         List<Float> mutable = new ArrayList<>(List.of(0.2f, 0.8f));
         var answer = new Answer.Choice<>(List.of("a", "b"), mutable);

@@ -157,9 +157,25 @@ public final class Models {
     public static LoadedModel<?> load(
             Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
-        Map<String, Path> attached = Map.copyOf(companions);
+        return load(path, null, arena, companions, tokenizer);
+    }
+
+    /**
+     * As {@link #load(Path, Arena, Map, Tokenizer)} with an already-parsed {@link GGUF} header
+     * (e.g. from an AOT preload). When {@code preloaded} is non-null, the GGUF header is not
+     * re-parsed from disk while tensors are still mapped from {@code path}.
+     */
+    public static LoadedModel<?> load(
+            Path path,
+            GGUF preloaded,
+            Arena arena,
+            Map<String, Path> companions,
+            Tokenizer tokenizer)
+            throws IOException {
+        Map<String, Path> attached = companions == null ? Map.of() : Map.copyOf(companions);
         return open(
                 path,
+                preloaded,
                 attached,
                 tokenizer,
                 (provider, fc, gguf) ->
@@ -392,22 +408,36 @@ public final class Models {
     private static <T> T open(
             Path path, Map<String, Path> companions, Tokenizer tokenizer, Load<T> load)
             throws IOException {
+        return open(path, null, companions, tokenizer, load);
+    }
+
+    private static <T> T open(
+            Path path,
+            GGUF preloaded,
+            Map<String, Path> companions,
+            Tokenizer tokenizer,
+            Load<T> load)
+            throws IOException {
         // the absolute path: a relative one or an unexpanded ~ shows where it was looked for
         String file = path.toAbsolutePath().toString();
         if (Files.isDirectory(path))
             throw new FileSystemException(file, null, "a directory, not a GGUF model file");
         if (!Files.exists(path)) throw new NoSuchFileException(file, null, "model file not found");
         try (FileChannel fc = FileChannel.open(path, StandardOpenOption.READ)) {
-            fc.position(0L);
             GGUF gguf;
-            try {
-                gguf =
-                        GGUF.read(
-                                Channels.newChannel(
-                                        new BufferedInputStream(
-                                                Channels.newInputStream(fc), 1 << 20)));
-            } catch (GGUFFormatException | EOFException e) {
-                throw new IllegalArgumentException(unreadable(path, fc, e), e);
+            if (preloaded != null) {
+                gguf = preloaded;
+            } else {
+                fc.position(0L);
+                try {
+                    gguf =
+                            GGUF.read(
+                                    Channels.newChannel(
+                                            new BufferedInputStream(
+                                                    Channels.newInputStream(fc), 1 << 20)));
+                } catch (GGUFFormatException | EOFException e) {
+                    throw new IllegalArgumentException(unreadable(path, fc, e), e);
+                }
             }
             rejectSplit(gguf, path.getFileName().toString());
             ModelProvider provider = provider(gguf);

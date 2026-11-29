@@ -178,6 +178,7 @@ final class Options {
         require(!role.equals("model"), "select the model with --model <path|ref>, not --with");
         switch (role) {
             case "tokenizer" -> {
+                require(tokenizerRef == null, "companion given twice: tokenizer");
                 tokenizerRef = value;
                 use("--with tokenizer", TEXT_COMMANDS);
             }

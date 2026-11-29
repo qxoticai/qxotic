@@ -233,6 +233,7 @@ final class AOT {
                 tokenizerOverride != null
                         ? tokenizerFrom(tokenizerOverride)
                         : main == null ? null : main.tokenizer();
-        return Models.load(modelPath, arena, companions, tokenizer);
+        return Models.load(
+                modelPath, main == null ? null : main.gguf(), arena, companions, tokenizer);
     }
 }

@@ -9,6 +9,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.function.IntSupplier;
 import java.util.function.IntUnaryOperator;
+import java.util.regex.Pattern;
 
 /**
  * The live view of a streaming transcription on a terminal. Final words settle into the scrollback
@@ -41,6 +42,7 @@ final class TranscriptHud implements AutoCloseable {
     private static final String SYNC_BEGIN = "\u001b[?2026h", SYNC_END = "\u001b[?2026l";
     private static final String HIDE_CURSOR = "\u001b[?25l", SHOW_CURSOR = "\u001b[?25h";
     private static final String STOP_HINT = "Ctrl-C to stop";
+    private static final Pattern ANSI = Pattern.compile("\u001b\\[[0-9;?]*[A-Za-z]");
     // the xterm defaults of the 16 basic colors: black, red, green, yellow, blue, magenta, cyan,
     // white, then their bright variants
     private static final int[] BASIC = {
@@ -138,8 +140,18 @@ final class TranscriptHud implements AutoCloseable {
         this.landedAt = this.shownAt = started;
         this.voiceAt = started - VOICE_NANOS; // no speech heard yet
         // an interrupted session must not leave the terminal without a cursor
-        restoreHook = new Thread(() -> out.append(RESET + SHOW_CURSOR).flush());
-        Runtime.getRuntime().addShutdownHook(restoreHook);
+        restoreHook =
+                new Thread(
+                        () -> {
+                            synchronized (TranscriptHud.this) {
+                                out.append(RESET + SHOW_CURSOR).flush();
+                            }
+                        });
+        try {
+            Runtime.getRuntime().addShutdownHook(restoreHook);
+        } catch (IllegalStateException shuttingDown) {
+            /* JVM is already shutting down. */
+        }
         renderer = Thread.ofPlatform().daemon().name("jinfer-transcript-view").start(this::run);
     }
 
@@ -175,7 +187,7 @@ final class TranscriptHud implements AutoCloseable {
         finished = true;
         int columns = this.columns.getAsInt();
         StringBuilder frame = new StringBuilder(SYNC_BEGIN).append(restore(columns));
-        int index = flushedWords;
+        int index = Math.min(flushedWords, words.size());
         for (List<Transcription.Word> line : wrap(words.subList(index, words.size()), columns)) {
             if (!line.isEmpty()) frame.append(styled(line, index, words.size(), 0, 1)).append('\n');
             index += line.size();
@@ -235,8 +247,9 @@ final class TranscriptHud implements AutoCloseable {
         tokens.addAll(tail);
         List<Transcription.Word> words = words(tokens);
         boolean runsOn = !tail.isEmpty() && !tail.getFirst().text().startsWith(" ");
-        int provisionalFrom = runsOn ? finalWords - 1 : finalWords;
+        int provisionalFrom = runsOn && finalWords > 0 ? finalWords - 1 : finalWords;
         double landing = (now - landedAt) / 1e9 / LAND_SECONDS; // from 0, landed at 1
+        flushedWords = Math.min(flushedWords, words.size());
         List<List<Transcription.Word>> lines =
                 wrap(words.subList(flushedWords, words.size()), columns);
 
@@ -491,7 +504,7 @@ final class TranscriptHud implements AutoCloseable {
     }
 
     private static int visibleLength(String row) {
-        String plain = row.replaceAll("\u001b\\[[0-9;?]*[A-Za-z]", "");
+        String plain = ANSI.matcher(row).replaceAll("");
         return plain.codePointCount(0, plain.length());
     }
 
@@ -503,17 +516,17 @@ final class TranscriptHud implements AutoCloseable {
      * Greedy word wrap, one column short of {@code columns} so a full line never triggers the
      * terminal's own wrap; a word longer than a line gets a line of its own.
      */
-    private static List<List<Transcription.Word>> wrap(
-            List<Transcription.Word> words, int columns) {
+    static List<List<Transcription.Word>> wrap(List<Transcription.Word> words, int columns) {
         List<List<Transcription.Word>> lines = new ArrayList<>();
         List<Transcription.Word> line = new ArrayList<>();
         int length = 0;
         for (Transcription.Word word : words) {
-            int needed = line.isEmpty() ? word.text().length() : length + 1 + word.text().length();
+            int wordColumns = word.text().codePointCount(0, word.text().length());
+            int needed = line.isEmpty() ? wordColumns : length + 1 + wordColumns;
             if (!line.isEmpty() && needed > columns - 1) {
                 lines.add(line);
                 line = new ArrayList<>();
-                needed = word.text().length();
+                needed = wordColumns;
             }
             line.add(word);
             length = needed;

@@ -27,6 +27,9 @@ public sealed interface Answer {
 
     /** A yes/no answer: the probability of yes. Its outcomes are no, then yes. */
     record Predicate(float yes) implements Answer {
+        public Predicate {
+            requireProbability(yes);
+        }
 
         /** The probability of no. */
         public float no() {
@@ -54,7 +57,7 @@ public sealed interface Answer {
         public Choice {
             options = List.copyOf(options);
             probabilities = List.copyOf(probabilities);
-            requireSameSize(options, probabilities);
+            requireValidOutcomes(options, probabilities);
         }
 
         /** The most probable option: the one at {@link #selectedIndex}. */
@@ -73,7 +76,7 @@ public sealed interface Answer {
         public Rating {
             levels = List.copyOf(levels);
             probabilities = List.copyOf(probabilities);
-            requireSameSize(levels, probabilities);
+            requireValidOutcomes(levels, probabilities);
         }
 
         /** The most probable level: the one at {@link #selectedIndex}. */
@@ -106,9 +109,18 @@ public sealed interface Answer {
         }
     }
 
-    private static void requireSameSize(List<?> outcomes, List<Float> probabilities) {
+    private static void requireValidOutcomes(List<?> outcomes, List<Float> probabilities) {
         if (outcomes.size() != probabilities.size())
             throw new IllegalArgumentException(
                     outcomes.size() + " outcomes and " + probabilities.size() + " probabilities");
+        if (outcomes.size() < 2)
+            throw new IllegalArgumentException(
+                    "an answer needs at least 2 outcomes, got " + outcomes.size());
+        for (float p : probabilities) requireProbability(p);
+    }
+
+    private static void requireProbability(float p) {
+        if (!Float.isFinite(p) || p < 0f || p > 1f)
+            throw new IllegalArgumentException("probability outside [0, 1]: " + p);
     }
 }

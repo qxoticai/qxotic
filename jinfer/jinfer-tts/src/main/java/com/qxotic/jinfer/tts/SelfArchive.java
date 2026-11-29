@@ -11,18 +11,23 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
 import org.apache.commons.compress.archivers.zip.ZipFile;
 
 /** Reads uncompressed entries from the ZIP overlay appended to an executable. */
 final class SelfArchive implements AutoCloseable {
     private static final int MAX_SYMLINK_DEPTH = 8;
+    private static final int MAX_SYMLINK_BYTES = 4096;
+    private static final Pattern SAFE_SUFFIX = Pattern.compile("^\\.[A-Za-z0-9._-]{1,16}$");
 
     private final Path path;
     private final ZipFile zip;
@@ -48,9 +53,13 @@ final class SelfArchive implements AutoCloseable {
         FileChannel channel = FileChannel.open(file, StandardOpenOption.READ);
         try {
             return new SelfArchive(file, new ZipFile.Builder().setPath(file).get(), channel);
-        } catch (IOException e) {
-            channel.close();
-            throw e;
+        } catch (Throwable failure) {
+            try {
+                channel.close();
+            } catch (IOException closeError) {
+                failure.addSuppressed(closeError);
+            }
+            throw failure;
         }
     }
 
@@ -74,25 +83,69 @@ final class SelfArchive implements AutoCloseable {
         if (seen.size() > MAX_SYMLINK_DEPTH) throw new IOException("symlinks too deep at " + name);
         ZipArchiveEntry entry = zip.getEntry(name);
         if (entry == null) throw new IOException("entry not found: " + name);
+        if (entry.isDirectory()) throw new IOException("entry is a directory: " + name);
         if (entry.isUnixSymlink()) {
             String target;
             try (InputStream in = zip.getInputStream(entry)) {
-                target = new String(in.readAllBytes(), StandardCharsets.UTF_8).trim();
+                byte[] bytes = in.readNBytes(MAX_SYMLINK_BYTES + 1);
+                if (bytes.length > MAX_SYMLINK_BYTES) {
+                    throw new IOException("symlink target too long: " + name);
+                }
+                target = new String(bytes, StandardCharsets.UTF_8).trim();
             }
-            Path targetPath = Path.of(target);
-            if (targetPath.isAbsolute() && targetPath.getNameCount() == 0)
-                throw new IOException("invalid symlink target: " + name + " -> " + target);
-            Path resolved =
-                    targetPath.isAbsolute()
-                            ? targetPath.subpath(0, targetPath.getNameCount())
-                            : Path.of(name).resolveSibling(targetPath).normalize();
-            if (resolved.startsWith(".."))
-                throw new IOException("symlink escapes archive: " + name + " -> " + target);
-            return resolve(resolved.toString().replace('\\', '/'), as, seen);
+            String resolved = normalizeEntryPath(name, target);
+            return resolve(resolved, as, seen);
         }
         if (entry.getMethod() != ZipArchiveEntry.STORED)
             throw new IOException("entry must be STORED to be mapped: " + name);
-        return new Entry(as, entry.getDataOffset(), entry.getSize());
+        long offset = entry.getDataOffset();
+        long size = entry.getSize();
+        long fileSize = channel.size();
+        if (offset < 0 || size < 0 || offset > fileSize || size > fileSize - offset) {
+            throw new IOException("entry out of archive bounds: " + name);
+        }
+        return new Entry(as, offset, size);
+    }
+
+    /** Pure POSIX {@code /} path resolver: identical on POSIX and Windows, never escapes root. */
+    static String normalizeEntryPath(String fromEntry, String target) throws IOException {
+        if (target.isEmpty() || target.indexOf('\0') >= 0 || target.indexOf('\\') >= 0) {
+            throw new IOException("invalid symlink target: " + fromEntry + " -> " + target);
+        }
+        Deque<String> parts = new ArrayDeque<>();
+        if (!target.startsWith("/")) {
+            int lastSlash = fromEntry.lastIndexOf('/');
+            if (lastSlash > 0) {
+                for (String seg : fromEntry.substring(0, lastSlash).split("/", -1)) {
+                    if (!seg.isEmpty() && !seg.equals(".")) {
+                        if (seg.equals("..")) {
+                            if (parts.isEmpty()) {
+                                throw new IOException("invalid archive entry path: " + fromEntry);
+                            }
+                            parts.removeLast();
+                        } else {
+                            parts.addLast(seg);
+                        }
+                    }
+                }
+            }
+        }
+        for (String seg : target.split("/", -1)) {
+            if (seg.isEmpty() || seg.equals(".")) continue;
+            if (seg.equals("..")) {
+                if (parts.isEmpty()) {
+                    throw new IOException(
+                            "symlink escapes archive: " + fromEntry + " -> " + target);
+                }
+                parts.removeLast();
+            } else {
+                parts.addLast(seg);
+            }
+        }
+        if (parts.isEmpty()) {
+            throw new IOException("invalid symlink target: " + fromEntry + " -> " + target);
+        }
+        return String.join("/", parts);
     }
 
     List<Entry> entries() {
@@ -147,9 +200,16 @@ final class SelfArchive implements AutoCloseable {
     }
 
     Path extract(Entry entry) throws IOException {
-        String fileName = Path.of(entry.name()).getFileName().toString();
+        int slash = entry.name().lastIndexOf('/');
+        String fileName = slash >= 0 ? entry.name().substring(slash + 1) : entry.name();
         int dot = fileName.lastIndexOf('.');
-        String suffix = dot >= 0 ? fileName.substring(dot) : ".bin";
+        String suffix = ".bin";
+        if (dot >= 0) {
+            String candidate = fileName.substring(dot);
+            if (SAFE_SUFFIX.matcher(candidate).matches() && !candidate.contains("..")) {
+                suffix = candidate;
+            }
+        }
         Path target = Files.createTempFile("jinfer-tts-", suffix);
         try (ReadableByteChannel source = channel(entry)) {
             Files.copy(

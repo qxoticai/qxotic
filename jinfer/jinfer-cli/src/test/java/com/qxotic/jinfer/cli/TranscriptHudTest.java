@@ -131,6 +131,23 @@ class TranscriptHudTest {
         assertTrue(bytes.toString(StandardCharsets.UTF_8).endsWith("\u001b[0m\u001b[?25h"));
     }
 
+    @Test
+    void finishWithEmptyWordsAndRunsOnEmptyCommittedDoNotCrash() throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        TranscriptHud hud = hud(bytes, ColorDepth.NONE);
+        // tail without leading space while committed is empty: provisionalFrom must stay >= 0
+        hud.show(List.of(), List.of(token("word", 0, 0.9)));
+        awaitOutput(bytes, "word");
+        // finish with empty word list must clamp flushedWords safely
+        hud.finish(List.of());
+
+        // non-BMP code points count as 1 column each in wrap() (not 2 UTF-16 chars)
+        Transcription.Word emoji =
+                new Transcription.Word("😀😀😀", Duration.ZERO, Duration.ofSeconds(1), 1.0);
+        List<List<Transcription.Word>> wrapped = TranscriptHud.wrap(List.of(emoji, emoji), 8);
+        assertEquals(1, wrapped.size(), "3 + 1 + 3 = 7 <= 8 - 1 fits on one line");
+    }
+
     private static String fg(ColorDepth depth, int rgb) {
         TranscriptHud hud = hud(new ByteArrayOutputStream(), depth);
         String escape = hud.fg(rgb);

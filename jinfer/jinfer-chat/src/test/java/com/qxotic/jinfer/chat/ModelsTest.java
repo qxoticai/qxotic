@@ -72,6 +72,20 @@ class ModelsTest {
     }
 
     @Test
+    void loadWithPreloadedGgufSkipsHeaderReparse(@TempDir Path dir) throws Exception {
+        Path placeholder = Files.writeString(dir.resolve("baked.gguf"), "not-gguf-bytes");
+        GGUF preloaded =
+                Builder.newBuilder().putString("general.architecture", "nonexistent_aot").build();
+        try (Arena arena = Arena.ofShared()) {
+            IllegalArgumentException err =
+                    assertThrows(
+                            IllegalArgumentException.class,
+                            () -> Models.load(placeholder, preloaded, arena, null, null));
+            assertTrue(err.getMessage().contains("nonexistent_aot"), err.getMessage());
+        }
+    }
+
+    @Test
     void selectHonorsPriorityAndIgnoresNonSupporters() {
         ModelProvider low = provider(0, "llama");
         ModelProvider high = provider(5, "llama");

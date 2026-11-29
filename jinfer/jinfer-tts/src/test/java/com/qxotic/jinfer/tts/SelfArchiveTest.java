@@ -74,6 +74,48 @@ class SelfArchiveTest {
         }
     }
 
+    @Test
+    void rejectsSymlinkEscapeOversizedTargetAndDirectoryEntries(@TempDir Path directory)
+            throws IOException {
+        Path file = directory.resolve("hostile.zip");
+        try (ZipArchiveOutputStream zip = new ZipArchiveOutputStream(file)) {
+            stored(zip, "voices/ok.gguf", PAYLOAD, UnixStat.DEFAULT_FILE_PERM);
+            stored(
+                    zip,
+                    "voices/abs-escape.gguf",
+                    "/foo/../../bar".getBytes(StandardCharsets.UTF_8),
+                    UnixStat.LINK_FLAG | UnixStat.DEFAULT_LINK_PERM);
+            stored(
+                    zip,
+                    "voices/rel-escape.gguf",
+                    "../../etc/passwd".getBytes(StandardCharsets.UTF_8),
+                    UnixStat.LINK_FLAG | UnixStat.DEFAULT_LINK_PERM);
+            stored(
+                    zip,
+                    "voices/backslash.gguf",
+                    "foo\\bar".getBytes(StandardCharsets.UTF_8),
+                    UnixStat.LINK_FLAG | UnixStat.DEFAULT_LINK_PERM);
+            stored(
+                    zip,
+                    "voices/huge-link.gguf",
+                    "a".repeat(5000).getBytes(StandardCharsets.UTF_8),
+                    UnixStat.LINK_FLAG | UnixStat.DEFAULT_LINK_PERM);
+            ZipArchiveEntry dir = new ZipArchiveEntry("voices/");
+            dir.setMethod(ZipArchiveEntry.STORED);
+            dir.setSize(0);
+            dir.setCrc(0);
+            zip.putArchiveEntry(dir);
+            zip.closeArchiveEntry();
+        }
+        try (SelfArchive archive = SelfArchive.open(file)) {
+            assertThrows(IOException.class, () -> archive.entry("voices/abs-escape.gguf"));
+            assertThrows(IOException.class, () -> archive.entry("voices/rel-escape.gguf"));
+            assertThrows(IOException.class, () -> archive.entry("voices/backslash.gguf"));
+            assertThrows(IOException.class, () -> archive.entry("voices/huge-link.gguf"));
+            assertThrows(IOException.class, () -> archive.entry("voices/"));
+        }
+    }
+
     private static void stored(ZipArchiveOutputStream zip, String name, byte[] data, int mode)
             throws IOException {
         ZipArchiveEntry entry = new ZipArchiveEntry(name);
