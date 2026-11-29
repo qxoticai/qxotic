@@ -23,10 +23,17 @@ class AudioPlayerTest {
     void eachPlatformUsesItsOwnPlayerAndStreamingTransport(@TempDir Path dir) {
         Path wav = dir.resolve("speech.wav");
         assertEquals("afplay", AudioPlayer.fileCommands("Mac OS X", wav)[0][0]);
+        assertEquals("--", AudioPlayer.fileCommands("Mac OS X", wav)[0][1]);
         assertEquals("aplay", AudioPlayer.fileCommands("Linux", wav)[0][0]);
+        assertEquals("--", AudioPlayer.fileCommands("Linux", wav)[0][2]);
         assertEquals("powershell.exe", AudioPlayer.fileCommands("Windows 11", wav)[0][0]);
-        for (String os : List.of("Mac OS X", "Linux", "Windows 11"))
-            assertEquals("ffplay", AudioPlayer.fileCommands(os, wav)[1][0]);
+        for (String os : List.of("Mac OS X", "Linux", "Windows 11")) {
+            List<String> ffplay = List.of(AudioPlayer.fileCommands(os, wav)[1]);
+            assertEquals("ffplay", ffplay.get(0));
+            int wl = ffplay.indexOf("-protocol_whitelist");
+            assertTrue(wl > 0 && "file".equals(ffplay.get(wl + 1)), ffplay.toString());
+            assertTrue(ffplay.get(ffplay.size() - 1).startsWith("file:"), ffplay.toString());
+        }
         assertTrue(AudioPlayer.streamsWav("Mac OS X"));
         assertTrue(
                 AudioPlayer.streamsWav("Windows 11"), "Windows streaming needs no ffplay install");

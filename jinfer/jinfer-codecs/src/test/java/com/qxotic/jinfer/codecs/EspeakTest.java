@@ -69,6 +69,18 @@ final class EspeakTest {
     }
 
     @Test
+    void invalidVoiceNamesAreRejectedBeforeSpawning(@TempDir Path dir) throws IOException {
+        Path ran = dir.resolve("ran");
+        Espeak espeak = stub(dir, "ran.sh", "touch '" + ran + "'\necho 'x'\n");
+        for (String bad :
+                new String[] {"", "-v", "--stdout", "../en", "en/us", "en us", "en\0us"}) {
+            assertThrows(
+                    IllegalArgumentException.class, () -> espeak.ipa("hello", bad), "voice=" + bad);
+        }
+        assertFalse(Files.exists(ran), "espeak should never run for invalid voice names");
+    }
+
+    @Test
     void theLanguageIsTheEspeakVoice(@TempDir Path dir) throws IOException {
         Espeak espeak =
                 stub(dir, "voice.sh", "if [ \"$4\" = es ]; then echo 'ola'; else exit 2; fi\n");

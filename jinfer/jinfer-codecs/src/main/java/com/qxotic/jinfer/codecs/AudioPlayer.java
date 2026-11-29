@@ -11,13 +11,18 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.concurrent.TimeUnit;
 
 /** Local audio playback through afplay, aplay, ffplay or Windows SoundPlayer. */
 public final class AudioPlayer implements AutoCloseable {
+    private static final long STREAM_CLOSE_TIMEOUT_MS = 10_000L;
+    private static final long CLIP_GRACE_MS = 15_000L;
+
     private Process process;
     private String[] command;
     private Path wav;
     private boolean firstClip = true;
+    private long waitTimeoutMillis = STREAM_CLOSE_TIMEOUT_MS;
 
     private AudioPlayer() {}
 
@@ -41,6 +46,7 @@ public final class AudioPlayer implements AutoCloseable {
         try (var player = new AudioPlayer()) {
             if (!wavClips) {
                 String rate = Integer.toString(sampleRate);
+                player.waitTimeoutMillis = STREAM_CLOSE_TIMEOUT_MS;
                 player.start(
                         new String[] {"aplay", "-q", "-f", "S16_LE", "-r", rate, "-c", "1", "-"},
                         new String[] {
@@ -48,6 +54,8 @@ public final class AudioPlayer implements AutoCloseable {
                             "-hide_banner",
                             "-loglevel",
                             "error",
+                            "-protocol_whitelist",
+                            "pipe",
                             "-f",
                             "s16le",
                             "-sample_rate",
@@ -78,7 +86,7 @@ public final class AudioPlayer implements AutoCloseable {
                         }
                         if (player.firstClip) {
                             player.firstClip = false;
-                            firstAudio.run();
+                            if (firstAudio != null) firstAudio.run();
                         }
                         return true;
                     });
@@ -92,6 +100,14 @@ public final class AudioPlayer implements AutoCloseable {
         // at most one clip is ahead, and a player failure stops the stream at the next handoff.
         close();
         byte[] bytes = AudioCodec.wav(audio);
+        long clipMs =
+                audio.sampleRate() > 0 && audio.channels() > 0
+                        ? (long)
+                                Math.ceil(
+                                        (audio.pcm().length * 1000.0)
+                                                / ((long) audio.sampleRate() * audio.channels()))
+                        : 0L;
+        waitTimeoutMillis = Math.max(STREAM_CLOSE_TIMEOUT_MS, clipMs + CLIP_GRACE_MS);
         wav = Files.createTempFile("jinfer-tts-", ".wav");
         Files.write(wav, bytes);
         start(fileCommands(System.getProperty("os.name", ""), wav));
@@ -124,13 +140,23 @@ public final class AudioPlayer implements AutoCloseable {
                                 .encodeToString(script.getBytes(StandardCharsets.UTF_16LE))
                     };
         } else if (osName.startsWith("Mac")) {
-            nativePlayer = new String[] {"afplay", file};
+            nativePlayer = new String[] {"afplay", "--", file};
         } else {
-            nativePlayer = new String[] {"aplay", "-q", file};
+            nativePlayer = new String[] {"aplay", "-q", "--", file};
         }
         return new String[][] {
             nativePlayer,
-            {"ffplay", "-hide_banner", "-loglevel", "error", "-nodisp", "-autoexit", file}
+            {
+                "ffplay",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-nodisp",
+                "-autoexit",
+                Ffmpeg.fileInput(wav)
+            }
         };
     }
 
@@ -179,6 +205,7 @@ public final class AudioPlayer implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        Throwable primary = null;
         try {
             if (process != null) {
                 try {
@@ -195,19 +222,36 @@ public final class AudioPlayer implements AutoCloseable {
                                     + "\n  command: "
                                     + String.join(" ", command));
             }
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
             process = null;
             if (wav != null) {
                 Path finished = wav;
                 wav = null;
-                Files.deleteIfExists(finished);
+                try {
+                    Files.deleteIfExists(finished);
+                } catch (IOException deleteError) {
+                    if (primary != null) primary.addSuppressed(deleteError);
+                    else throw deleteError;
+                }
             }
         }
     }
 
-    private int waitFor() {
+    private int waitFor() throws IOException {
         try {
-            return process.waitFor();
+            if (!process.waitFor(waitTimeoutMillis, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly();
+                process.waitFor(2, TimeUnit.SECONDS);
+                throw new IOException(
+                        "audio player timed out after "
+                                + waitTimeoutMillis
+                                + " ms\n  command: "
+                                + String.join(" ", command));
+            }
+            return process.exitValue();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             process.destroyForcibly();

@@ -105,4 +105,26 @@ class FfmpegImageDecoderTest {
             assertThrows(IOException.class, () -> FfmpegImageDecoder.parsePpm(ppm), dimensions);
         }
     }
+
+    @Test
+    void ffmpegArgsPinProtocolWhitelistPixelCapAndSingleFrame(@TempDir Path dir) {
+        Path tricky = dir.resolve("-flag:http://evil.png");
+        String input = Ffmpeg.fileInput(tricky);
+        assertTrue(input.startsWith("file:"), input);
+
+        List<String> args = FfmpegImageDecoder.ffmpegArgs("file", input, "png_pipe");
+        int whitelistIdx = args.indexOf("-protocol_whitelist");
+        int maxPixelsIdx = args.indexOf("-max_pixels");
+        int inputIdx = args.indexOf("-i");
+        int framesIdx = args.indexOf("-frames:v");
+        assertTrue(whitelistIdx > 0 && "file".equals(args.get(whitelistIdx + 1)));
+        assertTrue(maxPixelsIdx > 0 && maxPixelsIdx < inputIdx, args.toString());
+        assertEquals(Long.toString(ImageCodec.MAX_PIXELS), args.get(maxPixelsIdx + 1));
+        assertEquals(input, args.get(inputIdx + 1));
+        assertTrue(framesIdx > inputIdx && "1".equals(args.get(framesIdx + 1)), args.toString());
+
+        assertThrows(
+                NoSuchFileException.class,
+                () -> new FfmpegAudioDecoder().load(dir.resolve("missing.wav")));
+    }
 }

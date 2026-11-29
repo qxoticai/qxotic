@@ -23,6 +23,8 @@ import java.util.Locale;
  */
 public final class FfmpegVideoCodec implements VideoCodec {
 
+    static final int MAX_FRAMES = 256;
+
     static final FfmpegVideoCodec INSTANCE = new FfmpegVideoCodec();
 
     /** A file as probed: a rewrite changes its size or modification time. */
@@ -95,42 +97,8 @@ public final class FfmpegVideoCodec implements VideoCodec {
 
     @Override
     public Media.Video framesAt(Path video, Duration... timestamps) throws IOException {
+        List<String> cmd = framesAtCommand(video, timestamps);
         int n = timestamps.length;
-        if (n == 0) throw new IllegalArgumentException("no timestamps");
-        // ONE process for all frames: one seeked input per timestamp (input-side -ss stays
-        // keyframe-fast; the file is opened n times, never decoded end to end), each trimmed to
-        // its first frame and concatenated into a single multi-frame PPM stream on stdout -
-        // no temp files, no PNG codec, no per-frame process spawn (measured 121 ms/frame as
-        // spawn+seek+png; the pipe leaves only the seek+decode).
-        List<String> cmd = new ArrayList<>(List.of("ffmpeg", "-hide_banner", "-loglevel", "error"));
-        StringBuilder fc = new StringBuilder();
-        for (int k = 0; k < n; k++) {
-            cmd.add("-ss");
-            cmd.add(seekTime(timestamps[k]));
-            cmd.add("-i");
-            cmd.add(video.toString());
-            fc.append('[').append(k).append(":v]trim=end_frame=1[f").append(k).append("];");
-        }
-        for (int k = 0; k < n; k++) fc.append("[f").append(k).append(']');
-        // setpts=N + passthrough fps: seeked segments all restart near PTS 0, and the muxer's
-        // default frame-rate sync DROPS colliding frames (measured 19 of 32 without this) -
-        // renumbering gives monotonic timestamps and passthrough keeps every frame.
-        fc.append("concat=n=").append(n).append(":v=1:a=0[c];[c]setpts=N[out]");
-        cmd.addAll(
-                List.of(
-                        "-filter_complex",
-                        fc.toString(),
-                        "-map",
-                        "[out]",
-                        "-fps_mode",
-                        "passthrough",
-                        "-f",
-                        "image2pipe",
-                        "-vcodec",
-                        "ppm",
-                        "-pix_fmt",
-                        "rgb24",
-                        "-"));
         byte[] ppms = Subprocess.run(cmd, null);
 
         // Frames pair with timestamps by ORDER, so a short stream must throw, never mis-pair:
@@ -154,6 +122,49 @@ public final class FfmpegVideoCodec implements VideoCodec {
         return new Media.Video(frames);
     }
 
+    static List<String> framesAtCommand(Path video, Duration... timestamps) {
+        if (timestamps == null || timestamps.length == 0)
+            throw new IllegalArgumentException("no timestamps");
+        int n = timestamps.length;
+        if (n > MAX_FRAMES)
+            throw new IllegalArgumentException(
+                    "too many timestamps: " + n + " exceeds max " + MAX_FRAMES);
+        for (int k = 0; k < n; k++) {
+            Duration ts = timestamps[k];
+            if (ts == null || ts.isNegative()) {
+                throw new IllegalArgumentException(
+                        "timestamp[" + k + "] must be non-null and non-negative: " + ts);
+            }
+        }
+        // ONE process for all frames: one seeked input per timestamp (input-side -ss stays
+        // keyframe-fast; the file is opened n times, never decoded end to end), each trimmed to
+        // its first frame and concatenated into a single multi-frame PPM stream on stdout -
+        // no temp files, no PNG codec, no per-frame process spawn (measured 121 ms/frame as
+        // spawn+seek+png; the pipe leaves only the seek+decode).
+        List<String> cmd = Ffmpeg.ffmpegBase();
+        String input = Ffmpeg.fileInput(video);
+        StringBuilder fc = new StringBuilder();
+        for (int k = 0; k < n; k++) {
+            Ffmpeg.appendInput(cmd, "file", input, "-ss", seekTime(timestamps[k]));
+            fc.append('[').append(k).append(":v]trim=end_frame=1[f").append(k).append("];");
+        }
+        for (int k = 0; k < n; k++) fc.append("[f").append(k).append(']');
+        // setpts=N + passthrough fps: seeked segments all restart near PTS 0, and the muxer's
+        // default frame-rate sync DROPS colliding frames (measured 19 of 32 without this) -
+        // renumbering gives monotonic timestamps and passthrough keeps every frame.
+        fc.append("concat=n=").append(n).append(":v=1:a=0[c];[c]setpts=N[out]");
+        cmd.addAll(
+                List.of(
+                        "-filter_complex",
+                        fc.toString(),
+                        "-map",
+                        "[out]",
+                        "-fps_mode",
+                        "passthrough"));
+        Ffmpeg.appendPpmPipe(cmd);
+        return cmd;
+    }
+
     /** Millisecond ffmpeg seek, floored so a final-frame timestamp is never rounded past EOF. */
     static String seekTime(Duration timestamp) {
         return String.format(Locale.ROOT, "%.3f", timestamp.toMillis() / 1000d);
@@ -161,9 +172,11 @@ public final class FfmpegVideoCodec implements VideoCodec {
 
     /** One ffprobe field as text ({@code -of csv=p=0}); loud on failure. */
     private static String probe(Path video, String... entries) throws IOException {
-        List<String> cmd = new ArrayList<>(List.of("ffprobe", "-v", "error"));
-        cmd.addAll(List.of(entries));
-        cmd.addAll(List.of("-of", "csv=p=0", video.toString()));
+        String[] args = new String[entries.length + 2];
+        System.arraycopy(entries, 0, args, 0, entries.length);
+        args[entries.length] = "-of";
+        args[entries.length + 1] = "csv=p=0";
+        List<String> cmd = Ffmpeg.ffprobe(video, args);
         // US_ASCII, not the platform default: csv=p=0 output is digits and dots, and the default
         // charset differs across Linux/macOS/Windows.
         return new String(

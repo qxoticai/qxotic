@@ -30,6 +30,13 @@ public final class Espeak {
     private static final Pattern LANGUAGE_MARKER =
             Pattern.compile("(?i)\\([a-z]{2,3}(?:-[a-z0-9]+)*\\)");
 
+    /** Safe espeak voice names ({@code en}, {@code en-us}, {@code en+f3}, {@code mb-en1}). */
+    private static final Pattern VOICE_NAME = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9_+.-]{0,63}$");
+
+    private static final class Probed {
+        static final Optional<Espeak> INSTANCE = probe();
+    }
+
     private final String binary;
     private final Duration timeout;
 
@@ -42,6 +49,10 @@ public final class Espeak {
 
     /** The first working {@code espeak-ng} or {@code espeak} on PATH, probed once. */
     public static Optional<Espeak> find() {
+        return Probed.INSTANCE;
+    }
+
+    private static Optional<Espeak> probe() {
         for (String name : new String[] {"espeak-ng", "espeak"}) {
             try {
                 Subprocess.run(List.of(name, "--version"), null, PROBE_TIMEOUT, 64 << 10);
@@ -75,6 +86,9 @@ public final class Espeak {
     public String tiedIpa(String run, String language) {
         Objects.requireNonNull(run, "run");
         Objects.requireNonNull(language, "language");
+        if (!VOICE_NAME.matcher(language).matches() || language.contains("..")) {
+            throw new IllegalArgumentException("invalid espeak voice: " + language);
+        }
         // espeak reads its input as a C string: the rest of a run past a NUL would go unspoken
         if (run.indexOf('\0') >= 0)
             throw new IllegalArgumentException(

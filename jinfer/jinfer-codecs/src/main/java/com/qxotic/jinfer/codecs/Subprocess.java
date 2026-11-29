@@ -37,13 +37,17 @@ final class Subprocess {
 
     static byte[] run(List<String> cmd, byte[] stdin, Duration timeout, int maxOutputBytes)
             throws IOException {
+        if (cmd == null || cmd.isEmpty()) {
+            throw new IllegalArgumentException("cmd must not be empty");
+        }
         if (timeout == null || timeout.isNegative() || timeout.isZero()) {
             throw new IllegalArgumentException("timeout " + timeout);
         }
         if (maxOutputBytes < 1) {
             throw new IllegalArgumentException("maxOutputBytes " + maxOutputBytes);
         }
-        String tool = Path.of(cmd.getFirst()).getFileName().toString();
+        Path firstName = Path.of(cmd.getFirst()).getFileName();
+        String tool = firstName != null ? firstName.toString() : cmd.getFirst();
         Process p;
         try {
             p = new ProcessBuilder(cmd).start();
@@ -52,16 +56,19 @@ final class Subprocess {
             // in the cause: as the message it said the same thing twice
             throw new IOException(tool + " could not run: install it and put it on PATH", e);
         }
+        Thread stdinThread = null;
         if (stdin != null) {
-            daemon(
-                    tool + "-stdin",
-                    () -> {
-                        try (OutputStream os = p.getOutputStream()) {
-                            os.write(stdin);
-                        } catch (IOException ignored) {
-                            // Broken pipe if the tool rejects the input; its exit code reports it.
-                        }
-                    });
+            stdinThread =
+                    daemon(
+                            tool + "-stdin",
+                            () -> {
+                                try (OutputStream os = p.getOutputStream()) {
+                                    os.write(stdin);
+                                } catch (IOException ignored) {
+                                    // Broken pipe if the tool rejects the input; its exit code
+                                    // reports it.
+                                }
+                            });
         } else {
             p.getOutputStream().close();
         }
@@ -73,6 +80,9 @@ final class Subprocess {
                         () -> {
                             try (InputStream is = p.getInputStream()) {
                                 out.set(readLimited(tool, is, maxOutputBytes));
+                            } catch (OutputLimitExceeded e) {
+                                p.destroyForcibly();
+                                outFailure.set(e);
                             } catch (IOException e) {
                                 outFailure.set(e);
                             }
@@ -92,9 +102,12 @@ final class Subprocess {
         try {
             if (!p.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
                 p.destroyForcibly();
-                p.waitFor();
-                outDrain.join();
-                errDrain.join();
+                p.waitFor(2, TimeUnit.SECONDS);
+                outDrain.join(2_000);
+                errDrain.join(2_000);
+                if (outFailure.get() instanceof OutputLimitExceeded exceeded) {
+                    throw exceeded;
+                }
                 throw new IOException(tool + " timed out after " + timeout);
             }
             code = p.exitValue();
@@ -102,8 +115,11 @@ final class Subprocess {
             errDrain.join();
         } catch (InterruptedException e) {
             p.destroyForcibly();
+            reapQuietly(p, outDrain, errDrain);
             Thread.currentThread().interrupt();
             throw new IOException("interrupted waiting for " + tool, e);
+        } finally {
+            stopQuietly(stdinThread);
         }
         if (outFailure.get() != null) throw outFailure.get();
         if (code != 0) {
@@ -111,6 +127,29 @@ final class Subprocess {
                     tool + " exited " + code + ": " + err.toString(StandardCharsets.UTF_8).strip());
         }
         return out.get();
+    }
+
+    private static void reapQuietly(Process p, Thread outDrain, Thread errDrain) {
+        try {
+            p.waitFor(2, TimeUnit.SECONDS);
+            outDrain.join(2_000);
+            errDrain.join(2_000);
+        } catch (InterruptedException ignored) {
+            // Caller restores the interrupt flag immediately after this cleanup.
+        }
+    }
+
+    private static void stopQuietly(Thread thread) {
+        if (thread == null || !thread.isAlive()) return;
+        thread.interrupt();
+        boolean interrupted = Thread.interrupted();
+        try {
+            thread.join(2_000);
+        } catch (InterruptedException e) {
+            interrupted = true;
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
     }
 
     private static Thread daemon(String name, Runnable work) {

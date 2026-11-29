@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -25,12 +24,13 @@ public final class FfmpegImageDecoder implements ImageDecoder {
         try (var in = Files.newInputStream(path)) {
             head = in.readNBytes(16);
         }
-        return parsePpm(Subprocess.run(ffmpegArgs(path.toString(), demuxer(head)), null));
+        return parsePpm(
+                Subprocess.run(ffmpegArgs("file", Ffmpeg.fileInput(path), demuxer(head)), null));
     }
 
     @Override
     public Media.Image decode(byte[] encoded) throws IOException {
-        return parsePpm(Subprocess.run(ffmpegArgs("pipe:0", demuxer(encoded)), encoded));
+        return parsePpm(Subprocess.run(ffmpegArgs("pipe", "pipe:0", demuxer(encoded)), encoded));
     }
 
     /**
@@ -57,21 +57,17 @@ public final class FfmpegImageDecoder implements ImageDecoder {
         return true;
     }
 
-    private static List<String> ffmpegArgs(String input, String demuxer) {
-        List<String> args =
-                new ArrayList<>(List.of("ffmpeg", "-hide_banner", "-loglevel", "error"));
-        if (demuxer != null) args.addAll(List.of("-f", demuxer));
-        args.addAll(
-                List.of(
-                        "-i",
-                        input,
-                        "-f",
-                        "image2pipe",
-                        "-vcodec",
-                        "ppm",
-                        "-pix_fmt",
-                        "rgb24",
-                        "-"));
+    static List<String> ffmpegArgs(String whitelist, String input, String demuxer) {
+        String[] inputArgs =
+                demuxer != null
+                        ? new String[] {
+                            "-max_pixels", Long.toString(ImageCodec.MAX_PIXELS), "-f", demuxer
+                        }
+                        : new String[] {"-max_pixels", Long.toString(ImageCodec.MAX_PIXELS)};
+        List<String> args = Ffmpeg.ffmpegInput(whitelist, input, inputArgs);
+        args.add("-frames:v");
+        args.add("1");
+        Ffmpeg.appendPpmPipe(args);
         return args;
     }
 

@@ -4,6 +4,8 @@ import com.qxotic.jinfer.media.Media;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -61,41 +63,36 @@ public final class FfmpegAudioDecoder implements AudioDecoder {
 
     @Override
     public Media.Audio load(Path path) throws IOException {
-        return toAudio(run(path.toString(), null));
+        if (!Files.isRegularFile(path)) {
+            throw new NoSuchFileException(path.toString());
+        }
+        return toAudio(run("file", Ffmpeg.fileInput(path), null));
     }
 
     @Override
     public Media.Audio decode(byte[] data) throws IOException {
-        return toAudio(run("pipe:0", data));
+        return toAudio(run("pipe", "pipe:0", data));
     }
 
-    private static byte[] run(String input, byte[] data) throws IOException {
+    private static byte[] run(String whitelist, String input, byte[] data) throws IOException {
         int minutes = maxMinutes();
         try {
             return Subprocess.run(
-                    ffmpegArgs(input), data, Duration.ofMinutes(2), maxSamples(minutes) * 4);
+                    ffmpegArgs(whitelist, input),
+                    data,
+                    Duration.ofMinutes(2),
+                    maxSamples(minutes) * 4);
         } catch (Subprocess.OutputLimitExceeded e) {
             throw tooLong(minutes, e);
         }
     }
 
-    private static List<String> ffmpegArgs(String input) {
+    static List<String> ffmpegArgs(String whitelist, String input) {
         // -ar 16000 (resample) + -ac 1 (downmix to mono) + -f f32le (raw 32-bit LE float PCM, no
         // int16 quantization, no header). ffmpeg owns decode + resample + downmix in one pass.
-        return List.of(
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                input,
-                "-ar",
-                Integer.toString(SAMPLE_RATE),
-                "-ac",
-                "1",
-                "-f",
-                "f32le",
-                "-");
+        List<String> args = Ffmpeg.ffmpegInput(whitelist, input);
+        args.addAll(List.of("-ar", Integer.toString(SAMPLE_RATE), "-ac", "1", "-f", "f32le", "-"));
+        return args;
     }
 
     private static Media.Audio toAudio(byte[] raw) {
