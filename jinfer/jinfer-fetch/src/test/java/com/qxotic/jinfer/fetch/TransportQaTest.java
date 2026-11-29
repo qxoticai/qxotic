@@ -134,12 +134,47 @@ class TransportQaTest {
             for (Map<String, String> bad :
                     List.of(
                             Map.of("X-A", "one\r\nX-B: two"),
+                            Map.of("X-A", "has\0nul"),
+                            Map.of("X-A", "has\u0007bell"),
                             Map.of("X-A\nX-B", "x"),
                             Map.of("X-A: y", "x"))) {
                 assertThrows(IOException.class, () -> t.get(base.resolve("/multi"), bad, T));
             }
+            IOException secretError =
+                    assertThrows(
+                            IOException.class,
+                            () ->
+                                    t.get(
+                                            base.resolve("/multi"),
+                                            Map.of("Authorization", "Bearer TOP_SECRET_TOKEN\r\n"),
+                                            T));
+            assertEquals(
+                    false,
+                    secretError.getMessage().contains("TOP_SECRET_TOKEN"),
+                    "exception message must not leak secret header values: "
+                            + secretError.getMessage());
         }
         assertEquals(before, hits.get(), "nothing was sent");
+    }
+
+    @Test
+    void sameOriginNormalizesCaseAndDefaultPorts() {
+        assertTrue(
+                Transports.sameOrigin(
+                        URI.create("HTTP://Example.COM:80/a"), URI.create("http://example.com/b")));
+        assertTrue(
+                Transports.sameOrigin(
+                        URI.create("https://EXAMPLE.com:443/a"),
+                        URI.create("https://example.com/b")));
+        assertEquals(
+                false,
+                Transports.sameOrigin(
+                        URI.create("https://example.com/a"), URI.create("http://example.com/a")));
+        assertEquals(
+                false,
+                Transports.sameOrigin(
+                        URI.create("http://example.com:8080/a"),
+                        URI.create("http://example.com/a")));
     }
 
     // ---- what a response says ----
@@ -346,6 +381,97 @@ class TransportQaTest {
                 assertNull(r.header("link"), "the 1xx block's headers are not the response's");
                 assertEquals("ok", new String(r.body().readAllBytes(), StandardCharsets.US_ASCII));
             }
+        }
+    }
+
+    @Test
+    void followStripsCookieAndProxyAuthorizationAcrossOrigins() throws Exception {
+        AtomicReference<String> cookieSeen = new AtomicReference<>("unset");
+        AtomicReference<String> proxyAuthSeen = new AtomicReference<>("unset");
+        HttpServer elsewhere = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        elsewhere.createContext(
+                "/creds",
+                exchange -> {
+                    cookieSeen.set(exchange.getRequestHeaders().getFirst("Cookie"));
+                    proxyAuthSeen.set(exchange.getRequestHeaders().getFirst("Proxy-Authorization"));
+                    exchange.sendResponseHeaders(204, -1);
+                    exchange.close();
+                });
+        elsewhere.start();
+        try {
+            URI other =
+                    URI.create("http://127.0.0.1:" + elsewhere.getAddress().getPort() + "/creds");
+            server.createContext(
+                    "/tocreds",
+                    exchange -> {
+                        exchange.getResponseHeaders().add("Location", other.toString());
+                        exchange.sendResponseHeaders(302, -1);
+                        exchange.close();
+                    });
+            for (Transport t : transports()) {
+                cookieSeen.set("unset");
+                proxyAuthSeen.set("unset");
+                try (Transport.Response r =
+                        t.follow(
+                                base.resolve("/tocreds"),
+                                Map.of(
+                                        "Cookie", "session=secret",
+                                        "Proxy-Authorization", "Basic abc"),
+                                T)) {
+                    assertEquals(204, r.status());
+                }
+                assertNull(cookieSeen.get(), t.getClass().getSimpleName() + ": Cookie");
+                assertNull(
+                        proxyAuthSeen.get(),
+                        t.getClass().getSimpleName() + ": Proxy-Authorization");
+            }
+        } finally {
+            elsewhere.stop(0);
+        }
+    }
+
+    @Test
+    void curlCapsOversizedHeaderLineTooManyHeadersAndEndlessInformationalResponses()
+            throws Exception {
+        assumeTrue(CurlTransport.available());
+        // 1. Oversized header line (> MAX_HEADER_LINE_BYTES)
+        assertCurlRejectsRawResponse(
+                "HTTP/1.1 200 OK\r\nX-Big: "
+                        + "a".repeat(CurlTransport.MAX_HEADER_LINE_BYTES + 64)
+                        + "\r\nContent-Length: 0\r\n\r\n");
+        // 2. Too many headers (> MAX_HEADERS)
+        StringBuilder many = new StringBuilder("HTTP/1.1 200 OK\r\n");
+        for (int i = 0; i <= CurlTransport.MAX_HEADERS + 1; i++) {
+            many.append("X-H-").append(i).append(": v\r\n");
+        }
+        many.append("Content-Length: 0\r\n\r\n");
+        assertCurlRejectsRawResponse(many.toString());
+        // 3. Too many 1xx informational responses (> MAX_INFO_RESPONSES)
+        StringBuilder infos = new StringBuilder();
+        for (int i = 0; i <= CurlTransport.MAX_INFO_RESPONSES + 1; i++) {
+            infos.append("HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n");
+        }
+        infos.append("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        assertCurlRejectsRawResponse(infos.toString());
+    }
+
+    private static void assertCurlRejectsRawResponse(String rawResponse) throws Exception {
+        try (ServerSocket raw = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread responder =
+                    new Thread(
+                            () -> {
+                                try (Socket s = raw.accept();
+                                        OutputStream out = s.getOutputStream()) {
+                                    s.getInputStream().read(new byte[4096]);
+                                    out.write(rawResponse.getBytes(StandardCharsets.US_ASCII));
+                                    out.flush();
+                                } catch (IOException ignored) {
+                                }
+                            });
+            responder.setDaemon(true);
+            responder.start();
+            URI url = URI.create("http://127.0.0.1:" + raw.getLocalPort() + "/cap");
+            assertThrows(IOException.class, () -> new CurlTransport().get(url, Map.of(), T));
         }
     }
 

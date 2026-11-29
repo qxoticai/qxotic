@@ -55,7 +55,29 @@ class ProxiesTest {
         assertEquals(List.of(Proxy.NO_PROXY), both.select(https));
     }
 
+    @Test
+    void unsupportedSchemesAreIgnoredAndHostsStayUnresolved() {
+        var socks =
+                new Proxies.EnvProxySelector(
+                        "socks5://proxy.invalid:1080", "socks5h://proxy.invalid:1080", null);
+        assertEquals(List.of(Proxy.NO_PROXY), socks.select(URI.create("http://example.com/")));
+        assertEquals(List.of(Proxy.NO_PROXY), socks.select(URI.create("https://example.com/")));
+
+        var defaultPorts =
+                new Proxies.EnvProxySelector(
+                        "http://unresolvable.invalid", "https://unresolvable.invalid", null);
+        Proxy httpProxy = defaultPorts.select(URI.create("http://example.com/")).get(0);
+        Proxy httpsProxy = defaultPorts.select(URI.create("https://example.com/")).get(0);
+        assertEquals(
+                InetSocketAddress.createUnresolved("unresolvable.invalid", 80),
+                httpProxy.address());
+        assertEquals(
+                InetSocketAddress.createUnresolved("unresolvable.invalid", 443),
+                httpsProxy.address());
+        assertEquals(true, ((InetSocketAddress) httpProxy.address()).isUnresolved());
+    }
+
     private static List<Proxy> proxy(String host, int port) {
-        return List.of(new Proxy(Proxy.Type.HTTP, new InetSocketAddress(host, port)));
+        return List.of(new Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(host, port)));
     }
 }

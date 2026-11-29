@@ -8,7 +8,6 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -71,14 +70,12 @@ public interface Transport {
             } catch (IllegalArgumentException e) {
                 throw new IOException("bad Location '" + location + "' from " + current, e);
             }
-            // another origin, a plain-http hop or another port included, never sees the token
-            if (!Objects.equals(current.getScheme(), next.getScheme())
-                    || !Objects.equals(current.getHost(), next.getHost())
-                    || current.getPort() != next.getPort()) {
+            // another origin, a plain-http hop or another port included, never sees credentials
+            if (!Transports.sameOrigin(current, next)) {
                 Map<String, String> stripped = new LinkedHashMap<>();
                 currentHeaders.forEach(
                         (k, v) -> {
-                            if (!k.equalsIgnoreCase("Authorization")) stripped.put(k, v);
+                            if (!Transports.isSensitiveHeader(k)) stripped.put(k, v);
                         });
                 currentHeaders = stripped;
             }

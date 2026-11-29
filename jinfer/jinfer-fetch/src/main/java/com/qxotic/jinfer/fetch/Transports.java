@@ -54,23 +54,74 @@ final class Transports {
             throw new IOException("not an http(s) URL: " + uri);
     }
 
-    /** Request headers checked: a line break in a name or value is a smuggled request line. */
+    /** Request headers checked: a line break, NUL, or CTL is a smuggled request line. */
     static void requireClean(Map<String, String> headers) throws IOException {
         for (Map.Entry<String, String> header : headers.entrySet()) {
             String name = header.getKey();
             String value = header.getValue();
-            if (name == null
-                    || name.isBlank()
-                    || name.contains(":")
-                    || hasLineBreak(name)
-                    || value == null
-                    || hasLineBreak(value))
-                throw new IOException("not a header: '" + name + ": " + value + "'");
+            if (!isValidHeaderName(name)) {
+                throw new IOException("invalid header name: '" + sanitizeName(name) + "'");
+            }
+            if (value == null || hasInvalidHeaderValueChar(value)) {
+                // Never echo header values (Authorization, Cookie, etc.) into error messages.
+                throw new IOException("invalid header value for '" + name + "'");
+            }
         }
     }
 
-    private static boolean hasLineBreak(String text) {
-        return text.indexOf('\r') >= 0 || text.indexOf('\n') >= 0;
+    static boolean sameOrigin(URI a, URI b) {
+        if (a == null || b == null) return false;
+        String schemeA = a.getScheme();
+        String schemeB = b.getScheme();
+        String hostA = a.getHost();
+        String hostB = b.getHost();
+        if (schemeA == null || schemeB == null || hostA == null || hostB == null) return false;
+        return schemeA.equalsIgnoreCase(schemeB)
+                && hostA.equalsIgnoreCase(hostB)
+                && effectivePort(a, schemeA) == effectivePort(b, schemeB);
+    }
+
+    static boolean isSensitiveHeader(String name) {
+        return name.equalsIgnoreCase("Authorization")
+                || name.equalsIgnoreCase("Cookie")
+                || name.equalsIgnoreCase("Proxy-Authorization");
+    }
+
+    private static int effectivePort(URI uri, String scheme) {
+        int port = uri.getPort();
+        if (port > 0) return port;
+        if (scheme.equalsIgnoreCase("http")) return 80;
+        if (scheme.equalsIgnoreCase("https")) return 443;
+        return -1;
+    }
+
+    private static boolean isValidHeaderName(String name) {
+        if (name == null || name.isBlank()) return false;
+        for (int i = 0; i < name.length(); i++) {
+            char ch = name.charAt(i);
+            if (ch <= 0x20 || ch >= 0x7F || ch == ':') return false;
+        }
+        return true;
+    }
+
+    private static boolean hasInvalidHeaderValueChar(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch == '\r' || ch == '\n' || ch == '\0' || ch == 0x7F || (ch < 0x20 && ch != '\t')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String sanitizeName(String name) {
+        if (name == null) return "null";
+        StringBuilder sb = new StringBuilder(name.length());
+        for (int i = 0; i < name.length(); i++) {
+            char ch = name.charAt(i);
+            sb.append(ch < 0x20 || ch >= 0x7F ? '?' : ch);
+        }
+        return sb.toString();
     }
 
     private Transports() {}

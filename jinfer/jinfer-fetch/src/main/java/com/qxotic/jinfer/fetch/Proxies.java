@@ -80,8 +80,21 @@ final class Proxies {
             }
             try {
                 URI uri = URI.create(url.contains("://") ? url : "http://" + url);
-                int port = uri.getPort() > 0 ? uri.getPort() : 8080;
-                return new Proxy(Proxy.Type.HTTP, new InetSocketAddress(uri.getHost(), port));
+                String scheme = uri.getScheme();
+                if (scheme == null
+                        || (!scheme.equalsIgnoreCase("http")
+                                && !scheme.equalsIgnoreCase("https"))) {
+                    return null;
+                }
+                String host = uri.getHost();
+                if (host == null || host.isEmpty()) {
+                    return null;
+                }
+                int port = uri.getPort();
+                if (port <= 0) {
+                    port = scheme.equalsIgnoreCase("https") ? 443 : 80;
+                }
+                return new Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(host, port));
             } catch (RuntimeException malformed) {
                 return null; // a broken proxy variable must not make direct access impossible
             }
