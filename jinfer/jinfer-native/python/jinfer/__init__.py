@@ -494,6 +494,7 @@ class _Stream(Generic[_Chunk]):
         self._result: dict | None = None
         self._failure: JinferError | None = None  # what ended a stream without a result, raised on every read
         self._lock = threading.RLock()  # reentrant: close() finishes the stream through _next
+        self._handle_lock = threading.Lock()  # serializes cancel/free against self._ptr clearing
 
     @property
     def _h(self):
@@ -548,10 +549,12 @@ class _Stream(Generic[_Chunk]):
     def close(self) -> None:
         """Frees the stream, from any thread. A running generation is cancelled, and what it produced
         so far stays readable, with the finish reason "cancelled"."""
-        if self._ptr is None:
-            return
-        if self._result is None:
-            N.lib.jinfer_stream_cancel(self._ptr)  # any thread, any time: a step in progress returns now
+        with self._handle_lock:
+            ptr = self._ptr
+            if ptr is None:
+                return
+            if self._result is None:
+                N.lib.jinfer_stream_cancel(ptr)  # non-blocking: wakes a step in progress
         with self._lock:
             if self._ptr is None:
                 return
@@ -559,8 +562,10 @@ class _Stream(Generic[_Chunk]):
                 self._finish()
             except JinferError:
                 pass  # the stream is gone either way
-            N.lib.jinfer_stream_free(self._ptr)
-            self._ptr = None
+            with self._handle_lock:
+                ptr, self._ptr = self._ptr, None
+                if ptr is not None:
+                    N.lib.jinfer_stream_free(ptr)
 
     def __enter__(self):
         return self
@@ -698,6 +703,7 @@ class Model:
     def __init__(self, ptr, source: str, info: dict):
         self._ptr = ptr
         self._info = info
+        self._lock = threading.Lock()
         self.source = source
         self.name = info["name"]
 
@@ -709,9 +715,10 @@ class Model:
 
     def close(self) -> None:
         """Drops this reference; replies and speech still generating keep the weights alive."""
-        if self._ptr:
-            N.lib.jinfer_model_free(self._h)
-            self._ptr = None
+        with self._lock:
+            ptr, self._ptr = self._ptr, None
+        if ptr is not None:
+            N.lib.jinfer_model_free(ptr)
 
     def __enter__(self):
         return self

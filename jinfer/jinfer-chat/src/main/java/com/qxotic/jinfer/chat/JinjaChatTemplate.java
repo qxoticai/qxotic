@@ -69,11 +69,10 @@ final class JinjaChatTemplate {
         // content could otherwise mint control ids (llama.cpp ships this hole unmitigated).
         // Scrub special-token strings out of every request-supplied string first; the template's
         // own scaffold is added AFTER the scrub and re-scans as intended.
-        messages = scrubbed(messages);
         tools = tools == null ? null : scrubbed(tools);
         CompiledTemplate tpl = template;
         if (tpl == null) {
-            return chatMl(messages, tools, addGenerationPrompt);
+            return chatMl(scrubbed(messages), tools, addGenerationPrompt);
         }
         var vars = new LinkedHashMap<String, Object>();
         // Request extras go in FIRST and scrubbed like everything else request-supplied: a kwarg
@@ -82,7 +81,8 @@ final class JinjaChatTemplate {
         // engine's whatever the request calls its keys.
         vars.put("preserve_thinking", false);
         if (kwargs != null) vars.putAll(scrubbed(kwargs));
-        vars.put("messages", foldCalls(preprocessToolCalls(messages)));
+        // Parse tool-call JSON arguments BEFORE scrubbing so \u003c escapes are decoded first.
+        vars.put("messages", foldCalls(scrubbed(preprocessToolCalls(messages))));
         vars.put("add_generation_prompt", addGenerationPrompt);
         // A template that opens with {{ bos_token }} - Llama 3's does - printed the literal string
         // "None" when this bound null, putting four characters of garbage at the very front of
@@ -300,16 +300,21 @@ final class JinjaChatTemplate {
         }
         if (value instanceof Map<?, ?> map) {
             LinkedHashMap<Object, Object> out = null;
+            int idx = 0;
             for (Map.Entry<?, ?> e : map.entrySet()) {
-                Object scrubbed = scrubValue(e.getValue(), names);
-                if (out == null && scrubbed != e.getValue()) {
+                Object key = e.getKey();
+                Object sk = key instanceof String ks ? scrub(ks, names) : key;
+                Object sv = scrubValue(e.getValue(), names);
+                if (out == null && (sk != key || sv != e.getValue())) {
                     out = new LinkedHashMap<>();
+                    int j = 0;
                     for (Map.Entry<?, ?> prior : map.entrySet()) {
-                        if (prior.getKey().equals(e.getKey())) break;
+                        if (j++ == idx) break;
                         out.put(prior.getKey(), prior.getValue());
                     }
                 }
-                if (out != null) out.put(e.getKey(), scrubbed);
+                if (out != null) out.put(sk, sv);
+                idx++;
             }
             return out != null ? out : value;
         }

@@ -150,18 +150,21 @@ public final class TranscriptionServer {
         Transcription transcription;
         compute.lock();
         try {
-            transcription = model.transcribe(audio.pcm());
+            transcription = model.transcribe(audio);
+        } catch (IllegalArgumentException e) {
+            Http.sendError(exchange, 400, Http.errorMessage(e));
+            return;
         } finally {
             compute.unlock();
         }
         transcriptions.incrementAndGet();
-        audioMillis.addAndGet(audio.pcm().length * 1000L / model.sampleRate());
+        audioMillis.addAndGet(audio.pcm().length * 1000L / audio.sampleRate());
         switch (format) {
             case "text" -> Http.sendText(exchange, 200, "text/plain", transcription.text() + "\n");
             case "json" ->
                     Http.sendJson(exchange, 200, JsonCodec.object("text", transcription.text()));
             default -> {
-                double duration = (double) audio.pcm().length / model.sampleRate();
+                double duration = (double) audio.pcm().length / audio.sampleRate();
                 Map<String, Object> payload = new LinkedHashMap<>();
                 payload.put("task", "transcribe");
                 payload.put("duration", duration);
@@ -236,8 +239,9 @@ public final class TranscriptionServer {
                 if (next < 0) break;
                 int contentEnd = next;
                 // the CRLF before the next delimiter belongs to the framing, not the content
-                if (contentEnd >= 2 && body[contentEnd - 2] == '\r' && body[contentEnd - 1] == '\n')
-                    contentEnd -= 2;
+                if (contentEnd - contentFrom >= 2
+                        && body[contentEnd - 2] == '\r'
+                        && body[contentEnd - 1] == '\n') contentEnd -= 2;
                 if (name != null) {
                     byte[] content = new byte[contentEnd - contentFrom];
                     System.arraycopy(body, contentFrom, content, 0, content.length);

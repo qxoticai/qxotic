@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -40,9 +41,19 @@ final class Hub {
         Path branch = repo.resolve("refs").resolve(revision);
         if (Files.isRegularFile(branch)) {
             revision = Files.readString(branch, StandardCharsets.UTF_8).strip();
+            if (revision.isEmpty()
+                    || revision.equals(".")
+                    || revision.equals("..")
+                    || revision.indexOf('/') >= 0
+                    || revision.indexOf('\\') >= 0
+                    || revision.indexOf('\0') >= 0) {
+                return null;
+            }
         }
-        Path snapshot = repo.resolve("snapshots").resolve(revision);
-        return snapshot.resolve(ref.path());
+        Path snapshots = repo.resolve("snapshots").normalize();
+        Path snapshot = snapshots.resolve(revision).normalize();
+        if (!snapshot.startsWith(snapshots) || snapshot.equals(snapshots)) return null;
+        return ModelStore.under(snapshot, ref.path());
     }
 
     /**
@@ -217,8 +228,11 @@ final class Hub {
      * shares; null for a copy, which cannot tell.
      */
     private static Path blobOf(Path entry, Path repo) throws IOException {
-        if (Files.isSymbolicLink(entry)) return target(entry);
-        Path blobs = repo.resolve("blobs");
+        Path blobs = repo.resolve("blobs").toAbsolutePath().normalize();
+        if (Files.isSymbolicLink(entry)) {
+            Path t = target(entry);
+            return t.startsWith(blobs) && !t.equals(blobs) ? t : null;
+        }
         if (!Files.isRegularFile(entry) || !Files.isDirectory(blobs)) return null;
         try (var all = Files.list(blobs)) {
             for (Path blob : all.toList()) {
@@ -250,16 +264,23 @@ final class Hub {
      * refs, the whole folder goes, as {@code hf cache delete} leaves it.
      */
     static boolean remove(Path cached, Path hubCache) throws IOException {
-        Path repo = hubCache.resolve(hubCache.relativize(cached).getName(0));
-        Path blob = blobOf(cached, repo);
-        if (!Files.deleteIfExists(cached)) return false;
-        if (blob != null && Files.isRegularFile(blob) && !referenced(blob)) {
+        Path normalizedCache = hubCache.toAbsolutePath().normalize();
+        Path normalizedCached = cached.toAbsolutePath().normalize();
+        if (!normalizedCached.startsWith(normalizedCache)
+                || normalizedCached.equals(normalizedCache)) return false;
+        Path repo =
+                normalizedCache.resolve(normalizedCache.relativize(normalizedCached).getName(0));
+        Path blob = blobOf(normalizedCached, repo);
+        if (!Files.deleteIfExists(normalizedCached)) return false;
+        if (blob != null
+                && Files.isRegularFile(blob, LinkOption.NOFOLLOW_LINKS)
+                && !referenced(blob, repo)) {
             Files.deleteIfExists(blob);
         }
-        ModelStore.pruneEmpty(cached.getParent(), repo);
+        ModelStore.pruneEmpty(normalizedCached.getParent(), repo);
         ModelStore.pruneEmpty(repo.resolve("blobs"), repo);
         // a version left with no file: a ref naming it would name nothing
-        Path snapshot = repo.resolve(repo.relativize(cached).subpath(0, 2));
+        Path snapshot = repo.resolve(repo.relativize(normalizedCached).subpath(0, 2));
         if (Files.notExists(snapshot)) {
             for (var ref : refs(repo).entrySet()) {
                 if (ref.getValue().equals(snapshot.getFileName().toString())) {
@@ -280,9 +301,9 @@ final class Hub {
         return true;
     }
 
-    /** Whether any snapshot entry in the blob's repository still links {@code blob}. */
-    private static boolean referenced(Path blob) throws IOException {
-        Path snapshots = blob.getParent().getParent().resolve("snapshots");
+    /** Whether any snapshot entry in the repository still links {@code blob}. */
+    private static boolean referenced(Path blob, Path repo) throws IOException {
+        Path snapshots = repo.resolve("snapshots");
         if (!Files.isDirectory(snapshots)) {
             return false;
         }
@@ -341,7 +362,7 @@ final class Hub {
                                     ModelStore.nameOf(file.path()),
                                     file.sizeBytes(),
                                     file.sha256(),
-                                    RepositorySource.headers(ModelRef.Host.HF)));
+                                    source.headers()));
         }
         Path published = link(blob, dest);
         if (!isCommit(ref.revisionOrDefault())) {

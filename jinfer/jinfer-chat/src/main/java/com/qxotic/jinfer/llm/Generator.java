@@ -172,14 +172,11 @@ public final class Generator {
                         ? room
                         : Math.min(constraints.maxOutputTokens(), room);
         long startNanos = System.nanoTime();
-        long deadlineNanos =
-                constraints.timeout().isZero()
-                        ? Long.MAX_VALUE
-                        : saturatingDeadline(startNanos, constraints.timeout().toNanos());
+        long timeoutNanos = constraints.timeout().isZero() ? 0L : constraints.timeout().toNanos();
 
         boolean timedOut = false;
         for (Batch batch : Batch.prepare(prompt, state.batchCapacity())) {
-            if (System.nanoTime() >= deadlineNanos) {
+            if (timeoutNanos > 0 && System.nanoTime() - startNanos >= timeoutNanos) {
                 timedOut = true; // no new chunk past the deadline; the prompt is partial
                 break;
             }
@@ -201,7 +198,7 @@ public final class Generator {
         while (n < max) {
             // the deadline gates WORK, not delivery: a token sampled in time is always
             // emitted and ingested; no new sample starts past it
-            if (System.nanoTime() >= deadlineNanos) {
+            if (timeoutNanos > 0 && System.nanoTime() - startNanos >= timeoutNanos) {
                 finish = FinishReason.TIMEOUT;
                 break;
             }
@@ -255,9 +252,5 @@ public final class Generator {
                 finish,
                 Duration.ofNanos(prefillDoneNanos - startNanos),
                 Duration.ofNanos(endNanos - prefillDoneNanos));
-    }
-
-    private static long saturatingDeadline(long nowNanos, long timeoutNanos) {
-        return timeoutNanos > Long.MAX_VALUE - nowNanos ? Long.MAX_VALUE : nowNanos + timeoutNanos;
     }
 }

@@ -140,6 +140,32 @@ final class GrammarTest {
     }
 
     @Test
+    void multiByteLiteralRepetitionRepeatsWholeLiteralAndHandlesLongMinValue() {
+        Grammar.Spec repeated = Grammar.of("root ::= \"ab\"+", GrammarMembership.BV);
+        assertTrue(GrammarMembership.accepts(repeated, GrammarMembership.BV, "ab"));
+        assertTrue(GrammarMembership.accepts(repeated, GrammarMembership.BV, "abab"));
+        assertFalse(GrammarMembership.accepts(repeated, GrammarMembership.BV, "abb"));
+
+        Grammar.Spec minLong =
+                Grammar.fromSchema(
+                        Map.of("type", "integer", "minimum", Long.MIN_VALUE, "maximum", 0),
+                        GrammarMembership.BV);
+        assertTrue(
+                GrammarMembership.accepts(
+                        minLong, GrammarMembership.BV, Long.toString(Long.MIN_VALUE)));
+        assertTrue(GrammarMembership.accepts(minLong, GrammarMembership.BV, "0"));
+        assertFalse(GrammarMembership.accepts(minLong, GrammarMembership.BV, "1"));
+
+        // DoS bounds: huge explicit repetition and exponential slot blowup must throw IAE
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> Grammar.of("root ::= \"a\"{10000}", GrammarMembership.BV));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> Grammar.of("root ::= (\"a\"{100}){100}{100}", GrammarMembership.BV));
+    }
+
+    @Test
     void schemaMinimumAboveMaximumIsRefused() {
         IllegalArgumentException strings =
                 assertThrows(

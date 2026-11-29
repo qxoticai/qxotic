@@ -276,6 +276,7 @@ final class Stream {
         if (samples == null) return WordFactory.nullPointer();
         CFloatPointer out =
                 UnmanagedMemory.malloc(WordFactory.unsigned(Math.max(1, samples.length) * 4L));
+        if (out.isNull()) throw new OutOfMemoryError("out of native memory for audio samples");
         for (int i = 0; i < samples.length; i++) out.write(i, samples[i]);
         cSamples = out.rawValue();
         return out;
@@ -290,15 +291,24 @@ final class Stream {
         // freed unfinished, or cancelled and stepped to its end: either way a pass was cut short
         boolean early = !finished || cancelled;
         cancelled = true;
-        try {
-            while (!finished) step();
-        } catch (Exception ignored) {
-            // a cancelled pass may end with an aborted result; the stream is gone either way
+        boolean interrupted = false;
+        while (!finished) {
+            try {
+                step();
+            } catch (Exception e) {
+                if (Thread.interrupted()) {
+                    interrupted = true;
+                    continue;
+                }
+                // a cancelled pass may end with an aborted result; the stream is gone either way
+                break;
+            }
         }
+        if (interrupted) Thread.currentThread().interrupt();
         if (cText != null) cText.close();
         if (cResult != null) cResult.close();
         freeSamples();
-        finish(); // the drain above ended it, unless an interrupt cut the drain short
+        finish();
         if (early) Native.collect();
     }
 

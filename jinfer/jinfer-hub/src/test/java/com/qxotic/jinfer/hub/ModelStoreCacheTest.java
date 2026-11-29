@@ -116,6 +116,38 @@ class ModelStoreCacheTest {
     }
 
     @Test
+    void hubRejectsTraversalRefsProtectsExternalSymlinksAndNeverSendsAuthOverHttp(@TempDir Path dir)
+            throws IOException {
+        Path hubCache = Files.createDirectories(dir.resolve("hub"));
+        Path repo = Files.createDirectories(hubCache.resolve("models--acme--thing"));
+        Path refs = Files.createDirectories(repo.resolve("refs"));
+        Files.writeString(refs.resolve("main"), "../../outside");
+        ModelRef ref = ModelRef.parse("hf.co/acme/thing/model.gguf");
+        assertEquals(null, Hub.cachedPath(ref, hubCache));
+
+        // A snapshot symlink pointing outside blobs/ must not delete its external target on remove
+        Path external = dir.resolve("precious.txt");
+        Files.writeString(external, "keep");
+        Path snapFile =
+                Files.createDirectories(
+                                repo.resolve("snapshots")
+                                        .resolve("0123456789abcdef0123456789abcdef01234567"))
+                        .resolve("model.gguf");
+        try {
+            Files.createSymbolicLink(snapFile, external);
+        } catch (UnsupportedOperationException | IOException e) {
+            Assumptions.assumeTrue(false, "symlinks unavailable: " + e.getMessage());
+        }
+        assertTrue(Hub.remove(snapFile, hubCache));
+        assertTrue(Files.exists(external), "external symlink target must never be deleted");
+
+        // Plaintext HTTP endpoints must never carry an Authorization header
+        assertFalse(
+                RepositorySource.headers(ModelRef.Host.HF, "http://127.0.0.1:8080")
+                        .containsKey("Authorization"));
+    }
+
+    @Test
     void cachedOnAMissingRootListsNothingOfOurs(@TempDir Path root) {
         List<ModelStore.Cached> all = ModelStore.of(root.resolve("absent")).cached();
         assertTrue(

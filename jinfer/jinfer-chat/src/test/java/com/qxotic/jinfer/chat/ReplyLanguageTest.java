@@ -171,6 +171,23 @@ public final class ReplyLanguageTest {
         assertFalse(w.ended());
     }
 
+    @Test
+    void nullableRepeatTerminatesAndPaddedLogitsMaskTailWithoutAioob() {
+        // Repeat(nullable, 0, -1) creates a SPLIT cycle that must terminate in closure computation
+        Node cyclic = seq(rep(opt(mark("<odd>")), 0, -1), mark("<end>"));
+        Walk w = Selection.of(cyclic, TOK).walk();
+        // Padded LM head: 100 rows > TOK.vocabulary().size() (31)
+        int padded = TOK.vocabulary().size() + 100;
+        try (Arena arena = Arena.ofConfined()) {
+            MemoryView<MemorySegment> logits =
+                    Views.allocateF32(MemoryAllocators.ofArena(arena), padded);
+            assertTrue(w.maskLogits(logits));
+            float[] values = Views.toFloatArray(logits, "logits");
+            assertEquals(0f, values[END]);
+            assertEquals(Float.NEGATIVE_INFINITY, values[padded - 1]);
+        }
+    }
+
     /**
      * A template's thinking-off seed ends in framing after the closed span ({@code
      * <think>\n\n</think>\n\n}); under a stated format that framing must not enter the grammar as

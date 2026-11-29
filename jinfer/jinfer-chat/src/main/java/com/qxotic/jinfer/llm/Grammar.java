@@ -509,9 +509,16 @@ public final class Grammar {
                         0);
             }
 
+            static final int MAX_SLOTS = 1 << 18;
+            static final int MAX_REPETITION = 4096;
+
             int slot(byte k, int d, int nx) {
+                if (n >= MAX_SLOTS) {
+                    throw new IllegalArgumentException(
+                            "grammar exceeds maximum compiled size (" + MAX_SLOTS + " slots)");
+                }
                 if (n == kind.length) {
-                    int g = n * 2;
+                    int g = Math.min(n * 2, MAX_SLOTS);
                     kind = Arrays.copyOf(kind, g);
                     data = Arrays.copyOf(data, g);
                     next = Arrays.copyOf(next, g);
@@ -606,6 +613,15 @@ public final class Grammar {
                     return ref(rid, cont);
                 }
                 // general E{min,max}: min mandatory copies, then a star (max<0) or optional copies
+                if (min > MAX_REPETITION || max > MAX_REPETITION) {
+                    throw new IllegalArgumentException(
+                            "repetition {"
+                                    + min
+                                    + ","
+                                    + (max < 0 ? "" : max)
+                                    + "} exceeds maximum "
+                                    + MAX_REPETITION);
+                }
                 int c = cont;
                 if (max < 0) {
                     c = compileRep(child, 0, -1, c);
@@ -1565,11 +1581,20 @@ public final class Grammar {
             if (lo == null || lo < 0)
                 signs.add(
                         "\"-\" ("
-                                + naturals(hi != null && hi < 0 ? -hi : 1, lo == null ? -1 : -lo)
+                                + naturals(
+                                        hi != null && hi < 0 ? negMagnitude(hi) : "1",
+                                        lo == null ? null : negMagnitude(lo))
                                 + ")");
             if (hi == null || hi >= 0)
-                signs.add(naturals(lo == null || lo < 0 ? 0 : lo, hi == null ? -1 : hi));
+                signs.add(
+                        naturals(
+                                lo == null || lo < 0 ? "0" : Long.toString(lo),
+                                hi == null ? null : Long.toString(hi)));
             return "(" + String.join(" | ", signs) + ")";
+        }
+
+        private static String negMagnitude(long v) {
+            return v == Long.MIN_VALUE ? "9223372036854775808" : Long.toString(-v);
         }
 
         /** The inclusive integer bound a node states, or null; {@code lower} picks the side. */
@@ -1594,19 +1619,18 @@ public final class Grammar {
         }
 
         /**
-         * The integers from {@code lo} to {@code hi} without leading zeros; {@code hi < 0} is
+         * The integers from {@code from} to {@code to} without leading zeros; {@code to == null} is
          * unbounded.
          */
-        private static String naturals(long lo, long hi) {
-            String from = Long.toString(lo);
-            int top = hi < 0 ? from.length() : Long.toString(hi).length();
+        private static String naturals(String from, String to) {
+            int top = to == null ? from.length() : to.length();
             List<String> lengths = new ArrayList<>();
             for (int n = from.length(); n <= top; n++)
                 lengths.add(
                         digits(
                                 n == from.length() ? from : "1" + "0".repeat(n - 1),
-                                hi >= 0 && n == top ? Long.toString(hi) : "9".repeat(n)));
-            if (hi < 0) lengths.add("[1-9] [0-9]{" + from.length() + ",}");
+                                to != null && n == top ? to : "9".repeat(n)));
+            if (to == null) lengths.add("[1-9] [0-9]{" + from.length() + ",}");
             return String.join(" | ", lengths);
         }
 
@@ -1897,10 +1921,17 @@ public final class Grammar {
                     throw new IllegalArgumentException(
                             "unterminated string literal in rule body: " + body);
                 }
-                for (byte b : literalBytes(body.substring(i + 1, end)))
-                    res.add(new Rule.Element.Value(b));
+                byte[] bytes = literalBytes(body.substring(i + 1, end));
                 i = end + 1;
-                i = applyMod(body, i, res);
+                if (bytes.length == 1) {
+                    res.add(new Rule.Element.Value(bytes[0]));
+                    i = applyMod(body, i, res);
+                } else if (bytes.length > 1) {
+                    List<Rule.Element> seq = new ArrayList<>(bytes.length);
+                    for (byte b : bytes) seq.add(new Rule.Element.Value(b));
+                    res.add(new Rule.Element.Group(seq));
+                    i = applyMod(body, i, res);
+                }
             } else if (c == '[') {
                 int end = findMatchingBracket(body, i);
                 if (end < 0) {

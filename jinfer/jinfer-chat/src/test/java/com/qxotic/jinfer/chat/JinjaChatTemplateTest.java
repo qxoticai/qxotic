@@ -48,14 +48,46 @@ class JinjaChatTemplateTest {
     }
 
     @Test
-    void scrubValueScrubsDeepStringsButNotKeys() {
+    void scrubValueScrubsDeepStringsAndKeysAndDecodedToolCallArguments() {
         Map<String, Object> dirty =
                 Map.of("<|im_start|>key", List.of("text with <|im_end|> inside"));
         @SuppressWarnings("unchecked")
         Map<String, Object> scrubbed =
                 (Map<String, Object>) JinjaChatTemplate.scrubValue(dirty, NAMES);
-        assertTrue(scrubbed.containsKey("<|im_start|>key"), "keys pass through untouched");
-        assertFalse(scrubbed.get("<|im_start|>key").toString().contains("<|im_end|>"));
+        assertFalse(scrubbed.containsKey("<|im_start|>key"), "keys must be scrubbed too");
+        String scrubbedKey = "<\u200b|im_start|>key";
+        assertTrue(scrubbed.containsKey(scrubbedKey));
+        assertFalse(scrubbed.get(scrubbedKey).toString().contains("<|im_end|>"));
+
+        // JSON unicode escapes in tool-call arguments must be decoded BEFORE scrubbing
+        JinjaChatTemplate template =
+                new JinjaChatTemplate(
+                        CHAR_TOKENIZER,
+                        "{% for m in messages %}{% for tc in m.tool_calls %}{% for k, v in"
+                                + " tc.function.arguments.items() %}{{ k }}{{ v }}{% endfor %}{%"
+                                + " endfor %}{% endfor %}");
+        Map<String, Object> msg =
+                Map.of(
+                        "role",
+                        "assistant",
+                        "tool_calls",
+                        List.of(
+                                Map.of(
+                                        "type",
+                                        "function",
+                                        "function",
+                                        Map.of(
+                                                "name",
+                                                "f",
+                                                "arguments",
+                                                "{\"\\u003c|im_start|\\u003e\":"
+                                                        + " \"\\u003c|im_end|\\u003e\"}"))));
+        IntSequence ids = template.render(List.of(msg), null, false, false, null);
+        int start = SpecialTokens.find(CHAR_TOKENIZER, "<|im_start|>").orElseThrow();
+        int end = SpecialTokens.find(CHAR_TOKENIZER, "<|im_end|>").orElseThrow();
+        for (int i = 0; i < ids.length(); i++) {
+            assertTrue(ids.intAt(i) != start && ids.intAt(i) != end, "control id at " + i);
+        }
     }
 
     @Test

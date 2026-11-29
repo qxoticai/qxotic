@@ -560,9 +560,12 @@ public final class ReplyLanguage {
         private Closure compute(int at) {
             Map<Integer, List<Integer>> marks = new LinkedHashMap<>();
             int plain = -1, accept = -1;
+            boolean[] seen = new boolean[ops.length];
             ArrayList<Integer> work = new ArrayList<>(List.of(at));
             for (int i = 0; i < work.size(); i++) {
                 int op = work.get(i);
+                if (seen[op]) continue;
+                seen[op] = true;
                 switch (ops[op].kind) {
                     case Op.SPLIT -> {
                         work.add(ops[op].next);
@@ -971,9 +974,11 @@ public final class ReplyLanguage {
                         long[] controls = sel.controlMask();
                         int n = Math.toIntExact(logits.shape().size());
                         for (int t = 0; t < n; t++) {
-                            if ((controls[t >> 6] & (1L << (t & 63))) != 0
-                                    && t != successor
-                                    && !exit(t)) reject(writable, t);
+                            int word = t >> 6;
+                            if (word >= controls.length
+                                    || ((controls[word] & (1L << (t & 63))) != 0
+                                            && t != successor
+                                            && !exit(t))) reject(writable, t);
                         }
                     }
                     return any;
@@ -1006,12 +1011,15 @@ public final class ReplyLanguage {
             boolean accept = cl.accept() != -1;
             long[] controls = sel.controlMask();
             for (int t = 0; t < n; t++) {
-                boolean control = (controls[t >> 6] & (1L << (t & 63))) != 0;
+                int word = t >> 6;
+                boolean control =
+                        word < controls.length && (controls[word] & (1L << (t & 63))) != 0;
                 // a GBNF entry set that accepts the empty string admits every empty-byte token as
                 // its "may stop now"; here only the exit is a stop
                 boolean entry =
                         plainEntry != null
-                                && (plainEntry[t >> 6] >>> (t & 63) & 1L) != 0
+                                && word < plainEntry.length
+                                && (plainEntry[word] >>> (t & 63) & 1L) != 0
                                 && (!control || exit(t));
                 boolean ok = entry || cl.marks().containsKey(t) || (accept && exit(t));
                 if (!ok) reject(writable, t);

@@ -78,6 +78,29 @@ class JinferMappingsTest {
     }
 
     @Test
+    void remoteSchemesAreRejectedCaseInsensitively() {
+        MimeType png = MimeType.valueOf("image/png");
+        for (String url :
+                List.of(
+                        "HTTP://example.com/a.png",
+                        "HTTPS://example.com/a.png",
+                        "ftp://example.com/a.png",
+                        "jar:http://example.com/a.jar!/a.png")) {
+            UserMessage msg =
+                    UserMessage.builder()
+                            .text("x")
+                            .media(Media.builder().mimeType(png).data(URI.create(url)).build())
+                            .build();
+            assertThrows(
+                    UnsupportedOperationException.class,
+                    () ->
+                            JinferMappings.toMessages(
+                                    List.of(msg), VideoSampler.UNIFORM, new Replies()),
+                    url);
+        }
+    }
+
+    @Test
     void toolCallbackDefinitionGeometry() {
         Tool tool = JinferMappings.toTools(List.of(weatherTool())).get(0);
         assertEquals("get_weather", tool.name());

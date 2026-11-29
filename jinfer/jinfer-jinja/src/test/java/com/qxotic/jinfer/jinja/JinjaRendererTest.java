@@ -68,6 +68,35 @@ public final class JinjaRendererTest {
         validateTemplate(name, source, JinjaRenderer.parse(source));
     }
 
+    @Test
+    void nestedDictLiteralInsideExpressionDoesNotCloseEarly() {
+        eq("{{ {'a': {'b': 1}}['a']['b'] }}", "1");
+        eq("{{ {'a': {'b': {'c': 2}}} | tojson }}", "{\"a\": {\"b\": {\"c\": 2}}}");
+        eq("{{ {'a': {}} }}", "{'a': {}}");
+    }
+
+    @Test
+    void dosLimitsRejectHugeRangeRecursionAndIndent() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        JinjaRenderer.render(
+                                JinjaRenderer.parse("{{ range(1000000000) }}"), Map.of()));
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        JinjaRenderer.render(
+                                JinjaRenderer.parse(
+                                        "{% macro f(x) %}{{ f(x) }}{% endmacro %}{{ f(1) }}"),
+                                Map.of()));
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        JinjaRenderer.render(
+                                JinjaRenderer.parse("{{ {'a': 1} | tojson(indent=1000000) }}"),
+                                Map.of()));
+    }
+
     static void validateTemplate(String name, String tpl, JinjaRenderer.Prog prog) {
         // Find a context shape this template accepts: some reject a system turn (Gemma), some take
         // content only as a multimodal parts list (MiniMax-M1). Pick the first shape that renders

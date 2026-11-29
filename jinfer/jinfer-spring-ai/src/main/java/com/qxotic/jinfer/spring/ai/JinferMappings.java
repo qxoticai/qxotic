@@ -231,8 +231,11 @@ final class JinferMappings {
 
     /** A file:// URI (the Media(MimeType, URI) form, stored as a String) or a file Resource. */
     private static Path localFile(Object data) {
-        if (data instanceof URI u && "file".equals(u.getScheme())) return Path.of(u);
-        if (data instanceof String s && s.startsWith("file:")) return Path.of(URI.create(s));
+        if (data instanceof URI u && "file".equalsIgnoreCase(u.getScheme())) return Path.of(u);
+        if (data instanceof String s) {
+            URI u = parseUri(s);
+            if (u != null && "file".equalsIgnoreCase(u.getScheme())) return Path.of(u);
+        }
         if (data instanceof Resource r) {
             try {
                 return r.getFile().toPath();
@@ -260,24 +263,52 @@ final class JinferMappings {
     }
 
     private static Object rejectRemote(Object data) {
-        String url = null;
-        if (data instanceof String s) url = s; // the Media(MimeType, URI) ctor stores a String
-        if (data instanceof URI u) url = u.toString();
-        if (data instanceof Resource r) {
+        URI uri = null;
+        String raw = null;
+        if (data instanceof String s) {
+            raw = s;
+            uri = parseUri(s);
+        } else if (data instanceof URI u) {
+            raw = u.toString();
+            uri = u;
+        } else if (data instanceof Resource r) {
             try {
-                url = r.getURI().toString();
+                uri = r.getURI();
+                raw = uri.toString();
             } catch (IOException ignored) {
                 // not a URI-backed resource (bytes, stream) - fine
             }
         }
-        if (url != null && url.startsWith("http")) {
+        if (raw != null && (uri == null || !isLocalUri(uri))) {
             throw new UnsupportedOperationException(
                     "remote media URLs are not supported ("
-                            + url
+                            + raw
                             + "): the library never fetches over the network; pass bytes or a"
                             + " local file");
         }
         return data;
+    }
+
+    private static URI parseUri(String s) {
+        try {
+            return URI.create(s.strip());
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static boolean isLocalUri(URI uri) {
+        String scheme = uri.getScheme();
+        if ("file".equalsIgnoreCase(scheme)) return true;
+        if ("jar".equalsIgnoreCase(scheme)) {
+            String ssp = uri.getRawSchemeSpecificPart();
+            int bang = ssp == null ? -1 : ssp.indexOf("!/");
+            if (bang > 0) {
+                URI inner = parseUri(ssp.substring(0, bang));
+                return inner != null && "file".equalsIgnoreCase(inner.getScheme());
+            }
+        }
+        return false;
     }
 
     /** A spoken reply's media type: the container that carries its own rate and channels. */

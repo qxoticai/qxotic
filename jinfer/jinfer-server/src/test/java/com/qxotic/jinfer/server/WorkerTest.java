@@ -38,6 +38,32 @@ class WorkerTest {
     }
 
     @Test
+    void zeroQueueCapacityHandlesImmediateAndBackToBackJobsAndRejectsSecondConcurrent()
+            throws Exception {
+        try (Worker worker = new Worker(0)) {
+            worker.start();
+            // Immediate submission right after start() + back-to-back sequential jobs must succeed
+            for (int i = 0; i < 20; i++) {
+                assertEquals(Worker.Result.COMPLETED, worker.submitAndWait(() -> {}));
+            }
+            CountDownLatch running = new CountDownLatch(1), release = new CountDownLatch(1);
+            Thread first =
+                    Thread.ofPlatform()
+                            .start(
+                                    () ->
+                                            worker.submitAndWait(
+                                                    () -> {
+                                                        running.countDown();
+                                                        await(release);
+                                                    }));
+            assertTrue(running.await(5, TimeUnit.SECONDS));
+            assertEquals(Worker.Result.FULL, worker.submitAndWait(() -> {}));
+            release.countDown();
+            first.join(5_000);
+        }
+    }
+
+    @Test
     void rejectsBeyondTheBound() throws Exception {
         try (Worker worker = new Worker(2)) {
             worker.start();

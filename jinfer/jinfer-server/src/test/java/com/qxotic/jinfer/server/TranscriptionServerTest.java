@@ -64,6 +64,43 @@ class TranscriptionServerTest {
     }
 
     @Test
+    void emptyMultipartPartParsesCleanlyAndWrongSampleRateReturns400() throws Exception {
+        String boundary = "b";
+        byte[] emptyPartBody =
+                ("--b\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n--b--\r\n")
+                        .getBytes(StandardCharsets.UTF_8);
+        var parts = TranscriptionServer.Multipart.parse(emptyPartBody, boundary);
+        assertArrayEquals(new byte[0], parts.get("empty").content());
+
+        FakeModel model = new FakeModel(24000, pcm -> new Transcription("ok", List.of()));
+        try (var server = TranscriptionServer.start(model, "fake", ServerConfig.local(0))) {
+            byte[] wav = AudioCodec.wav(new Media.Audio(new float[1600], 16000, 1));
+            byte[] reqBody =
+                    concat(
+                            ("--b\r\nContent-Disposition: form-data; name=\"file\";"
+                                            + " filename=\"a.wav\"\r\n\r\n")
+                                    .getBytes(StandardCharsets.UTF_8),
+                            wav,
+                            "\r\n--b--\r\n".getBytes(StandardCharsets.UTF_8));
+            HttpResponse<String> resp =
+                    HttpClient.newHttpClient()
+                            .send(
+                                    HttpRequest.newBuilder(
+                                                    URI.create(
+                                                            "http://127.0.0.1:"
+                                                                    + server.address().getPort()
+                                                                    + "/v1/audio/transcriptions"))
+                                            .header(
+                                                    "Content-Type",
+                                                    "multipart/form-data; boundary=b")
+                                            .POST(HttpRequest.BodyPublishers.ofByteArray(reqBody))
+                                            .build(),
+                                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(400, resp.statusCode(), resp.body());
+        }
+    }
+
+    @Test
     void boundaryComesFromTheContentTypeParameters() {
         assertEquals(
                 "xyz", TranscriptionServer.Multipart.boundary("multipart/form-data; boundary=xyz"));
@@ -81,11 +118,10 @@ class TranscriptionServerTest {
     }
 
     /** A model that answers {@code transcribe} with whatever {@code reply} does. */
-    record FakeModel(Function<float[], Transcription> reply)
+    record FakeModel(int sampleRate, Function<float[], Transcription> reply)
             implements TranscriptionModel<Void, Void, NoState> {
-        @Override
-        public int sampleRate() {
-            return 16000;
+        FakeModel(Function<float[], Transcription> reply) {
+            this(16000, reply);
         }
 
         @Override

@@ -1682,11 +1682,14 @@ public final class ChatEngine implements AutoCloseable {
         PromptCache<S> c = (PromptCache<S>) cache;
         // the facade validates the prompt (non-empty, fits the context) before any ingest
         long started = System.nanoTime();
-        long deadlineNanos = saturatingDeadline(started, timeout);
+        long timeoutNanos = timeout.isZero() ? 0L : timeout.toNanos();
         // the cooperative stop, consulted BETWEEN prefill chunks (never inside a forward):
         // client cancellation, or the pass's wall-clock deadline covering prefill AND decode
         BooleanSupplier interrupt =
-                () -> cancelled.getAsBoolean() || System.nanoTime() >= deadlineNanos;
+                () ->
+                        cancelled.getAsBoolean()
+                                || (timeoutNanos > 0
+                                        && System.nanoTime() - started >= timeoutNanos);
         return c.serve(
                 prompt,
                 (state, serving) -> {
@@ -1874,7 +1877,7 @@ public final class ChatEngine implements AutoCloseable {
                         ? room
                         : Math.min(constraints.maxOutputTokens(), room);
         long start = System.nanoTime();
-        long deadline = saturatingDeadline(start, constraints.timeout());
+        long timeoutNanos = constraints.timeout().isZero() ? 0L : constraints.timeout().toNanos();
         int vocab = model.configuration().vocabularySize();
         IntSequence.Builder generated = IntSequence.newBuilder();
         Generator.FinishReason finish = Generator.FinishReason.LENGTH;
@@ -1884,7 +1887,7 @@ public final class ChatEngine implements AutoCloseable {
                 voice.speaker(state, spoken.transcribed, spoken.random)) {
             boolean traced = new DecodeEvent().isEnabled(); // once, as Generator decides
             for (int n = 0; n < max; n++) {
-                if (System.nanoTime() >= deadline) {
+                if (timeoutNanos > 0 && System.nanoTime() - start >= timeoutNanos) {
                     finish = Generator.FinishReason.TIMEOUT;
                     break;
                 }
@@ -1969,13 +1972,6 @@ public final class ChatEngine implements AutoCloseable {
                 serving.restored(),
                 serving.tier(),
                 null);
-    }
-
-    /** The pass's wall-clock deadline in nanoTime terms; {@code Long.MAX_VALUE} when disabled. */
-    private static long saturatingDeadline(long startedNanos, Duration timeout) {
-        if (timeout.isZero()) return Long.MAX_VALUE;
-        long nanos = timeout.toNanos();
-        return nanos > Long.MAX_VALUE - startedNanos ? Long.MAX_VALUE : startedNanos + nanos;
     }
 
     // ---- cached prompts: define / freeze / save on the one PromptCache ----

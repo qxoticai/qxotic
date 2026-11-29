@@ -53,10 +53,12 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -227,7 +229,7 @@ final class Mappings {
     private static Path localPath(URI url) {
         if (url == null)
             throw new UnsupportedFeatureException("media needs base64 data or a file:// URI");
-        if (!"file".equals(url.getScheme()))
+        if (!"file".equalsIgnoreCase(url.getScheme()))
             throw new UnsupportedFeatureException(
                     "remote image/media URLs are not supported ("
                             + url.getScheme()
@@ -313,13 +315,25 @@ final class Mappings {
                 && hasOptionalProperty((Map<String, Object>) items);
     }
 
-    @SuppressWarnings("unchecked")
     private static String sketch(Map<String, Object> node, Map<String, Object> root) {
+        return sketch(node, root, new HashSet<>());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String sketch(
+            Map<String, Object> node, Map<String, Object> root, Set<String> visiting) {
         if (node.get("$ref") instanceof String ref && ref.startsWith("#/$defs/")) {
-            Object def =
-                    ((Map<String, Object>) root.getOrDefault("$defs", Map.of()))
-                            .get(ref.substring(8));
-            return def instanceof Map<?, ?> m ? sketch((Map<String, Object>) m, root) : "object";
+            if (!visiting.add(ref)) return "object";
+            try {
+                Object def =
+                        ((Map<String, Object>) root.getOrDefault("$defs", Map.of()))
+                                .get(ref.substring(8));
+                return def instanceof Map<?, ?> m
+                        ? sketch((Map<String, Object>) m, root, visiting)
+                        : "object";
+            } finally {
+                visiting.remove(ref);
+            }
         }
         if (node.get("enum") instanceof List<?> values) {
             StringBuilder sb = new StringBuilder();
@@ -333,7 +347,7 @@ final class Mappings {
                 for (Object b : branches) {
                     if (b instanceof Map<?, ?> m)
                         sb.append(sb.isEmpty() ? "" : "|")
-                                .append(sketch((Map<String, Object>) m, root));
+                                .append(sketch((Map<String, Object>) m, root, visiting));
                 }
                 return sb.toString();
             }
@@ -349,7 +363,7 @@ final class Mappings {
                         sb.append('"').append(name).append("\": ");
                         sb.append(
                                 child instanceof Map<?, ?> m
-                                        ? sketch((Map<String, Object>) m, root)
+                                        ? sketch((Map<String, Object>) m, root, visiting)
                                         : "any");
                         if (child instanceof Map<?, ?> m
                                 && m.get("description") instanceof String d
@@ -362,7 +376,9 @@ final class Mappings {
         if (node.get("items") instanceof Map<?, ?> items || "array".equals(type)) {
             Object items = node.get("items");
             return "["
-                    + (items instanceof Map<?, ?> m ? sketch((Map<String, Object>) m, root) : "any")
+                    + (items instanceof Map<?, ?> m
+                            ? sketch((Map<String, Object>) m, root, visiting)
+                            : "any")
                     + "]";
         }
         if (type instanceof List<?> types) {

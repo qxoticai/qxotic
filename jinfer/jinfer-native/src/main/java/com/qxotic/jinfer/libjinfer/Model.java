@@ -32,6 +32,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.graalvm.nativeimage.c.type.CTypeConversion;
 import org.graalvm.nativeimage.c.type.CTypeConversion.CCharPointerHolder;
@@ -245,10 +246,23 @@ final class Model {
      */
     boolean release() {
         if (references.decrementAndGet() != 0) return false;
+        ExecutorService exec;
         synchronized (this) {
-            if (driver != null) driver.shutdownNow();
+            exec = driver;
+            if (exec != null) exec.shutdownNow();
             if (info != null) info.close();
             if (shared != null) shared.close();
+        }
+        if (exec != null) {
+            boolean interrupted = false;
+            while (!exec.isTerminated()) {
+                try {
+                    exec.awaitTermination(1, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
         }
         if (engine != null) {
             try {

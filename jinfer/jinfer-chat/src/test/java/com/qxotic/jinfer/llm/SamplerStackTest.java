@@ -237,6 +237,35 @@ class SamplerStackTest {
                 assertEquals(expected, positiveIds(values), "vocabulary size " + size);
             }
         }
+
+        @Test
+        void allMaskedOrNaNLogitsDoNotCrashAndCompactNeverPicksMaskedTail() {
+            var allNegInf =
+                    logits(
+                            Float.NEGATIVE_INFINITY,
+                            Float.NEGATIVE_INFINITY,
+                            Float.NEGATIVE_INFINITY,
+                            Float.NEGATIVE_INFINITY);
+            assertEquals(0, sampler(4, 1f, 2, 1f, 0f, 1).sampleToken(allNegInf));
+            assertEquals(0, sampler(4, 1f, 0, 1f, 0f, 1).sampleToken(allNegInf));
+
+            var allNaN = logits(Float.NaN, Float.NaN, Float.NaN, Float.NaN);
+            assertEquals(0, sampler(4, 1f, 2, 1f, 0f, 1).sampleToken(allNaN));
+            assertEquals(0, sampler(4, 1f, 0, 1f, 0f, 1).sampleToken(allNaN));
+
+            // Only token 1 is unmasked; compact path (topK=2) must never pick a -Inf or NaN token
+            for (long seed = 0; seed < 32; seed++) {
+                var oneValid =
+                        logits(
+                                Float.NEGATIVE_INFINITY,
+                                0f,
+                                Float.NEGATIVE_INFINITY,
+                                Float.NEGATIVE_INFINITY);
+                assertEquals(1, sampler(4, 1f, 2, 1f, 0f, seed).sampleToken(oneValid));
+                var mixedNaN = logits(Float.NaN, 0f, Float.NaN, Float.NaN);
+                assertEquals(1, sampler(4, 1f, 2, 1f, 0f, seed).sampleToken(mixedNaN));
+            }
+        }
     }
 
     @Nested

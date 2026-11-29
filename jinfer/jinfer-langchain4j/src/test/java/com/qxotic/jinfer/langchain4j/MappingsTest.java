@@ -168,6 +168,36 @@ class MappingsTest {
     }
 
     @Test
+    void cyclicRefSchemaDoesNotStackOverflow() {
+        JsonObjectSchema tree =
+                JsonObjectSchema.builder()
+                        .addProperty("value", JsonStringSchema.builder().build())
+                        .addProperty(
+                                "children",
+                                JsonArraySchema.builder()
+                                        .items(
+                                                JsonReferenceSchema.builder()
+                                                        .reference("Node")
+                                                        .build())
+                                        .build())
+                        .definitions(
+                                Map.of(
+                                        "Node",
+                                        JsonObjectSchema.builder()
+                                                .addProperty(
+                                                        "next",
+                                                        JsonReferenceSchema.builder()
+                                                                .reference("Node")
+                                                                .build())
+                                                .build()))
+                        .build();
+        ToolSpecification spec =
+                ToolSpecification.builder().name("walk_tree").parameters(tree).build();
+        List<Tool> tools = Mappings.toTools(List.of(spec));
+        assertEquals(1, tools.size());
+    }
+
+    @Test
     void reasoningSplitsIntoThinking() {
         Message reply =
                 new Message(

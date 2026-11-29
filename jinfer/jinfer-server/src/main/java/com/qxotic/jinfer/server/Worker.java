@@ -4,7 +4,6 @@ import com.qxotic.jinfer.telemetry.Telemetry;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.SynchronousQueue;
 
 /** One model, one generation thread, and a bounded FIFO in front of it. */
 final class Worker implements AutoCloseable {
@@ -17,15 +16,15 @@ final class Worker implements AutoCloseable {
     }
 
     private final BlockingQueue<Job> queue;
+    private final int maxJobs;
+    private int inFlight;
     private volatile boolean busy;
     private volatile boolean closed;
     private Thread thread;
 
     Worker(int queueCapacity) {
-        queue =
-                queueCapacity == 0
-                        ? new SynchronousQueue<>()
-                        : new ArrayBlockingQueue<>(queueCapacity);
+        this.maxJobs = queueCapacity + 1;
+        this.queue = new ArrayBlockingQueue<>(maxJobs);
     }
 
     synchronized void start() {
@@ -44,15 +43,17 @@ final class Worker implements AutoCloseable {
                 } catch (Throwable t) {
                     Log.LOG.log(System.Logger.Level.ERROR, "generation worker", t);
                 } finally {
-                    busy = false;
+                    synchronized (this) {
+                        busy = false;
+                        inFlight--;
+                    }
                     job.finish(true);
                 }
             }
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         } finally {
-            Job job;
-            while ((job = queue.poll()) != null) job.finish(false);
+            drainPending();
         }
     }
 
@@ -60,13 +61,20 @@ final class Worker implements AutoCloseable {
         Job job = new Job(work);
         synchronized (this) {
             if (closed) return Result.CLOSED;
-            if (!queue.offer(job)) return Result.FULL;
+            if (inFlight >= maxJobs) return Result.FULL;
+            queue.add(job);
+            inFlight++;
         }
         try {
             job.done.await();
             return job.completed ? Result.COMPLETED : Result.CLOSED;
         } catch (InterruptedException e) {
-            if (queue.remove(job)) {
+            boolean removed;
+            synchronized (this) {
+                removed = queue.remove(job);
+                if (removed) inFlight--;
+            }
+            if (removed) {
                 job.finish(false);
                 Thread.currentThread().interrupt();
                 return Result.INTERRUPTED;
@@ -99,8 +107,15 @@ final class Worker implements AutoCloseable {
      */
     synchronized void stopAdmission() {
         closed = true;
+        drainPending();
+    }
+
+    private synchronized void drainPending() {
         Job job;
-        while ((job = queue.poll()) != null) job.finish(false);
+        while ((job = queue.poll()) != null) {
+            inFlight--;
+            job.finish(false);
+        }
     }
 
     /** As {@link #stopAdmission}, and interrupts the job in flight. */

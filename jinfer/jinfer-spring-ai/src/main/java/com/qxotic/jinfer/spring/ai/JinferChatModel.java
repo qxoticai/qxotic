@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.AssistantMessage;
@@ -426,11 +427,10 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
         // the media decoded once, for the validation below and every subscription
         List<Message> request =
                 JinferMappings.toMessages(effective.getInstructions(), videoSampler, replies);
-        // invalid requests throw here, not on the thread: prepare once eagerly (a Prepared is
-        // single-use in this engine, so each subscription re-prepares below)
-        try (ChatEngine.Prepared validated = prepare(effective, request)) {
-            // validation only
-        }
+        // invalid requests throw here, not on the thread: prepare once eagerly and hand the
+        // validated Prepared to the first subscription (re-subscriptions re-prepare fresh)
+        AtomicReference<ChatEngine.Prepared> initial =
+                new AtomicReference<>(prepare(effective, request));
         // per-subscription observation state: a flux is re-subscribable, and a shared
         // Observation would race on start()/setResponse across subscriptions
         return Flux.deferContextual(
@@ -460,8 +460,14 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
                                                         // (the engine closed while this was
                                                         // queued): the sink must hear it, or the
                                                         // subscriber waits forever
+                                                        ChatEngine.Prepared first =
+                                                                initial.getAndSet(null);
                                                         try (ChatEngine.Prepared p =
-                                                                prepare(effective, request)) {
+                                                                first != null
+                                                                        ? first
+                                                                        : prepare(
+                                                                                effective,
+                                                                                request)) {
                                                             streamInto(p, sink);
                                                         } catch (Throwable t) {
                                                             sink.error(t);

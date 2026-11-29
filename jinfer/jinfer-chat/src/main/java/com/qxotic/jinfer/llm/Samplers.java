@@ -55,6 +55,7 @@ final class Samplers {
 
         return input -> {
             MemoryView<MemorySegment> logits = checked(input, vocabularySize);
+            if (!Float.isFinite(max(logits))) return 0;
             if (candidates != null) maskTopP(logits, candidates, topP);
             if (minP > 0) maskBelow(logits, max(logits) + logMinP);
             Ops.divideInPlace(logits, 0, vocabularySize, temperature);
@@ -90,11 +91,13 @@ final class Samplers {
     }
 
     private static boolean better(float logit, int token, float otherLogit, int otherToken) {
+        boolean nan = Float.isNaN(logit), otherNan = Float.isNaN(otherLogit);
+        if (nan || otherNan) return nan == otherNan ? token < otherToken : otherNan;
         return logit > otherLogit || (logit == otherLogit && token < otherToken);
     }
 
     private static boolean worse(float logit, int token, float otherLogit, int otherToken) {
-        return logit < otherLogit || (logit == otherLogit && token > otherToken);
+        return better(otherLogit, otherToken, logit, token);
     }
 
     /** Restores the min-heap whose root is the worst retained candidate. */
@@ -155,19 +158,24 @@ final class Samplers {
             float inverseTemperature,
             RandomGenerator random) {
         float max = logits[0];
+        if (!Float.isFinite(max)) return tokenIds[0];
         double sum = 0;
+        int lastPositive = 0;
         for (int i = 0; i < size; i++) {
             float weight = (float) Math.exp((logits[i] - max) * inverseTemperature);
+            if (!Float.isFinite(weight)) weight = 0f;
             logits[i] = weight;
+            if (weight > 0f) lastPositive = i;
             sum += weight;
         }
+        if (!(sum > 0)) return tokenIds[0];
 
         double draw = random.nextDouble(sum);
         for (int i = 0; i < size; i++) {
             draw -= logits[i];
             if (draw < 0) return tokenIds[i];
         }
-        return tokenIds[size - 1];
+        return tokenIds[lastPositive];
     }
 
     private static MemoryView<MemorySegment> checked(MemoryView<?> logits, int vocabularySize) {

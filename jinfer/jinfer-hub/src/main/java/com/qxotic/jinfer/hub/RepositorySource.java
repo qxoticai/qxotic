@@ -55,7 +55,7 @@ class RepositorySource implements ModelSource {
                 ModelStore.nameOf(file.path()),
                 file.sizeBytes(),
                 file.sha256(),
-                headers(host));
+                headers());
     }
 
     /** {@code <base><prefix>/owner/repo/resolve/<revision>/<file>} - a 302 to a signed CDN URL. */
@@ -207,7 +207,7 @@ class RepositorySource implements ModelSource {
      */
     private String get(ModelRef ref, String url) throws IOException {
         try {
-            return Fetch.getString(url, headers(host));
+            return Fetch.getString(url, headers());
         } catch (Fetch.HttpStatusException e) {
             // ModelScope answers a burst of requests 403 too, its body coded 10013201001: a source
             // that is busy, not a repository that is missing
@@ -239,15 +239,22 @@ class RepositorySource implements ModelSource {
     }
 
     /**
-     * Credentials for {@code host}: its token variable, and for Hugging Face the token {@code hf
-     * auth login} leaves behind - someone who has logged in once should not have to export
-     * anything.
+     * Credentials for this source's endpoint: never sent over plaintext HTTP, and the ambient
+     * {@code hf auth login} token file is sent only to the official Hugging Face origin.
      */
-    static Map<String, String> headers(ModelRef.Host host) {
+    Map<String, String> headers() {
+        return headers(host, base);
+    }
+
+    static Map<String, String> headers(ModelRef.Host host, String base) {
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("User-Agent", "jinfer-hub");
+        URI uri = URI.create(base);
+        if (!"https".equalsIgnoreCase(uri.getScheme())) return headers;
         String token = System.getenv(host.tokenEnv);
-        if ((token == null || token.isBlank()) && host == ModelRef.Host.HF) {
+        if ((token == null || token.isBlank())
+                && host == ModelRef.Host.HF
+                && Fetch.sameOrigin(uri, URI.create(host.defaultBase))) {
             token = huggingFaceTokenFile();
         }
         if (token != null && !token.isBlank()) {

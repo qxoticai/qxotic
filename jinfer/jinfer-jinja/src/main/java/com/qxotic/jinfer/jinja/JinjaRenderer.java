@@ -497,12 +497,22 @@ public final class JinjaRenderer {
      * defaults: separators {@code (', ', ': ')} compact, {@code (',', ': ')} when indented;
      * transformers passes {@code ensure_ascii=False}, so non-ASCII stays literal unless asked.
      */
+    private static final int MAX_JSON_INDENT = 64;
+
+    private static final int MAX_JSON_INDENT_CHARS = 4096;
+    private static final int MAX_RANGE_SIZE = 100_000;
+    private static final int MAX_MACRO_DEPTH = 64;
+
     record JsonStyle(
             int indent, String itemSep, String keySep, boolean asciiOnly, boolean sortKeys) {
         static final JsonStyle COMPACT = new JsonStyle(-1, ", ", ": ", false, false);
 
         static JsonStyle of(Val indent, Map<String, Val> kwargs) {
-            int level = indent.isNone() ? -1 : (int) num(indent);
+            int level = indent.isNone() ? -1 : (int) Math.min(num(indent), MAX_JSON_INDENT + 1L);
+            if (level > MAX_JSON_INDENT) {
+                throw new IllegalArgumentException(
+                        "[jinja] tojson indent exceeds maximum " + MAX_JSON_INDENT);
+            }
             String itemSep = level < 0 ? ", " : ",";
             String keySep = ": ";
             if (kwargs.get("separators") instanceof Val.Arr seps && seps.v().size() == 2) {
@@ -566,7 +576,10 @@ public final class JinjaRenderer {
 
     /** The line break and indent before a JSON item when pretty; nothing when compact. */
     private static void jsonBreak(StringBuilder sb, JsonStyle style, int depth) {
-        if (style.indent() >= 0) sb.append('\n').append(" ".repeat(style.indent() * depth));
+        if (style.indent() >= 0) {
+            int spaces = (int) Math.min((long) style.indent() * depth, MAX_JSON_INDENT_CHARS);
+            sb.append('\n').append(" ".repeat(spaces));
+        }
     }
 
     /** A JSON string literal; with {@code ensure_ascii} every non-ASCII char is a \\u escape. */
@@ -612,8 +625,31 @@ public final class JinjaRenderer {
                 }
                 if (step == 0) throw new RuntimeException("[jinja] range() step must not be zero");
                 var out = new ArrayList<Val>();
-                if (step > 0) for (long i = start; i < stop; i += step) out.add(new Val.Int(i));
-                else for (long i = start; i > stop; i += step) out.add(new Val.Int(i));
+                if (step > 0) {
+                    if (start < stop) {
+                        for (long i = start; ; ) {
+                            if (out.size() >= MAX_RANGE_SIZE) {
+                                throw new IllegalArgumentException(
+                                        "[jinja] range() exceeds maximum " + MAX_RANGE_SIZE);
+                            }
+                            out.add(new Val.Int(i));
+                            if (i >= stop - step) break;
+                            i += step;
+                        }
+                    }
+                } else {
+                    if (start > stop) {
+                        for (long i = start; ; ) {
+                            if (out.size() >= MAX_RANGE_SIZE) {
+                                throw new IllegalArgumentException(
+                                        "[jinja] range() exceeds maximum " + MAX_RANGE_SIZE);
+                            }
+                            out.add(new Val.Int(i));
+                            if (i <= stop - step) break;
+                            i += step;
+                        }
+                    }
+                }
                 yield new Val.Arr(out);
             }
             default -> throw unsupported("function '" + name + "()'");
@@ -764,6 +800,7 @@ public final class JinjaRenderer {
         boolean stripNextText; // set when previous close tag had trimRight (explicit -%} / -}})
         boolean trimNextNewline; // set after a bare BLOCK close (trim_blocks): drop ONE leading
         // newline
+        int braceDepth; // nested '{' inside {{ ... }} so '}}' in dicts doesn't close the expr
         List<Tok> toks; // set by tokenize()
 
         Lexer(CharSequence cs) {
@@ -855,19 +892,21 @@ public final class JinjaRenderer {
                 // Close tags (must check before other token types)
                 if (matchTrim(T.CLOSE_STMT, "-%}")) {
                     depth--;
+                    braceDepth = 0;
                     continue;
                 }
                 if (matchStr("%}")) {
                     depth--;
+                    braceDepth = 0;
                     toks.add(tok(T.CLOSE_STMT, p));
                     trimNextNewline = true;
                     continue;
                 }
-                if (matchTrim(T.CLOSE_EXPR, "-}}")) {
+                if (braceDepth == 0 && matchTrim(T.CLOSE_EXPR, "-}}")) {
                     depth--;
                     continue;
                 }
-                if (matchStr("}}")) {
+                if (braceDepth == 0 && matchStr("}}")) {
                     depth--;
                     toks.add(tok(T.CLOSE_EXPR, p));
                     continue;
@@ -908,10 +947,12 @@ public final class JinjaRenderer {
                     }
                     case '{' -> {
                         adv();
+                        braceDepth++;
                         toks.add(new Tok(T.LC, "{", p));
                     }
                     case '}' -> {
                         adv();
+                        if (braceDepth > 0) braceDepth--;
                         toks.add(new Tok(T.RC, "}", p));
                     }
                     case ',' -> {
@@ -1945,13 +1986,19 @@ public final class JinjaRenderer {
     static final class Executor {
         final Frame frame;
         final List<Frame> stack;
+        final int macroDepth;
 
         final List<int[]> generationSpans =
                 new ArrayList<>(); // (start,end) char offsets of {% generation %} bodies
 
         Executor(Frame root, List<Frame> stack) {
+            this(root, stack, 0);
+        }
+
+        Executor(Frame root, List<Frame> stack, int macroDepth) {
             this.frame = root;
             this.stack = stack;
+            this.macroDepth = macroDepth;
         }
 
         String execute(Prog prog) {
@@ -2102,6 +2149,10 @@ public final class JinjaRenderer {
          * keyword argument, its default expression, or undefined.
          */
         Val invokeMacro(MacroNode m, List<Val> args, Map<String, Val> kwargs) {
+            if (macroDepth >= MAX_MACRO_DEPTH) {
+                throw new IllegalArgumentException(
+                        "[jinja] maximum macro recursion depth (" + MAX_MACRO_DEPTH + ") exceeded");
+            }
             var mf = new Frame();
             for (int i = 0; i < m.params().size(); i++) {
                 String p = m.params().get(i);
@@ -2114,7 +2165,7 @@ public final class JinjaRenderer {
             }
             var ms = new ArrayList<Frame>();
             ms.add(mf);
-            return new Executor(frame, ms).evalExprBlock(m.body());
+            return new Executor(frame, ms, macroDepth + 1).evalExprBlock(m.body());
         }
 
         void execAll(List<Node> nodes, StringBuilder out) {

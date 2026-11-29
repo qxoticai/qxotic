@@ -916,14 +916,16 @@ public final class GrammarLegacyTest {
         c = Grammar.of("root ::= \"a\"\nroot ::= \"b\"", v).cursor();
         check("duplicate rule last wins", allows(c, v, "b") && rejects(c, v, "a"));
 
-        // a repetition binds to the LAST atom of a literal, not the whole literal
+        // a repetition binds to the whole literal, not only its last byte
         c = Grammar.of("root ::= \"ab\"+", v).cursor();
         advance(c, v, "a");
-        check("rep binds last atom", allows(c, v, "b") && rejects(c, v, "a"));
+        check("rep consumes literal first", allows(c, v, "b") && rejects(c, v, "a"));
         advance(c, v, "b");
+        check("rep loops whole literal", allows(c, v, "a") && rejects(c, v, "b"));
+        advance(c, v, "a");
         advance(c, v, "b");
         // like any open loop, the continuation stays open (exhausted never fires)
-        check("rep last atom loops", allows(c, v, "b"));
+        check("rep whole literal loops", allows(c, v, "a"));
     }
 
     @Test
