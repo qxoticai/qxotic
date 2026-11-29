@@ -100,29 +100,35 @@ final class KokoroDsp {
         // Each frame is one job into its own row; the overlap-add then walks the output samples,
         // each summing its (at most four) frames in frame order, so the floats come out the same.
         float[] values = Workspace.takeFloats(scratch, Math.multiplyExact(frames, FFT_SIZE));
-        Parallel.forLoop(
-                frames,
-                frame -> {
-                    float dc = magnitude[0][frame] * (float) Math.cos(phase[0][frame]);
-                    float nyquist =
-                            magnitude[BINS - 1][frame] * (float) Math.cos(phase[BINS - 1][frame]);
-                    float[] real = new float[BINS], imaginary = new float[BINS];
-                    for (int bin = 1; bin < BINS - 1; bin++) {
-                        real[bin] = magnitude[bin][frame] * (float) Math.cos(phase[bin][frame]);
-                        imaginary[bin] =
-                                magnitude[bin][frame] * (float) Math.sin(phase[bin][frame]);
-                    }
-                    for (int n = 0; n < FFT_SIZE; n++) {
-                        float value = dc;
-                        value += (n & 1) == 0 ? nyquist : -nyquist;
-                        for (int bin = 1; bin < BINS - 1; bin++)
-                            value +=
-                                    2
-                                            * (real[bin] * SYNTHESIS.cos()[bin][n]
-                                                    - imaginary[bin] * SYNTHESIS.sin()[bin][n]);
-                        values[frame * FFT_SIZE + n] = value / FFT_SIZE * HANN[n];
-                    }
-                });
+        // 32 floats (128B) per worker slot: real in [0..BINS), imag in [16..16+BINS), no sharing
+        float[][] slotScratch = new float[Parallel.threads()][32];
+        Parallel.shared()
+                .run(
+                        frames,
+                        (frame, slot) -> {
+                            float dc = magnitude[0][frame] * (float) Math.cos(phase[0][frame]);
+                            float nyquist =
+                                    magnitude[BINS - 1][frame]
+                                            * (float) Math.cos(phase[BINS - 1][frame]);
+                            float[] buf = slotScratch[slot];
+                            for (int bin = 1; bin < BINS - 1; bin++) {
+                                buf[bin] =
+                                        magnitude[bin][frame] * (float) Math.cos(phase[bin][frame]);
+                                buf[16 + bin] =
+                                        magnitude[bin][frame] * (float) Math.sin(phase[bin][frame]);
+                            }
+                            for (int n = 0; n < FFT_SIZE; n++) {
+                                float value = dc;
+                                value += (n & 1) == 0 ? nyquist : -nyquist;
+                                for (int bin = 1; bin < BINS - 1; bin++)
+                                    value +=
+                                            2
+                                                    * (buf[bin] * SYNTHESIS.cos()[bin][n]
+                                                            - buf[16 + bin]
+                                                                    * SYNTHESIS.sin()[bin][n]);
+                                values[frame * FFT_SIZE + n] = value / FFT_SIZE * HANN[n];
+                            }
+                        });
 
         float[] output = new float[outputLength];
         Parallel.forLoop(

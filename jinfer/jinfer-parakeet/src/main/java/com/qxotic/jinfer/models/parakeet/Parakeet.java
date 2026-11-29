@@ -207,7 +207,7 @@ public final class Parakeet
         private long bufferStart; // absolute sample of buffer[0], where the next window starts
         private long chunkEnd; // absolute sample where the next chunk to commit ends
         private int finalTokens; // emitted in final pieces so far
-        private boolean done;
+        private volatile boolean done;
         // One inference event per stream, committed at finish. decodeTime counts compute only, so
         // time spent waiting for live audio is not billed.
         private final InferenceEvent event;
@@ -233,9 +233,9 @@ public final class Parakeet
         public Transcription feed(float[] pcm, int offset, int length) {
             Objects.requireNonNull(pcm, "pcm");
             Objects.checkFromIndexSize(offset, length, pcm.length);
-            requireOpen();
             return state.exclusively(
                     () -> {
+                        requireOpen();
                         if (buffered + length > buffer.length) {
                             int grown = buffer.length;
                             while (grown < buffered + length) grown *= 2;
@@ -259,23 +259,28 @@ public final class Parakeet
 
         @Override
         public Transcription partial() {
-            requireOpen();
-            long from =
-                    Math.max(bufferStart, (cursor.frame() - PARTIAL_LEFT_FRAMES) * frameSamples());
-            long until = end() - (long) PARTIAL_EDGE_FRAMES * frameSamples();
             return state.exclusively(
-                    () -> transcription(decode(from, end(), until, cursor.copy())));
+                    () -> {
+                        requireOpen();
+                        long from =
+                                Math.max(
+                                        bufferStart,
+                                        (cursor.frame() - PARTIAL_LEFT_FRAMES) * frameSamples());
+                        long until = end() - (long) PARTIAL_EDGE_FRAMES * frameSamples();
+                        return transcription(decode(from, end(), until, cursor.copy()));
+                    });
         }
 
         @Override
         public Transcription finish() {
-            requireOpen();
             return state.exclusively(
                     () -> {
+                        requireOpen();
                         long fed = end();
                         Transcription last =
                                 finalPiece(decode(bufferStart, fed, Long.MAX_VALUE, cursor));
-                        close();
+                        done = true;
+                        buffer = new float[0];
                         // input tokens: encoder frames of audio fed
                         event.inputTokens = (int) Math.min(Integer.MAX_VALUE, fed / frameSamples());
                         event.outputTokens = finalTokens;
@@ -354,7 +359,16 @@ public final class Parakeet
         @Override
         public void close() {
             done = true;
-            buffer = new float[0];
+            // Release buffer only if state is idle; an in-flight decode owns the current array.
+            try {
+                state.exclusively(
+                        () -> {
+                            buffer = new float[0];
+                            return null;
+                        });
+            } catch (IllegalStateException busy) {
+                // Another thread is mid-decode; leaving buffer intact lets it finish safely.
+            }
         }
 
         private void requireOpen() {

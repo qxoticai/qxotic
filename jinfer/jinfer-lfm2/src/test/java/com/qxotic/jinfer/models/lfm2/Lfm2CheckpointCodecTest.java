@@ -7,7 +7,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.qxotic.jinfer.Batch;
+import com.qxotic.jota.Device;
+import com.qxotic.jota.memory.Memory;
 import com.qxotic.jota.memory.MemoryAllocators;
+import com.qxotic.jota.memory.MemoryArena;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
@@ -62,6 +65,50 @@ final class Lfm2CheckpointCodecTest {
                     IllegalArgumentException.class,
                     () -> codec.restore(state, 0, 2, block.asSlice(1)));
             assertThrows(IllegalStateException.class, () -> codec.capture(state, 0, 2, block));
+        }
+    }
+
+    @Test
+    void freshStateZeroesShortConvOnDirtyArena() {
+        Lfm2.Configuration config = config();
+        Lfm2CheckpointCodec codec = new Lfm2CheckpointCodec(config);
+        try (Arena arena = Arena.ofShared()) {
+            MemoryArena<MemorySegment> inner = MemoryAllocators.ofArena(arena);
+            MemoryArena<MemorySegment> dirty =
+                    new MemoryArena<>() {
+                        @Override
+                        public Memory<MemorySegment> allocateMemory(long bytes, long align) {
+                            Memory<MemorySegment> m = inner.allocateMemory(bytes, align);
+                            m.base().fill((byte) 0xFF);
+                            return m;
+                        }
+
+                        @Override
+                        public Device device() {
+                            return inner.device();
+                        }
+
+                        @Override
+                        public long memoryGranularity() {
+                            return inner.memoryGranularity();
+                        }
+
+                        @Override
+                        public boolean isAlive() {
+                            return inner.isAlive();
+                        }
+
+                        @Override
+                        public void close() {
+                            inner.close();
+                        }
+                    };
+            Lfm2.State state = new Lfm2.State(config, 8, 4, dirty, false);
+            MemorySegment captured = arena.allocate(codec.byteSize(0), 64);
+            codec.capture(state, 0, 0, captured);
+            assertEquals(
+                    -1,
+                    MemorySegment.ofArray(new byte[(int) codec.byteSize(0)]).mismatch(captured));
         }
     }
 

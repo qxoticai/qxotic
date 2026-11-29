@@ -1171,6 +1171,7 @@ public final class Lfm2
                     batchV[l] = Views.allocateF32(memoryArena(), c, kvDim);
                 }
             }
+            clearHistory();
             if (config.isMoE()) {
                 int e = config.expertCount, tk = config.expertUsedCount;
                 this.moeRouterB = Views.allocateF32(memoryArena(), c, e);

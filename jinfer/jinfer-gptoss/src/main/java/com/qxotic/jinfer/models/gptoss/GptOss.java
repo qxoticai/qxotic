@@ -185,7 +185,7 @@ public final class GptOss
         boolean swa = c.isSWA(l);
         LayerWeights layer = weights.layers[l];
         AttentionWeights attn = layer.attention;
-        MemoryView<MemorySegment> bK = state.batchK[l], bV = state.batchV[l];
+        MemoryView<MemorySegment> bK = state.batchK, bV = state.batchV;
 
         Norms.rmsnormRows(state.normed, state.residual, layer.attnNorm, seqLen, dim, c.rmsNormEps);
         MatMul.gemm(attn.wq, state.normed, state.query, seqLen);
@@ -344,7 +344,7 @@ public final class GptOss
         int kvHeads = c.numberOfKeyValueHeads, kvDim = c.kvDim();
         LayerWeights layer = weights.layers[l];
         AttentionWeights attn = layer.attention;
-        MemoryView<MemorySegment> bK = state.batchK[l], bV = state.batchV[l];
+        MemoryView<MemorySegment> bK = state.batchK, bV = state.batchV;
 
         Norms.rmsnormRows(state.normed, state.residual, layer.attnNorm, seqLen, dim, c.rmsNormEps);
         MatMul.gemm(attn.wk, state.normed, bK, seqLen);
@@ -371,13 +371,9 @@ public final class GptOss
         for (int s = 0; s < seqLen; s++) {
             long position = configuration.kvCacheIndex(l, startPos + s);
             Convert.f32ToF16(
-                    state.batchK[l], (long) s * kvDim, state.keyCache[l], position * kvDim, kvDim);
+                    state.batchK, (long) s * kvDim, state.keyCache[l], position * kvDim, kvDim);
             Convert.f32ToF16(
-                    state.batchV[l],
-                    (long) s * kvDim,
-                    state.valueCache[l],
-                    position * kvDim,
-                    kvDim);
+                    state.batchV, (long) s * kvDim, state.valueCache[l], position * kvDim, kvDim);
         }
     }
 
@@ -546,7 +542,8 @@ public final class GptOss
         final MemoryView<MemorySegment> ropeCos, ropeSin;
         final FlashAttention.DecodeScratch decodeScratch =
                 new FlashAttention.DecodeScratch(memoryArena());
-        final MemoryView<MemorySegment>[] keyCache, valueCache, batchK, batchV;
+        final MemoryView<MemorySegment>[] keyCache, valueCache;
+        final MemoryView<MemorySegment> batchK, batchV;
         final MemoryView<MemorySegment> moeRouter, moeGather, moeExpertOut, moeOut, hidden, hidden2;
         final int[] moeExpertCounts, moeRowTopE;
         final float[] moeRowTopP;
@@ -591,14 +588,12 @@ public final class GptOss
                     new Moe.Routing(moeRowTopE, moeRowTopP, moeExpertCounts, c.expertUsedCount);
             keyCache = new MemoryView[c.numberOfLayers];
             valueCache = new MemoryView[c.numberOfLayers];
-            batchK = new MemoryView[c.numberOfLayers];
-            batchV = new MemoryView[c.numberOfLayers];
+            batchK = Views.allocateF32(memoryArena(), rows, kvDim);
+            batchV = Views.allocateF32(memoryArena(), rows, kvDim);
             for (int l = 0; l < c.numberOfLayers; l++) {
                 int positions = c.kvCachePositions(l, contextCapacity);
                 keyCache[l] = Views.allocateF16(memoryArena(), positions, kvDim);
                 valueCache[l] = Views.allocateF16(memoryArena(), positions, kvDim);
-                batchK[l] = Views.allocateF32(memoryArena(), rows, kvDim);
-                batchV[l] = Views.allocateF32(memoryArena(), rows, kvDim);
             }
         }
 

@@ -93,10 +93,6 @@ final class BailingMoe3Speculative {
             SpeculationAudit audit,
             Scratch scratch,
             long started) {
-        long deadline =
-                timeoutNanos > 0 && timeoutNanos <= Long.MAX_VALUE - started
-                        ? started + timeoutNanos
-                        : Long.MAX_VALUE;
         int vocab = model.configuration().vocabularySize();
         BailingMoe3CheckpointCodec codec = scratch.codec;
         IntSequence.Builder emitted = IntSequence.newBuilder();
@@ -128,7 +124,7 @@ final class BailingMoe3Speculative {
         FinishReason finish = FinishReason.LENGTH;
         while (emitted.size() < maxTokens
                 && state.position() < state.contextCapacity()
-                && System.nanoTime() < deadline) {
+                && (timeoutNanos <= 0 || System.nanoTime() - started < timeoutNanos)) {
             int drafts =
                     Math.min(
                             depth,
@@ -231,8 +227,9 @@ final class BailingMoe3Speculative {
                         forwards);
             }
         }
-        if (System.nanoTime() >= deadline && emitted.size() < maxTokens)
-            finish = FinishReason.TIMEOUT;
+        if (timeoutNanos > 0
+                && System.nanoTime() - started >= timeoutNanos
+                && emitted.size() < maxTokens) finish = FinishReason.TIMEOUT;
         return result(
                 emitted,
                 committed,

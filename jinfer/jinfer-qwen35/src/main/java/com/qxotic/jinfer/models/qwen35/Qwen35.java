@@ -307,8 +307,9 @@ public final class Qwen35
                             dim,
                             configuration.rmsNormEps);
                     MemoryView<MemorySegment> x = folded(state, state.normed, 1, dim);
-                    // the head's rows, dequantized into the feed-forward scratch, free by now
-                    MemoryView<MemorySegment> scratch = state.hidden;
+                    // the head's rows, dequantized into branch scratch ([b, dim], free on dense &
+                    // MoE)
+                    MemoryView<MemorySegment> scratch = state.branch;
                     int chunk =
                             Math.toIntExact(Math.min(tokens.length, scratch.logicalSize() / dim));
                     for (int from = 0; from < tokens.length; from += chunk) {
@@ -581,6 +582,24 @@ public final class Qwen35
                     qDim,
                     c.numberOfHeads / c.numberOfKeyValueHeads,
                     1.0f / (float) Math.sqrt(c.headSize));
+        else if (rows == 1)
+            FlashAttention.flashDecode(
+                    s.q,
+                    s.attentionOut,
+                    s.keyCache[layer],
+                    s.valueCache[layer],
+                    null,
+                    null,
+                    c.numberOfHeads,
+                    startPos,
+                    0,
+                    c.headSize,
+                    kvDim,
+                    c.numberOfHeads / c.numberOfKeyValueHeads,
+                    1.0f / (float) Math.sqrt(c.headSize),
+                    0,
+                    null,
+                    s.decodeScratch);
         else
             FlashAttention.causalPrefill(
                     s.q,
@@ -941,6 +960,8 @@ public final class Qwen35
         final MemoryView<MemorySegment> ssmOutput, ssmTmp, ssmSk, ssmDelta;
         final MemoryView<MemorySegment> hidden, hidden2;
         final MemoryView<MemorySegment> rotated; // folded checkpoints: a projection's input
+        final FlashAttention.DecodeScratch decodeScratch =
+                new FlashAttention.DecodeScratch(memoryArena());
         final MemoryView<MemorySegment>[] keyCache, valueCache, convState, recurrentState;
         final MemoryView<MemorySegment> moeRouter, moeGather, moeDown;
         // Per-expert gate/up at EXACTLY expertFeedForwardLength wide: the silu-multiply between
@@ -1556,7 +1577,7 @@ public final class Qwen35
      * GGUF stores it as 1D [dim]; MatMul needs a 2D [1, dim] view, so the tensor segment is
      * rewrapped (zero-copy).
      */
-    private static MemoryView<MemorySegment> sharedExpertInputGate(
+    static MemoryView<MemorySegment> sharedExpertInputGate(
             Map<String, MemoryView<MemorySegment>> tensors, boolean shared, String prefix) {
         MemoryView<MemorySegment> v =
                 requireFirstIf(
@@ -1566,7 +1587,7 @@ public final class Qwen35
                         prefix + "ffn_shared_expert_gate_inp.weight");
         if (v == null || v.shape().flatRank() == 2) return v;
         MemoryView<MemorySegment> sv = Views.castToSegmentBacked(v, "ffn_gate_inp_shexp");
-        long bytes = sv.dataType().byteSizeFor(sv.dataType().physicalShape(sv.shape()));
+        long bytes = sv.dataType().byteSizeFor(sv.shape());
         MemorySegment seg = sv.memory().base().asSlice(sv.byteOffset(), bytes);
         return Views.wrap(seg, sv.dataType(), Shape.flat(1, sv.shape().flatAt(0)));
     }

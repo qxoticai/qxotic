@@ -225,18 +225,38 @@ public final class NemotronH
         MatMul.gemm(w.wv, s.normed, s.v, rows);
         Convert.f32ToF16Rows(s.k, s.keyCache[layer], (long) startPos * kvDim, rows, kvDim);
         Convert.f32ToF16Rows(s.v, s.valueCache[layer], (long) startPos * kvDim, rows, kvDim);
-        FlashAttention.causalPrefill(
-                s.q,
-                s.attentionOut,
-                s.keyCache[layer],
-                s.valueCache[layer],
-                c.numberOfHeads,
-                startPos,
-                rows,
-                c.headSize,
-                kvDim,
-                queryDim,
-                c.numberOfHeads / c.numberOfKeyValueHeads);
+        if (rows == 1) {
+            FlashAttention.flashDecode(
+                    s.q,
+                    s.attentionOut,
+                    s.keyCache[layer],
+                    s.valueCache[layer],
+                    null,
+                    null,
+                    c.numberOfHeads,
+                    startPos,
+                    0,
+                    c.headSize,
+                    kvDim,
+                    c.numberOfHeads / c.numberOfKeyValueHeads,
+                    1f / (float) Math.sqrt(c.headSize),
+                    0,
+                    null,
+                    s.decodeScratch);
+        } else {
+            FlashAttention.causalPrefill(
+                    s.q,
+                    s.attentionOut,
+                    s.keyCache[layer],
+                    s.valueCache[layer],
+                    c.numberOfHeads,
+                    startPos,
+                    rows,
+                    c.headSize,
+                    kvDim,
+                    queryDim,
+                    c.numberOfHeads / c.numberOfKeyValueHeads);
+        }
         MatMul.gemm(w.wo, s.attentionOut, s.branch, rows);
     }
 
@@ -419,6 +439,8 @@ public final class NemotronH
         final float[] ssmDtValues;
         final MemoryView<MemorySegment> moeRouter, moeSelection, moeGather, moeDown, moeHidden;
         final MemoryView<MemorySegment> sharedHidden, sharedOut;
+        final FlashAttention.DecodeScratch decodeScratch =
+                new FlashAttention.DecodeScratch(memoryArena());
         final MemoryView<MemorySegment>[] keyCache, valueCache, convState, recurrentState;
         final int[] moeRowTopE, moeExpertCounts;
         final float[] moeRowTopP;
@@ -493,6 +515,7 @@ public final class NemotronH
                     case MOE -> {}
                 }
             }
+            clearHistory();
         }
 
         @Override

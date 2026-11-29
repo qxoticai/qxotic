@@ -101,6 +101,8 @@ final class BailingMoe3CheckpointCodecTest {
             MemorySegment actual = arena.allocate(codec.byteSize(2), 64);
             codec.capture(state, 0, 2, actual);
             assertEquals(-1, expected.mismatch(actual));
+            assertEquals(2, state.mtpConcat.shape().flatRank(), "mtpConcat must be 2D for MatMul");
+            assertEquals(2L * config.embeddingLength(), state.mtpConcat.shape().flatAt(1));
         }
     }
 

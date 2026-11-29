@@ -10,6 +10,7 @@ import com.qxotic.jinfer.llm.Sampler;
 import com.qxotic.jinfer.llm.SpeculativeDecoding.SpeculationAudit;
 import com.qxotic.jinfer.llm.SpeculativeDecoding.SpeculationResult;
 import com.qxotic.jinfer.telemetry.SpeculationEvent;
+import com.qxotic.jota.Shape;
 import com.qxotic.jota.memory.MemoryView;
 import com.qxotic.toknroll.IntSequence;
 import java.lang.foreign.MemorySegment;
@@ -50,18 +51,27 @@ final class Gemma4Speculative {
     static final class Scratch {
         final Gemma4MtpDecoder decoder;
         final MemoryView<MemorySegment> vlogits; // verify rows [depth+1, vocab], one head GEMM
-        final MemoryView<MemorySegment> row; // one verify row, sampled
         final MemoryView<MemorySegment> h; // the draft chain's seed hidden
+        final MemoryView<MemorySegment>[] swaSaveK; // pre-verify SWA ring slots [depth+1, kvDim]
+        final MemoryView<MemorySegment>[] swaSaveV;
         final int depth;
 
+        @SuppressWarnings("unchecked")
         Scratch(Gemma4 model, Gemma4.State s, int depth) {
             var arena = s.specArena();
+            Gemma4.Configuration c = model.configuration();
             this.decoder = model.mtpDecoder(arena);
-            this.vlogits =
-                    Views.allocateF32(
-                            arena, (long) depth + 1, model.configuration().vocabularySize());
-            this.row = Views.allocateF32(arena, model.configuration().vocabularySize());
-            this.h = Views.allocateF32(arena, model.configuration().embeddingLength());
+            this.vlogits = Views.allocateF32(arena, (long) depth + 1, c.vocabularySize());
+            this.h = Views.allocateF32(arena, c.embeddingLength());
+            this.swaSaveK = new MemoryView[c.ownKvLayers()];
+            this.swaSaveV = new MemoryView[c.ownKvLayers()];
+            for (int l = 0; l < c.ownKvLayers(); l++) {
+                if (c.isSwa()[l]) {
+                    int kvDim = c.kvDim(l);
+                    this.swaSaveK[l] = Views.allocateF16(arena, (long) depth + 1, kvDim);
+                    this.swaSaveV[l] = Views.allocateF16(arena, (long) depth + 1, kvDim);
+                }
+            }
             this.depth = depth;
         }
     }
@@ -129,17 +139,13 @@ final class Gemma4Speculative {
             Scratch scratch,
             int vocab,
             long startNanos) {
-        long deadline =
-                timeoutNanos > 0 && timeoutNanos <= Long.MAX_VALUE - startNanos
-                        ? startNanos + timeoutNanos
-                        : Long.MAX_VALUE;
         IntSequence.Builder emitted = IntSequence.newBuilder();
         IntSequence.Builder committed = IntSequence.newBuilder();
         int drafted = 0, acceptedTotal = 0, forwards = 0;
-        int dim = model.configuration().embeddingLength();
+        Gemma4.Configuration config = model.configuration();
+        int dim = config.embeddingLength();
         Gemma4MtpDecoder decoder = scratch.decoder;
         MemoryView<MemorySegment> vlogits = scratch.vlogits;
-        MemoryView<MemorySegment> row = scratch.row;
         MemoryView<MemorySegment> h = scratch.h;
 
         // seed from the last ingested row: its token, its hidden, and the exact next token
@@ -148,6 +154,17 @@ final class Gemma4Speculative {
             throw new IllegalStateException(
                     "speculation continues from a token batch: ingest one (a prompt or a step)"
                             + " before speculate, media rows or a rewind leave no seed");
+        }
+        if (maxTokens <= 0 || s.position() >= s.contextCapacity()) {
+            return result(
+                    emitted,
+                    committed,
+                    OptionalInt.empty(),
+                    FinishReason.LENGTH,
+                    startNanos,
+                    0,
+                    0,
+                    0);
         }
         int tLast = s.lastTokens[lastRow];
         Convert.copyF32(s.residual, (long) lastRow * dim, h, 0, dim);
@@ -163,7 +180,7 @@ final class Gemma4Speculative {
         FinishReason finish = FinishReason.LENGTH; // budget/context, the while's exits
         while (emitted.size() < maxTokens
                 && s.position() < s.contextCapacity()
-                && System.nanoTime() < deadline) {
+                && (timeoutNanos <= 0 || System.nanoTime() - startNanos < timeoutNanos)) {
             // the block shrinks to what the context and the token budget still hold: the
             // last tokens of a context are emitted, and nothing past maxTokens is committed
             int drafts =
@@ -188,14 +205,22 @@ final class Gemma4Speculative {
 
             // verify all candidates in one backbone forward (ALL outputs), then walk the rows
             int basePos = s.position();
+            // SWA layers share a fixed ring; snapshot slots the verify batch will overwrite so a
+            // rejection past slidingWindow restores the live past entries instead of corrupting
+            // them
+            boolean savedSwa = basePos + drafts >= config.slidingWindow();
+            if (savedSwa) {
+                saveSwaSlots(config, s, scratch.swaSaveK, scratch.swaSaveV, basePos, drafts + 1);
+            }
             model.ingest(s, Batch.score(Arrays.copyOf(cand, drafts + 1)));
             forwards++;
             model.logitsAll(s, vlogits); // every verify row's logits in ONE head GEMM
             int accepted = 0; // drafts confirmed beyond cand[0]
             int nextAfter = -1;
             while (accepted < drafts) {
-                // sample the TARGET at this row; the draft survives only by agreeing with it
-                Convert.copyF32(vlogits.slice(0, accepted, accepted + 1), 0, row, 0, vocab);
+                // sample the TARGET at this row in place; each verify row is consumed once
+                MemoryView<MemorySegment> row =
+                        vlogits.slice(0, accepted, accepted + 1).view(Shape.flat(vocab));
                 if (rowArgmax != null) rowArgmax[accepted] = Ops.argmax(row, 0, vocab);
                 int target = sampler.sampleToken(row);
                 if (cand[accepted + 1] == target) accepted++;
@@ -205,7 +230,8 @@ final class Gemma4Speculative {
                 }
             }
             if (nextAfter < 0) {
-                Convert.copyF32(vlogits.slice(0, accepted, accepted + 1), 0, row, 0, vocab);
+                MemoryView<MemorySegment> row =
+                        vlogits.slice(0, accepted, accepted + 1).view(Shape.flat(vocab));
                 if (rowArgmax != null) rowArgmax[accepted] = Ops.argmax(row, 0, vocab);
                 nextAfter = sampler.sampleToken(row);
             }
@@ -226,6 +252,10 @@ final class Gemma4Speculative {
             }
             int keep = stopIdx >= 0 ? stopIdx + 1 : accepted + 1;
             s.resumeAt(basePos + keep); // keep cand[0..keep), drop the rest
+            if (savedSwa && keep <= drafts) {
+                restoreSwaSlots(
+                        config, s, scratch.swaSaveK, scratch.swaSaveV, basePos, keep, drafts + 1);
+            }
             for (int i = 0; i < keep; i++) {
                 committed.add(cand[i]);
                 if (listener != null) listener.onIngested(cand[i]);
@@ -278,7 +308,9 @@ final class Gemma4Speculative {
                         forwards);
             }
         }
-        if (System.nanoTime() >= deadline && emitted.size() < maxTokens) {
+        if (timeoutNanos > 0
+                && System.nanoTime() - startNanos >= timeoutNanos
+                && emitted.size() < maxTokens) {
             finish = FinishReason.TIMEOUT;
         }
         return result(
@@ -290,6 +322,61 @@ final class Gemma4Speculative {
                 drafted,
                 acceptedTotal,
                 forwards);
+    }
+
+    static void saveSwaSlots(
+            Gemma4.Configuration config,
+            Gemma4.State s,
+            MemoryView<MemorySegment>[] saveK,
+            MemoryView<MemorySegment>[] saveV,
+            int basePos,
+            int count) {
+        copySwaSlots(config, s, saveK, saveV, basePos, 0, count, false);
+    }
+
+    static void restoreSwaSlots(
+            Gemma4.Configuration config,
+            Gemma4.State s,
+            MemoryView<MemorySegment>[] saveK,
+            MemoryView<MemorySegment>[] saveV,
+            int basePos,
+            int from,
+            int count) {
+        copySwaSlots(config, s, saveK, saveV, basePos, from, count, true);
+    }
+
+    private static void copySwaSlots(
+            Gemma4.Configuration config,
+            Gemma4.State s,
+            MemoryView<MemorySegment>[] saveK,
+            MemoryView<MemorySegment>[] saveV,
+            int basePos,
+            int from,
+            int count,
+            boolean restore) {
+        int mask = config.slidingWindow() - 1;
+        MemoryView<MemorySegment>[] srcK = restore ? saveK : s.keyCache;
+        MemoryView<MemorySegment>[] srcV = restore ? saveV : s.valueCache;
+        MemoryView<MemorySegment>[] dstK = restore ? s.keyCache : saveK;
+        MemoryView<MemorySegment>[] dstV = restore ? s.valueCache : saveV;
+        int step = restore ? -1 : 1;
+        for (int l = 0; l < config.ownKvLayers(); l++) {
+            if (saveK[l] == null) continue;
+            long rowBytes = (long) config.kvDim(l) * Short.BYTES;
+            MemorySegment ks = srcK[l].memory().base(), vs = srcV[l].memory().base();
+            MemorySegment kd = dstK[l].memory().base(), vd = dstV[l].memory().base();
+            long ksBase = srcK[l].byteOffset(), vsBase = srcV[l].byteOffset();
+            long kdBase = dstK[l].byteOffset(), vdBase = dstV[l].byteOffset();
+            // reverse on restore preserves earliest pre-verify values even if count > slidingWindow
+            for (int i = restore ? count - 1 : from; restore ? i >= from : i < count; i += step) {
+                long ringOff = (long) ((basePos + i) & mask) * rowBytes;
+                long saveOff = (long) i * rowBytes;
+                long srcOff = restore ? saveOff : ringOff;
+                long dstOff = restore ? ringOff : saveOff;
+                MemorySegment.copy(ks, ksBase + srcOff, kd, kdBase + dstOff, rowBytes);
+                MemorySegment.copy(vs, vsBase + srcOff, vd, vdBase + dstOff, rowBytes);
+            }
+        }
     }
 
     private static SpeculationResult result(

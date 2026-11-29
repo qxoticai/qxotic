@@ -3,7 +3,9 @@ package com.qxotic.jinfer.models.gemma4;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.qxotic.jinfer.Views;
 import com.qxotic.jota.memory.MemoryAllocators;
+import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
@@ -60,6 +62,71 @@ final class Gemma4CheckpointCodecTest {
                     IllegalArgumentException.class,
                     () -> codec.restore(state, 0, 2, block.asSlice(1)));
             assertThrows(IllegalStateException.class, () -> codec.capture(state, 0, 2, block));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void speculativeRollbackRestoresOverwrittenSwaRingSlotsPastWindow() {
+        Gemma4.Configuration config = config(); // layer 0 is SWA with slidingWindow=4, kvDim=2
+        try (Arena arena = Arena.ofShared()) {
+            var alloc = MemoryAllocators.ofArena(arena);
+            Gemma4.State state = new Gemma4.State(config, 16, 4, alloc, false);
+            long rowBytes = (long) config.kvDim(0) * Short.BYTES;
+            // Seed live past SWA ring slots 0..3 (representing positions 0..3)
+            MemorySegment origK = patterned(arena, 4 * rowBytes, 13);
+            MemorySegment origV = patterned(arena, 4 * rowBytes, 97);
+            MemorySegment.copy(
+                    origK,
+                    0,
+                    state.keyCache[0].memory().base(),
+                    state.keyCache[0].byteOffset(),
+                    4 * rowBytes);
+            MemorySegment.copy(
+                    origV,
+                    0,
+                    state.valueCache[0].memory().base(),
+                    state.valueCache[0].byteOffset(),
+                    4 * rowBytes);
+
+            // Simulate verify at basePos=4 with drafts=2 (count=3 -> overwrites ring slots 0, 1, 2)
+            MemoryView<MemorySegment>[] saveK = new MemoryView[config.ownKvLayers()];
+            MemoryView<MemorySegment>[] saveV = new MemoryView[config.ownKvLayers()];
+            saveK[0] = Views.allocateF16(alloc, 3, config.kvDim(0));
+            saveV[0] = Views.allocateF16(alloc, 3, config.kvDim(0));
+            Gemma4Speculative.saveSwaSlots(config, state, saveK, saveV, 4, 3);
+
+            // Clobber slots 0, 1, 2 as verify ingest would
+            MemorySegment dirty = arena.allocate(3 * rowBytes, 64);
+            dirty.fill((byte) 0x5A);
+            MemorySegment.copy(
+                    dirty,
+                    0,
+                    state.keyCache[0].memory().base(),
+                    state.keyCache[0].byteOffset(),
+                    3 * rowBytes);
+            MemorySegment.copy(
+                    dirty,
+                    0,
+                    state.valueCache[0].memory().base(),
+                    state.valueCache[0].byteOffset(),
+                    3 * rowBytes);
+
+            // Keep only cand[0] (keep=1); slots 1 and 2 must be restored, slot 0 stays accepted
+            Gemma4Speculative.restoreSwaSlots(config, state, saveK, saveV, 4, 1, 3);
+
+            MemorySegment kBase = state.keyCache[0].memory().base();
+            MemorySegment vBase = state.valueCache[0].memory().base();
+            long kOff = state.keyCache[0].byteOffset(), vOff = state.valueCache[0].byteOffset();
+            assertEquals(-1, dirty.asSlice(0, rowBytes).mismatch(kBase.asSlice(kOff, rowBytes)));
+            assertEquals(
+                    -1,
+                    origK.asSlice(rowBytes, 3 * rowBytes)
+                            .mismatch(kBase.asSlice(kOff + rowBytes, 3 * rowBytes)));
+            assertEquals(
+                    -1,
+                    origV.asSlice(rowBytes, 3 * rowBytes)
+                            .mismatch(vBase.asSlice(vOff + rowBytes, 3 * rowBytes)));
         }
     }
 

@@ -41,6 +41,7 @@ final class Qwen35MtpIdentityTest {
         try (Qwen35.State state = model.newState(context, Math.max(prompt.length, 8))) {
             model.ingest(state, Batch.prefill(prompt));
             int[] violations = {0};
+            int[] audited = {0};
             SpeculationResult first =
                     model.speculate(
                             state,
@@ -49,9 +50,13 @@ final class Qwen35MtpIdentityTest {
                             4,
                             null,
                             (token, targetArgmax) -> {
+                                audited[0]++;
                                 if (token != targetArgmax) violations[0]++;
                             });
 
+            assertTrue(first.emitted().length() > 0, "emitted tokens");
+            assertTrue(first.drafted() > 0, "drafted tokens");
+            assertEquals(first.emitted().length(), audited[0], "every emitted token was audited");
             assertEquals(0, violations[0], "every emitted token came from the target");
             assertEquals(
                     prompt.length + first.committed().length(),

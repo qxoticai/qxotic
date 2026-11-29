@@ -231,9 +231,12 @@ public final class ParakeetTdt {
             boolean needLoop = true;
             int skip = 0;
             while (needLoop && symbolsAdded < config.maxSymbols()) {
-                if (prediction == null)
+                if (prediction == null) {
                     prediction = predStep(cursor.lastToken, cursor.committed, stepped, scratch);
-                jointLogits(encProjection, t - first, prediction, logits, scratch);
+                    projectPrediction(prediction, scratch);
+                }
+                jointLogitsFromProjected(
+                        encProjection, t - first, scratch.predProjArr, logits, scratch);
                 int token = argmax(logits, 0, tokenCount);
                 int durationIndex = argmax(logits, tokenCount, config.vPlus()) - tokenCount;
                 skip = durations[durationIndex];
@@ -269,7 +272,7 @@ public final class ParakeetTdt {
     /** Per-decode buffers for the single-row steps, drawn from the state's workspace. */
     private static final class Scratch {
         final MemoryView<MemorySegment> x, h, zInput, zHidden, fused, logits;
-        final float[] zInputArr, zHiddenArr, fusedArr;
+        final float[] zInputArr, zHiddenArr, fusedArr, predProjArr;
 
         Scratch(Workspace workspace, Config config) {
             int hidden = config.predHidden();
@@ -282,6 +285,7 @@ public final class ParakeetTdt {
             zInputArr = workspace.floatsAtLeast(4 * hidden);
             zHiddenArr = workspace.floatsAtLeast(4 * hidden);
             fusedArr = workspace.floatsAtLeast(config.jointHidden());
+            predProjArr = workspace.floatsAtLeast(config.jointHidden());
         }
     }
 
@@ -337,9 +341,10 @@ public final class ParakeetTdt {
         return scratch.zInputArr[index] + scratch.zHiddenArr[index] + bias[index];
     }
 
-    /** Raw joint logits: {@code joint_net.2 · relu(encProj[frame] + pred(prediction)) + bias}. */
-    void jointLogits(
-            float[] encProjection, int frame, float[] prediction, float[] logits, Scratch scratch) {
+    /**
+     * Projects the prediction output once per non-blank emission into {@code scratch.predProjArr}.
+     */
+    private void projectPrediction(float[] prediction, Scratch scratch) {
         int jointHidden = config.jointHidden();
         Views.copyFromArray(scratch.x, 0, prediction, 0, config.predHidden(), "pred output");
         MatMul.gemm(
@@ -351,11 +356,19 @@ public final class ParakeetTdt {
                 jointHidden,
                 1,
                 config.predHidden());
+        float[] predProj = scratch.predProjArr;
+        Views.copyToArray(scratch.fused, 0, predProj, 0, jointHidden, "pred projection");
+        for (int c = 0; c < jointHidden; c++) predProj[c] += predBias[c];
+    }
+
+    /** Raw joint logits using a pre-projected prediction vector. */
+    private void jointLogitsFromProjected(
+            float[] encProjection, int frame, float[] predProj, float[] logits, Scratch scratch) {
+        int jointHidden = config.jointHidden();
         float[] fused = scratch.fusedArr;
-        Views.copyToArray(scratch.fused, 0, fused, 0, jointHidden, "joint fused");
         int base = frame * jointHidden;
         for (int c = 0; c < jointHidden; c++)
-            fused[c] = Math.max(fused[c] + predBias[c] + encProjection[base + c], 0f);
+            fused[c] = Math.max(predProj[c] + encProjection[base + c], 0f);
         Views.copyFromArray(scratch.fused, 0, fused, 0, jointHidden, "joint fused");
         MatMul.gemm(
                 outWeight,
@@ -368,6 +381,13 @@ public final class ParakeetTdt {
                 jointHidden);
         Views.copyToArray(scratch.logits, 0, logits, 0, config.vPlus(), "joint logits");
         for (int v = 0; v < config.vPlus(); v++) logits[v] += outBias[v];
+    }
+
+    /** Raw joint logits: {@code joint_net.2 · relu(encProj[frame] + pred(prediction)) + bias}. */
+    void jointLogits(
+            float[] encProjection, int frame, float[] prediction, float[] logits, Scratch scratch) {
+        projectPrediction(prediction, scratch);
+        jointLogitsFromProjected(encProjection, frame, scratch.predProjArr, logits, scratch);
     }
 
     /** Parity probe: the prediction network's first output (zero input, zero state). */

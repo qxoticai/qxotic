@@ -43,6 +43,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * VITS-family text-to-waveform model; most callers want {@link InflectTTS}, which adds text
@@ -225,13 +226,15 @@ public final class Inflect2 {
 
     private final Configuration cfg;
     private final Weights w;
+    private final Map<Conv, float[]> cachedTaps = new ConcurrentHashMap<>();
+    private final Map<Conv, float[]> cachedTransposed = new ConcurrentHashMap<>();
 
     /** What the file held, for reporting - the weights themselves are resolved into {@link #w}. */
     private final int tensorCount;
 
     private final long parameterCount;
 
-    private Inflect2(Configuration cfg, Weights weights, int tensorCount, long parameterCount) {
+    Inflect2(Configuration cfg, Weights weights, int tensorCount, long parameterCount) {
         this.cfg = cfg;
         this.w = weights;
         this.tensorCount = tensorCount;
@@ -796,7 +799,7 @@ public final class Inflect2 {
         int frames = predictDurations(state, repeats, encoded, tokenCount, lengthScale);
 
         MemoryView<MemorySegment> prior =
-                samplePrior(state, stats, repeats, frames, variation, seed);
+                samplePrior(state, stats, repeats, tokenCount, frames, variation, seed);
         MemoryView<MemorySegment> flowed = flow(state, prior, frames);
         // The vocoder is the bandwidth-bound part and fires thousands of small parallel regions;
         MemoryView<MemorySegment> waveform = decode(state, flowed, frames);
@@ -952,14 +955,15 @@ public final class Inflect2 {
      * draw runs on the heap and lands in the view with one bulk copy: per-element checked writes
      * would add a check per sample for nothing.
      */
-    private MemoryView<MemorySegment> samplePrior(
+    MemoryView<MemorySegment> samplePrior(
             State state,
             MemoryView<MemorySegment> stats,
             int[] repeats,
+            int tokenCount,
             int frames,
             float variation,
             long seed) {
-        int latent = cfg.interChannels(), tokenCount = repeats.length;
+        int latent = cfg.interChannels();
         Random random = state.random;
         random.setSeed(seed); // same sequence as a fresh Random(seed)
         float[] statsFlat = state.takeWeights(tokenCount * 2 * latent);
@@ -1304,36 +1308,48 @@ public final class Inflect2 {
         }
     }
 
-    /** One row of taps per output channel, as stored. */
-    private float[] dequantize(State state, Conv layer) {
-        int taps = layer.taps(), rowStride = layer.rowStride();
-        int size = layer.outChannels() * taps;
-        MemoryView<MemorySegment> staging = state.taps(size);
-        for (int oc = 0; oc < layer.outChannels(); oc++)
-            Convert.copyToF32(
-                    layer.weight(), (long) oc * rowStride, staging, (long) oc * taps, taps);
-        float[] weights = state.takeWeights(size);
-        Views.copyToArray(staging, 0, weights, 0, size, "taps");
-        return weights;
+    /** One row of taps per output channel, dequantized once and cached on the model. */
+    float[] dequantize(State state, Conv layer) {
+        float[] cached = cachedTaps.get(layer);
+        if (cached != null) return cached;
+        return cachedTaps.computeIfAbsent(
+                layer,
+                l -> {
+                    int taps = l.taps(), rowStride = l.rowStride();
+                    int size = l.outChannels() * taps;
+                    MemoryView<MemorySegment> staging = state.taps(size);
+                    for (int oc = 0; oc < l.outChannels(); oc++)
+                        Convert.copyToF32(
+                                l.weight(), (long) oc * rowStride, staging, (long) oc * taps, taps);
+                    float[] weights = new float[size];
+                    Views.copyToArray(staging, 0, weights, 0, size, "taps");
+                    return weights;
+                });
     }
 
     /**
      * The same for a transposed convolution. Its dense encoding interleaves output channels, so a
      * row is gathered element by element; quantized files are already repacked per output channel.
      */
-    private float[] dequantizeTransposed(State state, Conv layer) {
+    float[] dequantizeTransposed(State state, Conv layer) {
         if (layer.quantizedLayout()) return dequantize(state, layer);
-        int kernel = layer.kernel(), inChannels = layer.inChannels();
-        int outChannels = layer.outChannels(), taps = layer.taps();
-        float[] stored = state.takeWeights(outChannels * taps);
-        Views.copyToArray(layer.weight(), 0, stored, 0, outChannels * taps, "weight");
-        float[] weights = state.takeWeights(outChannels * taps);
-        for (int oc = 0; oc < outChannels; oc++)
-            for (int k = 0; k < kernel; k++)
-                for (int ic = 0; ic < inChannels; ic++)
-                    weights[oc * taps + k * inChannels + ic] =
-                            stored[k + oc * kernel + ic * kernel * outChannels];
-        return weights;
+        float[] cached = cachedTransposed.get(layer);
+        if (cached != null) return cached;
+        return cachedTransposed.computeIfAbsent(
+                layer,
+                l -> {
+                    int kernel = l.kernel(), inChannels = l.inChannels();
+                    int outChannels = l.outChannels(), taps = l.taps();
+                    float[] stored = state.takeWeights(outChannels * taps);
+                    Views.copyToArray(l.weight(), 0, stored, 0, outChannels * taps, "weight");
+                    float[] weights = new float[outChannels * taps];
+                    for (int oc = 0; oc < outChannels; oc++)
+                        for (int k = 0; k < kernel; k++)
+                            for (int ic = 0; ic < inChannels; ic++)
+                                weights[oc * taps + k * inChannels + ic] =
+                                        stored[k + oc * kernel + ic * kernel * outChannels];
+                    return weights;
+                });
     }
 
     // ── small operations ──────────────────────────────────────────────────

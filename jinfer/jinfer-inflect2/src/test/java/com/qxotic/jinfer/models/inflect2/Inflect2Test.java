@@ -9,11 +9,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.qxotic.jinfer.Phonemizer;
 import com.qxotic.jinfer.SpeechOptions;
+import com.qxotic.jinfer.Views;
 import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.models.inflect2.frontend.TextNormalizer;
 import com.qxotic.jinfer.testkit.TestModels;
+import com.qxotic.jota.memory.MemoryAllocators;
+import com.qxotic.jota.memory.MemoryView;
 import java.io.IOException;
 import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Tag;
@@ -44,6 +48,76 @@ class Inflect2Test {
         assertTrue(Inflect2.SYMBOLS.indexOf(" ") > 0, "the word separator is a symbol of its own");
         assertTrue(Inflect2.SYMBOLS.indexOf("a") > 0, "letters are in the table");
         assertEquals(-1, Inflect2.SYMBOLS.indexOf("#"), "not every code point is a symbol");
+    }
+
+    @Test
+    void samplePriorIgnoresTrailingEntriesInPooledRepeatsArray() {
+        Inflect2.Configuration cfg =
+                new Inflect2.Configuration(
+                        4,
+                        2,
+                        4,
+                        4,
+                        1,
+                        1,
+                        3,
+                        24_000,
+                        4,
+                        new int[] {3},
+                        new int[] {1},
+                        new int[] {2},
+                        new int[] {4});
+        Inflect2 model = new Inflect2(cfg, null, 0, 0L);
+        try (Arena arena = Arena.ofShared();
+                Inflect2.State state = model.newState(MemoryAllocators.ofArena(arena))) {
+            // stats for 2 tokens: [mean0, mean1, logStd0, logStd1] per token (2 * 2 * 2 = 8 floats)
+            MemoryView<MemorySegment> stats = state.take(8);
+            Views.copyFromArray(
+                    stats, 0, new float[] {1f, 2f, 0f, 0f, 10f, 20f, 0f, 0f}, 0, 8, "stats");
+            // Simulate a pooled repeats array from a longer prior utterance (length 6 > tokenCount
+            // 2)
+            int[] pooledRepeats = new int[] {1, 1, 99, 99, 99, 99};
+            // frames=3: token 1 is the last real token and must cover remaining frames [1..3)
+            MemoryView<MemorySegment> prior =
+                    model.samplePrior(state, stats, pooledRepeats, 2, 3, 0f, 42L);
+            assertArrayEquals(
+                    new float[] {1f, 2f, 10f, 20f, 10f, 20f},
+                    Views.toFloatArray(prior, "prior"),
+                    1e-6f);
+        }
+    }
+
+    @Test
+    void dequantizeCachesVocoderTapsAcrossCalls() {
+        Inflect2.Configuration cfg =
+                new Inflect2.Configuration(
+                        4,
+                        2,
+                        4,
+                        4,
+                        1,
+                        1,
+                        3,
+                        24_000,
+                        4,
+                        new int[] {3},
+                        new int[] {1},
+                        new int[] {2},
+                        new int[] {4});
+        Inflect2 model = new Inflect2(cfg, null, 0, 0L);
+        try (Arena arena = Arena.ofShared();
+                Inflect2.State state = model.newState(MemoryAllocators.ofArena(arena))) {
+            var mem = MemoryAllocators.ofArena(arena);
+            float[] raw = {1f, 2f, 3f, 4f, 5f, 6f, 7f, 8f};
+            var w = Views.fromFloatArray(mem, raw);
+            var conv = new Inflect2.Conv(w, null, 2, 2, 2, false);
+            float[] first = model.dequantize(state, conv);
+            assertSame(first, model.dequantize(state, conv));
+            assertArrayEquals(raw, first, 0f);
+            float[] firstT = model.dequantizeTransposed(state, conv);
+            assertSame(firstT, model.dequantizeTransposed(state, conv));
+            assertArrayEquals(new float[] {1f, 5f, 2f, 6f, 3f, 7f, 4f, 8f}, firstT, 0f);
+        }
     }
 
     @Test

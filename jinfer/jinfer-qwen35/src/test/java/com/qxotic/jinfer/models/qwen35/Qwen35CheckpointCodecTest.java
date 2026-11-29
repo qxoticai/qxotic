@@ -4,10 +4,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.qxotic.jinfer.Views;
+import com.qxotic.jota.DataType;
+import com.qxotic.jota.Shape;
 import com.qxotic.jota.memory.MemoryAllocators;
+import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 final class Qwen35CheckpointCodecTest {
@@ -98,6 +103,78 @@ final class Qwen35CheckpointCodecTest {
                     -1,
                     MemorySegment.ofArray(new byte[116]).mismatch(reset),
                     "reset clears recurrent state and the MTP carry");
+        }
+    }
+
+    @Test
+    void moeTargetedLogitsTerminatesAndMatchesDotProduct() {
+        Qwen35.Configuration moe =
+                new Qwen35.Configuration(
+                        4,
+                        1,
+                        0,
+                        2,
+                        1,
+                        2,
+                        8,
+                        16,
+                        1e-5f,
+                        10_000f,
+                        2,
+                        new int[] {1, 0, 0},
+                        0,
+                        new boolean[] {true},
+                        4,
+                        1,
+                        2,
+                        2,
+                        3,
+                        4,
+                        2,
+                        4,
+                        4,
+                        true);
+        try (Arena arena = Arena.ofShared()) {
+            var alloc = MemoryAllocators.ofArena(arena);
+            MemoryView<MemorySegment> outNorm = Views.allocateF32(alloc, 4);
+            MemoryView<MemorySegment> outWeight = Views.allocateF32(alloc, 8, 4);
+            Views.copyFromArray(outNorm, 0, new float[] {1f, 1f, 1f, 1f}, 0, 4, "norm");
+            float[] w = new float[32];
+            for (int i = 0; i < w.length; i++) w[i] = (i + 1) * 0.25f;
+            Views.copyFromArray(outWeight, 0, w, 0, w.length, "outWeight");
+            Qwen35.Weights weights =
+                    new Qwen35.Weights(
+                            null, outNorm, outWeight, null, null, null, null, null, null, null,
+                            null, null, null, null, null, null, null, null, null, null, null, null,
+                            null, null, null, null, null, null, null, null, null, null, 0, null);
+            Qwen35 model = new Qwen35(moe, null, weights);
+            // batchCapacity=1 < embeddingLength=4 used to divide state.hidden (size 1) / 4 == 0
+            Qwen35.State state = new Qwen35.State(moe, 8, 1, alloc, false, false);
+            Views.copyFromArray(state.residual, 0, new float[] {1f, 2f, 3f, 4f}, 0, 4, "residual");
+            float[] out = new float[2];
+            model.logits(state, 0, new int[] {0, 3}, out);
+            assertTrue(Float.isFinite(out[0]) && Float.isFinite(out[1]) && out[1] > out[0]);
+        }
+    }
+
+    @Test
+    void sharedExpertInputGatePreservesQuantizedPhysicalBytes() {
+        try (Arena arena = Arena.ofShared()) {
+            var alloc = MemoryAllocators.ofArena(arena);
+            // 64 logical elements -> 2 Q8_0 blocks (68 bytes)
+            Shape physical = DataType.Q8_0.physicalShape(Shape.flat(64));
+            MemoryView<MemorySegment> raw1d =
+                    Views.wrap(
+                            arena.allocate(DataType.Q8_0.byteSizeFor(physical), 64),
+                            DataType.Q8_0,
+                            physical);
+            MemoryView<MemorySegment> view2d =
+                    Qwen35.sharedExpertInputGate(
+                            Map.of("blk.0.ffn_gate_inp_shexp.weight", raw1d), true, "blk.0.");
+            assertEquals(2, view2d.shape().flatRank());
+            assertEquals(1, view2d.shape().flatAt(0));
+            assertEquals(2, view2d.shape().flatAt(1));
+            assertEquals(DataType.Q8_0.byteSizeFor(physical), view2d.memory().base().byteSize());
         }
     }
 

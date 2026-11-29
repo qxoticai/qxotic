@@ -4,10 +4,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.qxotic.jinfer.Batch;
+import com.qxotic.jinfer.Views;
 import com.qxotic.jota.memory.MemoryAllocators;
+import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 final class Qwen3CheckpointCodecTest {
@@ -72,6 +75,58 @@ final class Qwen3CheckpointCodecTest {
                                     new Batch.Input.Tokens(new int[] {0}), new int[] {1, 0}),
                             Batch.Outputs.ALL);
             assertThrows(IllegalArgumentException.class, () -> model.ingest(state, malformed));
+        }
+    }
+
+    @Test
+    void targetedLogitMatchesFullLogitsAndPartialRopeUsesRopeDim() {
+        Qwen3.Configuration partial =
+                new Qwen3.Configuration(
+                        4, 1, 1, 1, 8, 16, 8, 1e-5f, 10_000f, 4, 2, 4, 4,
+                        1); // ropeDim=2 < headSize=4
+        try (Arena arena = Arena.ofShared()) {
+            var alloc = MemoryAllocators.ofArena(arena);
+            MemoryView<MemorySegment> wcls = Views.allocateF32(alloc, 8, 4);
+            MemoryView<MemorySegment> finalNorm = Views.allocateF32(alloc, 4);
+            MemoryView<MemorySegment> dummy4x4 = Views.allocateF32(alloc, 4, 4);
+            MemoryView<MemorySegment> dummy8x4 = Views.allocateF32(alloc, 8, 4);
+            MemoryView<MemorySegment> dummy4x8 = Views.allocateF32(alloc, 4, 8);
+            Views.copyFromArray(finalNorm, 0, new float[] {1f, 1f, 1f, 1f}, 0, 4, "norm");
+            float[] head = new float[32];
+            for (int i = 0; i < head.length; i++) head[i] = (i + 1) * 0.1f;
+            Views.copyFromArray(wcls, 0, head, 0, head.length, "wcls");
+
+            // loadWeights builds RoPE with config.ropeDim (2 -> 1 freq), not headSize (4 -> 2
+            // freqs)
+            MemoryView<MemorySegment> freqs = Views.allocateF32(alloc, 1);
+            Views.copyFromArray(freqs, 0, new float[] {1f}, 0, 1, "freqs");
+            Map<String, MemoryView<MemorySegment>> tensors =
+                    Map.ofEntries(
+                            Map.entry("rope_freqs.weight", freqs),
+                            Map.entry("token_embd.weight", wcls),
+                            Map.entry("output.weight", wcls),
+                            Map.entry("output_norm.weight", finalNorm),
+                            Map.entry("blk.0.attn_norm.weight", finalNorm),
+                            Map.entry("blk.0.attn_q.weight", dummy4x4),
+                            Map.entry("blk.0.attn_k.weight", dummy4x4),
+                            Map.entry("blk.0.attn_v.weight", dummy4x4),
+                            Map.entry("blk.0.attn_output.weight", dummy4x4),
+                            Map.entry("blk.0.attn_q_norm.weight", finalNorm),
+                            Map.entry("blk.0.attn_k_norm.weight", finalNorm),
+                            Map.entry("blk.0.ffn_norm.weight", finalNorm),
+                            Map.entry("blk.0.ffn_gate.weight", dummy8x4),
+                            Map.entry("blk.0.ffn_down.weight", dummy4x8),
+                            Map.entry("blk.0.ffn_up.weight", dummy8x4));
+            Qwen3.Weights loaded = Qwen3.loadWeights(tensors, partial);
+            Qwen3 model = new Qwen3(partial, null, loaded);
+            Qwen3.State state = new Qwen3.State(partial, 8, 2, alloc, false);
+            model.ingest(state, Batch.step(1));
+            float expected =
+                    Views.getFloat(
+                            Views.castToSegmentBacked(model.logits(state, 0), "logits"),
+                            3,
+                            "logits");
+            assertEquals(expected, model.logit(state, 3), 1e-5f);
         }
     }
 

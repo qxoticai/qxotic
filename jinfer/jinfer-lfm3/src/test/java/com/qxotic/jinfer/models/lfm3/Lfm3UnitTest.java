@@ -3,6 +3,13 @@ package com.qxotic.jinfer.models.lfm3;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import com.qxotic.jinfer.Views;
+import com.qxotic.jota.Device;
+import com.qxotic.jota.memory.Memory;
+import com.qxotic.jota.memory.MemoryAllocators;
+import com.qxotic.jota.memory.MemoryArena;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -68,5 +75,61 @@ final class Lfm3UnitTest {
         assertEquals("3", Lfm3ChatTemplate.value(3L));
         assertEquals("[1, 2]", Lfm3ChatTemplate.value(List.of(1L, 2L)));
         assertEquals("{\"a\": \"b\"}", Lfm3ChatTemplate.value(Map.of("a", "b")));
+    }
+
+    @Test
+    void freshStateZeroesShortConvOnDirtyArena() {
+        Lfm3.Configuration cfg =
+                new Lfm3.Configuration(
+                        4,
+                        8,
+                        2,
+                        2,
+                        new int[] {0, 1},
+                        new boolean[] {false, false},
+                        2,
+                        8,
+                        16,
+                        1e-5f,
+                        10_000f,
+                        10_000f,
+                        4,
+                        3,
+                        true);
+        try (Arena arena = Arena.ofShared()) {
+            MemoryArena<MemorySegment> inner = MemoryAllocators.ofArena(arena);
+            MemoryArena<MemorySegment> dirty =
+                    new MemoryArena<>() {
+                        @Override
+                        public Memory<MemorySegment> allocateMemory(long bytes, long align) {
+                            Memory<MemorySegment> m = inner.allocateMemory(bytes, align);
+                            m.base().fill((byte) 0xFF);
+                            return m;
+                        }
+
+                        @Override
+                        public Device device() {
+                            return inner.device();
+                        }
+
+                        @Override
+                        public long memoryGranularity() {
+                            return inner.memoryGranularity();
+                        }
+
+                        @Override
+                        public boolean isAlive() {
+                            return inner.isAlive();
+                        }
+
+                        @Override
+                        public void close() {
+                            inner.close();
+                        }
+                    };
+            Lfm3.State state = new Lfm3.State(cfg, 8, 2, dirty, false);
+            float[] conv = Views.toFloatArray(state.shortConvState[0], "shortConvState");
+            assertArrayEquals(new float[conv.length], conv);
+        }
     }
 }

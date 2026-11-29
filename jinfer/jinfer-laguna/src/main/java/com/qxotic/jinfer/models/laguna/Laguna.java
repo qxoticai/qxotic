@@ -202,25 +202,48 @@ public final class Laguna
                         RoPE.applyNeox(state.batchK, offset, row, cos, sin, ropeLanes);
                     }
                 });
-        FlashAttention.slidingWindowPrefill(
-                state.query,
-                state.attentionOut,
-                state.keyCache[layer],
-                state.valueCache[layer],
-                state.batchK,
-                state.batchV,
-                heads,
-                startPos,
-                rows,
-                headSize,
-                kvDim,
-                Math.toIntExact(queryStride),
-                kvDim,
-                kvMul,
-                1f / (float) Math.sqrt(headSize),
-                swa ? c.slidingWindow : 0,
-                swa ? c.slidingWindow - 1 : 0,
-                null);
+        int ringMask = swa ? c.slidingWindow - 1 : 0;
+        float scale = 1f / (float) Math.sqrt(headSize);
+        if (rows == 1) {
+            int attStart = swa ? Math.max(0, startPos - c.slidingWindow + 1) : 0;
+            FlashAttention.flashDecode(
+                    state.query,
+                    state.attentionOut,
+                    state.keyCache[layer],
+                    state.valueCache[layer],
+                    state.batchK,
+                    state.batchV,
+                    heads,
+                    startPos,
+                    attStart,
+                    headSize,
+                    kvDim,
+                    kvMul,
+                    scale,
+                    ringMask,
+                    null,
+                    state.decodeScratch);
+        } else {
+            FlashAttention.slidingWindowPrefill(
+                    state.query,
+                    state.attentionOut,
+                    state.keyCache[layer],
+                    state.valueCache[layer],
+                    state.batchK,
+                    state.batchV,
+                    heads,
+                    startPos,
+                    rows,
+                    headSize,
+                    kvDim,
+                    Math.toIntExact(queryStride),
+                    kvDim,
+                    kvMul,
+                    scale,
+                    swa ? c.slidingWindow : 0,
+                    ringMask,
+                    null);
+        }
 
         long outputStride = state.attentionOut.stride().flatAt(0);
         long gateStride = state.attentionGate.stride().flatAt(0);
@@ -441,6 +464,8 @@ public final class Laguna
         final MemoryView<MemorySegment> moeHidden, moeHidden2;
         final MemoryView<MemorySegment> sharedHidden, sharedHidden2, sharedOut;
         final MemoryView<MemorySegment> batchK, batchV;
+        final FlashAttention.DecodeScratch decodeScratch =
+                new FlashAttention.DecodeScratch(memoryArena());
         final MemoryView<MemorySegment>[] keyCache, valueCache;
         final int[] moeExpertCounts, moeRowTopE;
         final float[] moeRowTopP;

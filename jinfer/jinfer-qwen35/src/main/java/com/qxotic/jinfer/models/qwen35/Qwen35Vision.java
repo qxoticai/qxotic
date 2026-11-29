@@ -6,11 +6,13 @@ import com.qxotic.jinfer.Batch;
 import com.qxotic.jinfer.Parallel;
 import com.qxotic.jinfer.Segments;
 import com.qxotic.jinfer.Views;
+import com.qxotic.jinfer.kernels.Activations;
 import com.qxotic.jinfer.kernels.Convert;
 import com.qxotic.jinfer.kernels.FlashAttention;
 import com.qxotic.jinfer.kernels.MatMul;
 import com.qxotic.jinfer.kernels.Norms;
 import com.qxotic.jinfer.kernels.Ops;
+import com.qxotic.jinfer.kernels.RoPE;
 import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.media.MediaProjector;
 import com.qxotic.jota.DataType;
@@ -369,13 +371,19 @@ final class Qwen35Vision implements MediaProjector<Media.Image> {
                         : Views.allocateF32(scratch, headDim, nPos);
         MemoryView<MemorySegment> scores = flash ? null : Views.allocateF32(scratch, nPos, nPos);
         MemoryView<MemorySegment> o = flash ? null : Views.allocateF32(scratch, nPos, headDim);
+        // Vision M-RoPE angles depend only on (tokenY, tokenX, j), identical across all layers and
+        // heads: precompute once per image instead of recomputing cos/sin per (layer, head, Q/K).
+        int halfDim = headDim / 2;
+        MemoryView<MemorySegment> ropeCos = Views.allocateF32(scratch, nPos, halfDim);
+        MemoryView<MemorySegment> ropeSin = Views.allocateF32(scratch, nPos, halfDim);
+        fillRopeTables(ropeCos, ropeSin, nPos, patchesX);
         for (Layer layer : layers) {
             Norms.layerNormRows(
                     hidden, tokens, layer.ln1W(), layer.ln1B(), nPos, visionDim, normEps);
             MatMul.gemm(layer.qkvW(), hidden, qkv, nPos);
             Ops.addRowBiasInPlace(qkv, 0, layer.qkvB(), 0, nPos, 3 * visionDim);
-            if (flash) flashAttention(qkv, attn, q, k, v, nPos, patchesX);
-            else attention(qkv, attn, scores, q, k, v, o, nPos, patchesX);
+            if (flash) flashAttention(qkv, attn, q, k, v, ropeCos, ropeSin, nPos);
+            else attention(qkv, attn, scores, q, k, v, o, ropeCos, ropeSin, nPos);
             MatMul.gemm(layer.attnOutW(), attn, hidden, nPos);
             Ops.addRowBiasInPlace(hidden, 0, layer.attnOutB(), 0, nPos, visionDim);
             Ops.addInPlace(tokens, 0, hidden, 0, nPos * visionDim);
@@ -426,19 +434,22 @@ final class Qwen35Vision implements MediaProjector<Media.Image> {
             MemoryView<MemorySegment> q,
             MemoryView<MemorySegment> k,
             MemoryView<MemorySegment> v,
-            int nPos,
-            int patchesX) {
-        for (int t = 0; t < nPos; t++) {
-            long src = (long) t * 3 * visionDim, dst = (long) t * visionDim;
-            Convert.copyF32(qkv, src, q, dst, visionDim);
-            Convert.copyF32(qkv, src + visionDim, k, dst, visionDim);
-            Convert.copyF32(qkv, src + 2L * visionDim, v, dst, visionDim);
-            int py = tokenY(t, patchesX), px = tokenX(t, patchesX);
-            for (int h = 0; h < headCount; h++) {
-                rope(q, dst + (long) h * headDim, py, px);
-                rope(k, dst + (long) h * headDim, py, px);
-            }
-        }
+            MemoryView<MemorySegment> ropeCos,
+            MemoryView<MemorySegment> ropeSin,
+            int nPos) {
+        int halfDim = headDim / 2;
+        Parallel.forLoop(
+                nPos,
+                t -> {
+                    long src = (long) t * 3 * visionDim, dst = (long) t * visionDim;
+                    Convert.copyF32(qkv, src, q, dst, visionDim);
+                    Convert.copyF32(qkv, src + visionDim, k, dst, visionDim);
+                    Convert.copyF32(qkv, src + 2L * visionDim, v, dst, visionDim);
+                    for (int h = 0; h < headCount; h++) {
+                        RoPE.applyNeox(q, dst + (long) h * headDim, t, ropeCos, ropeSin, halfDim);
+                        RoPE.applyNeox(k, dst + (long) h * headDim, t, ropeCos, ropeSin, halfDim);
+                    }
+                });
         FlashAttention.bidirectionalPrefill(
                 q,
                 attn,
@@ -468,21 +479,22 @@ final class Qwen35Vision implements MediaProjector<Media.Image> {
             MemoryView<MemorySegment> k,
             MemoryView<MemorySegment> vT,
             MemoryView<MemorySegment> o,
-            int nPos,
-            int patchesX) {
+            MemoryView<MemorySegment> ropeCos,
+            MemoryView<MemorySegment> ropeSin,
+            int nPos) {
         float scale = (float) (1.0 / Math.sqrt(headDim));
+        int halfDim = headDim / 2;
         for (int h = 0; h < headCount; h++) {
             long hb = (long) h * headDim;
             for (int t = 0; t < nPos; t++) {
                 long src = (long) t * 3 * visionDim + hb;
-                int py = tokenY(t, patchesX), px = tokenX(t, patchesX);
                 for (int j = 0; j < headDim; j++) {
                     putF(q, (long) t * headDim + j, getF(qkv, src + j));
                     putF(k, (long) t * headDim + j, getF(qkv, src + visionDim + j));
                     putF(vT, (long) j * nPos + t, getF(qkv, src + 2 * visionDim + j));
                 }
-                rope(q, (long) t * headDim, py, px);
-                rope(k, (long) t * headDim, py, px);
+                RoPE.applyNeox(q, (long) t * headDim, t, ropeCos, ropeSin, halfDim);
+                RoPE.applyNeox(k, (long) t * headDim, t, ropeCos, ropeSin, halfDim);
             }
             // C[s][row] = W[row] · A[s] with W=k, A=q puts s=query, row=key.
             MatMul.gemm(k, q, scores, nPos);
@@ -501,18 +513,25 @@ final class Qwen35Vision implements MediaProjector<Media.Image> {
         }
     }
 
-    private void rope(MemoryView<MemorySegment> t, long rowBase, int posY, int posX) {
-        for (int j = 0; j < headDim / 2; j++) {
-            int section = j < headDim / 4 ? 0 : 1;
-            int pos = section == 0 ? posY : posX;
-            float theta = pos * invFreq[section == 0 ? j : j - headDim / 4];
-            float cos = (float) Math.cos(theta), sin = (float) Math.sin(theta);
-            long a = rowBase + j, b = rowBase + j + headDim / 2;
-            float x0 = getF(t, a);
-            float x1 = getF(t, b);
-            putF(t, a, x0 * cos - x1 * sin);
-            putF(t, b, x0 * sin + x1 * cos);
-        }
+    private void fillRopeTables(
+            MemoryView<MemorySegment> cosTable,
+            MemoryView<MemorySegment> sinTable,
+            int nPos,
+            int patchesX) {
+        int halfDim = headDim / 2, quarterDim = headDim / 4;
+        Parallel.forLoop(
+                nPos,
+                t -> {
+                    int posY = tokenY(t, patchesX), posX = tokenX(t, patchesX);
+                    long row = (long) t * halfDim;
+                    for (int j = 0; j < halfDim; j++) {
+                        int section = j < quarterDim ? 0 : 1;
+                        int pos = section == 0 ? posY : posX;
+                        float theta = pos * invFreq[section == 0 ? j : j - quarterDim];
+                        putF(cosTable, row + j, (float) Math.cos(theta));
+                        putF(sinTable, row + j, (float) Math.sin(theta));
+                    }
+                });
     }
 
     private int tokenY(int t, int patchesX) {
@@ -578,18 +597,8 @@ final class Qwen35Vision implements MediaProjector<Media.Image> {
      * merger both use {@code FFN_GELU} (clip.use_gelu=1), not {@code FFN_GELU_QUICK}.
      */
     private static void geluTanhInPlace(MemoryView<MemorySegment> t, int rows, int rowDim) {
-        final float sqrt2OverPi = 0.79788456080286535587989211986876f;
-        final float coefA = 0.044715f;
         Parallel.forLoop(
-                rows,
-                r -> {
-                    long base = (long) r * rowDim;
-                    for (int c = 0; c < rowDim; c++) {
-                        float x = getF(t, base + c);
-                        float inner = sqrt2OverPi * x * (1.0f + coefA * x * x);
-                        putF(t, base + c, 0.5f * x * (1.0f + (float) Math.tanh(inner)));
-                    }
-                });
+                rows, r -> Activations.geluInPlace(t, Math.multiplyExact(r, rowDim), rowDim));
     }
 
     private static float getF(MemoryView<MemorySegment> v, long i) {

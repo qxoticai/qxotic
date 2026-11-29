@@ -978,6 +978,7 @@ public final class Lfm3
                     valueCache[layer] = Views.allocateF16(m, positions, c.kvDim(layer));
                 }
             }
+            clearHistory();
         }
 
         /**

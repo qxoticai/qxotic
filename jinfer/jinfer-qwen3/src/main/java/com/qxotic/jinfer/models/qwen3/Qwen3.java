@@ -476,19 +476,11 @@ public final class Qwen3
                 weights.finalNorm(),
                 dim,
                 configuration.rmsNormEps);
-        // one row of the LM head (output.weight, or the tied embeddings when absent, exactly what
-        // projectLogits uses): c[0] = head[token] . normed
-        MatMul.gemm(
-                weights.wcls(),
-                (long) token * dim,
-                s.normed,
-                dim,
-                s.logits,
-                configuration.vocabularySize,
-                1,
-                1,
-                dim);
-        return Views.getFloat(s.logits, 0, "logits");
+        // one row of the LM head (output.weight or tied embeddings): Convert.copyToF32 unwraps
+        // JamPacked weights transparently, avoiding MatMul's packed-offset restriction
+        Views.checkAlive(weights.wcls(), "wcls");
+        Convert.copyToF32(weights.wcls(), (long) token * dim, s.branchOut, 0, dim);
+        return Ops.dot(s.branchOut, 0, s.normed, 0, dim);
     }
 
     /**
@@ -766,11 +758,8 @@ public final class Qwen3
         // fromMeta's tensor arm; the metadata-array fallback never fired for Qwen3 and is dropped)
         RoPE.Schedule rope =
                 ModelLoader.ropeFreqFactors(tensors)
-                        .map(
-                                freqs ->
-                                        RoPE.withFreqFactors(
-                                                config.headSize, config.ropeTheta, freqs))
-                        .orElseGet(() -> RoPE.plain(config.headSize, config.ropeTheta));
+                        .map(freqs -> RoPE.withFreqFactors(config.ropeDim, config.ropeTheta, freqs))
+                        .orElseGet(() -> RoPE.plain(config.ropeDim, config.ropeTheta));
 
         MemoryView<MemorySegment> tokenEmbeddings =
                 weight(tensors, "token_embd.weight", config.vocabularySize, dim);

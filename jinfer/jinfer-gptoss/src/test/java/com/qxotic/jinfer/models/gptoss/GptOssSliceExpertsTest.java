@@ -76,4 +76,17 @@ final class GptOssSliceExpertsTest {
                     "a 2D stacked weight must not pass the 3D gate");
         }
     }
+
+    @Test
+    void rejectsNonContiguousTransposedStackedWeight() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment seg = arena.allocate(4L * 2 * 4 * 8, 64);
+            MemoryView<MemorySegment> stacked = Views.wrap(seg, DataType.FP32, Shape.flat(2, 4, 8));
+            MemoryView<MemorySegment> transposed = stacked.transpose(1, 2);
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> Views.sliceLeadingAxis(transposed, 2),
+                    "a transposed non-contiguous 3D view must be rejected");
+        }
+    }
 }

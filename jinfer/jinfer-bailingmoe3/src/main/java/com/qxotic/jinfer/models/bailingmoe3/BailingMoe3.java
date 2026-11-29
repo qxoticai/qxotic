@@ -356,19 +356,39 @@ public final class BailingMoe3
                 (long) startPos * c.mlaCacheDim(),
                 rows,
                 c.mlaCacheDim());
-        FlashAttention.causalPrefill(
-                s.mlaQPacked,
-                s.mlaAttentionOut,
-                s.attentionCache[layer],
-                s.attentionCache[layer],
-                heads,
-                startPos,
-                rows,
-                c.mlaCacheDim(),
-                c.mlaCacheDim(),
-                packed,
-                heads,
-                1.0f / (float) Math.sqrt(qk));
+        if (rows == 1) {
+            FlashAttention.flashDecode(
+                    s.mlaQPacked,
+                    s.mlaAttentionOut,
+                    s.attentionCache[layer],
+                    s.attentionCache[layer],
+                    null,
+                    null,
+                    heads,
+                    startPos,
+                    0,
+                    c.mlaCacheDim(),
+                    c.mlaCacheDim(),
+                    heads,
+                    1.0f / (float) Math.sqrt(qk),
+                    0,
+                    null,
+                    s.decodeScratch);
+        } else {
+            FlashAttention.causalPrefill(
+                    s.mlaQPacked,
+                    s.mlaAttentionOut,
+                    s.attentionCache[layer],
+                    s.attentionCache[layer],
+                    heads,
+                    startPos,
+                    rows,
+                    c.mlaCacheDim(),
+                    c.mlaCacheDim(),
+                    packed,
+                    heads,
+                    1.0f / (float) Math.sqrt(qk));
+        }
         for (int head = 0; head < heads; head++) {
             for (int row = 0; row < rows; row++)
                 Convert.copyF32(
@@ -707,6 +727,8 @@ public final class BailingMoe3
                 sharedHidden,
                 sharedHidden2,
                 sharedOut;
+        final FlashAttention.DecodeScratch decodeScratch =
+                new FlashAttention.DecodeScratch(memoryArena());
         final MemoryView<MemorySegment>[] attentionCache, qConvState, kConvState, vConvState;
         final MemoryView<MemorySegment>[] recurrentState;
         final int[] moeExpertCounts, moeRowTopE;
@@ -765,7 +787,7 @@ public final class BailingMoe3
             denseHidden = Views.allocateF32(memoryArena(), b, c.feedForwardLength);
             denseHidden2 = Views.allocateF32(memoryArena(), b, c.feedForwardLength);
             targetHidden = c.hasMtp() ? Views.allocateF32(memoryArena(), b, dim) : null;
-            mtpConcat = c.hasMtp() ? Views.allocateF32(memoryArena(), b, 2, dim) : null;
+            mtpConcat = c.hasMtp() ? Views.allocateF32(memoryArena(), b, 2 * dim) : null;
             pendingHidden = c.hasMtp() ? Views.allocateF32(memoryArena(), 1, dim) : null;
             moeRouter = Views.allocateF32(memoryArena(), b, c.expertCount);
             moeSelection = Views.allocateF32(memoryArena(), b, c.expertCount);
