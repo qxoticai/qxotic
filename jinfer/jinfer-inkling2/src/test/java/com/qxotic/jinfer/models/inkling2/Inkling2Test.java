@@ -3,6 +3,7 @@ package com.qxotic.jinfer.models.inkling2;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.qxotic.jinfer.Arenas;
@@ -19,7 +20,9 @@ import com.qxotic.jinfer.chat.Models;
 import com.qxotic.jinfer.chat.Role;
 import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.testkit.MediaProjectorContract;
+import com.qxotic.jota.memory.MemoryAllocators;
 import com.qxotic.jota.memory.MemoryArena;
+import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.charset.StandardCharsets;
@@ -299,6 +302,77 @@ final class Inkling2Test {
                         + "<|message_user|><|content_image|>[row][row]<|end_message|>"
                         + "<|message_user|><|content_text|>b<|end_message|>",
                 framing.toString().replace('\u0120', ' '));
+    }
+
+    @Test
+    void freshStateZeroesConvolutionHistoryInDirtyArena() {
+        Arena backing = Arena.ofShared();
+        Arena dirty =
+                new Arena() {
+                    @Override
+                    public MemorySegment allocate(long byteSize, long byteAlignment) {
+                        MemorySegment seg = backing.allocate(byteSize, byteAlignment);
+                        seg.fill((byte) 0x7f);
+                        return seg;
+                    }
+
+                    @Override
+                    public MemorySegment.Scope scope() {
+                        return backing.scope();
+                    }
+
+                    @Override
+                    public void close() {
+                        backing.close();
+                    }
+                };
+        try (dirty;
+                Inkling2.State state = model.newState(128, 16, MemoryAllocators.ofArena(dirty))) {
+            for (MemoryView<MemorySegment> conv : state.conv) {
+                for (float v : Views.toFloatArray(conv, "conv")) {
+                    assertEquals(0f, v, "fresh state must zero conv history");
+                }
+            }
+            model.ingest(state, Batch.step(tokens[0]));
+            float[] fromDirty = logits(state);
+            state.reset();
+            model.ingest(state, Batch.step(tokens[0]));
+            float[] fromReset = logits(state);
+            assertArrayEquals(fromReset, fromDirty, 1e-4f);
+        }
+    }
+
+    @Test
+    void closedModelArenaFailsCleanlyOnEmbeddingsLogitsAndVisionEncode(@TempDir Path dir)
+            throws Exception {
+        Arena ephemeral = Arena.ofShared();
+        LoadedModel<?> tempLoaded =
+                Models.load(
+                        TinyInkling2.write(dir.resolve("ephemeral.gguf")),
+                        ephemeral,
+                        Map.of(
+                                "media",
+                                TinyInkling2.writeVision(dir.resolve("ephemeral-mmproj.gguf"))));
+        Inkling2 tempModel = assertInstanceOf(Inkling2.class, tempLoaded.model());
+        Inkling2Vision tempVision =
+                assertInstanceOf(
+                        Inkling2Vision.class, tempModel.projector(Media.Image.class).orElseThrow());
+        MemoryArena<MemorySegment> scratch = Arenas.newCrossThreadMemoryArena();
+        try (Inkling2.State state = tempModel.newState(32, 4)) {
+            tempModel.ingest(state, Batch.step(tokens[0]));
+            MemoryView<MemorySegment> emb = Views.allocateF32(scratch, 1, TinyInkling2.DIM);
+            ephemeral.close();
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> tempModel.ingest(state, Batch.embeddings(emb, 1, false)));
+            assertThrows(IllegalStateException.class, () -> tempModel.logits(state));
+            int patch = TinyInkling2.PATCH;
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> tempVision.encode(new float[4 * 4 * 3 * patch * patch], 4, 4, scratch));
+        } finally {
+            Arenas.close(scratch);
+        }
     }
 
     private static Media.Image image(int width, int height) {

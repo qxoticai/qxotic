@@ -80,10 +80,19 @@ final class Inkling2Vision implements MediaProjector<Media.Image> {
         mean = gguf.getValue(float[].class, v + "image_mean");
         std = gguf.getValue(float[].class, v + "image_std");
         this.modelDim = modelDim;
-        headDim = dim / heads;
         require(
-                patch > 0 && merge > 0 && dim % heads == 0 && headDim % 4 == 0,
+                patch > 0 && merge > 0 && dim > 0 && heads > 0 && ffnDim > 0 && dim % heads == 0,
                 "invalid vision geometry");
+        headDim = dim / heads;
+        require(headDim % 4 == 0, "invalid vision head dimension");
+        require(Float.isFinite(eps) && eps > 0f, "invalid vision layer norm epsilon");
+        require(
+                mean != null && mean.length == 3 && std != null && std.length == 3,
+                "vision normalization requires 3 channels");
+        for (int c = 0; c < 3; c++) {
+            require(Float.isFinite(mean[c]), "vision mean must be finite");
+            require(Float.isFinite(std[c]) && std[c] > 0f, "vision std must be finite positive");
+        }
         require(
                 gguf.getValue(int.class, v + "projection_dim") == modelDim,
                 "vision projection width != model width " + modelDim);
@@ -91,18 +100,20 @@ final class Inkling2Vision implements MediaProjector<Media.Image> {
                 !tensors.containsKey("mm.1.bias") && !tensors.containsKey("mm.2.bias"),
                 "projector biases are not supported");
 
-        int patchVector = 3 * patch * patch;
+        int patchVector = Math.multiplyExact(3, Math.multiplyExact(patch, patch));
         patchKernel = f32(tensors, "v.patch_embd.weight", (long) dim * patchVector);
         classEmbedding = f32(tensors, "v.class_embd", dim);
         classPosition = f32(tensors, "v.class_position_embd.weight", dim);
         positions = ModelLoader.requireF32(tensors, "v.position_embd.weight");
         side = (int) Math.sqrt(positions.shape().size() / dim);
         require(
-                positions.shape().size() == (long) side * side * dim,
+                side > 0 && positions.shape().size() == (long) side * side * dim,
                 "the position table is not a square grid");
         preNorm = f32(tensors, "v.pre_ln.weight", dim);
         preNormBias = f32(tensors, "v.pre_ln.bias", dim);
-        layers = new Layer[gguf.getValue(int.class, v + "block_count")];
+        int blockCount = gguf.getValue(int.class, v + "block_count");
+        require(blockCount >= 0, "vision block_count must be non-negative");
+        layers = new Layer[blockCount];
         for (int l = 0; l < layers.length; l++) {
             String p = "v.blk." + l + ".";
             layers[l] =
@@ -139,12 +150,12 @@ final class Inkling2Vision implements MediaProjector<Media.Image> {
      */
     int[] size(Media.Image image) {
         int cell = patch * merge, width = image.width(), height = image.height();
-        int maxPixels = MAX_TOKENS * cell * cell;
+        long maxPixels = (long) MAX_TOKENS * cell * cell;
         if ((long) padded(width) * padded(height) <= maxPixels) return new int[] {width, height};
         int w = Math.max(cell, Math.round((float) width / cell) * cell);
         int h = Math.max(cell, Math.round((float) height / cell) * cell);
         if ((long) w * h > maxPixels) {
-            float beta = (float) Math.sqrt((float) height * width / maxPixels);
+            float beta = (float) Math.sqrt((double) height * width / maxPixels);
             w = Math.max(cell, (int) Math.floor(width / beta / cell) * cell);
             h = Math.max(cell, (int) Math.floor(height / beta / cell) * cell);
         }
@@ -221,6 +232,7 @@ final class Inkling2Vision implements MediaProjector<Media.Image> {
      */
     MemoryView<MemorySegment> encode(
             float[] patches, int width, int height, MemoryArena<MemorySegment> arena) {
+        Views.checkAlive(patchKernel, "v.patch_embd.weight");
         int count = width * height, n = count + 1, patchVector = 3 * patch * patch;
         MemoryView<MemorySegment> pixels = Views.allocateF32(arena, count, patchVector);
         Views.copyFromArray(pixels, 0, patches, 0, patches.length, "patches");

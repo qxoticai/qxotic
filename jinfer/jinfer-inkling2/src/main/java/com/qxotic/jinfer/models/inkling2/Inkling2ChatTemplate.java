@@ -223,7 +223,7 @@ final class Inkling2ChatTemplate implements ChatTemplate {
             open.add(call);
             Map<String, Object> envelope = new LinkedHashMap<>();
             envelope.put("name", call.name());
-            envelope.put("args", new TreeMap<>(call.arguments()));
+            envelope.put("args", sorted(call.arguments()));
             out.id(model).text(call.name()).id(invoke).text(JsonCodec.stringify(envelope)).id(end);
         }
         out.id(endOfTurn);
@@ -237,14 +237,33 @@ final class Inkling2ChatTemplate implements ChatTemplate {
         requireParts(m, Content.ToolResult.class);
         for (Content part : m.content()) {
             if (!(part instanceof Content.ToolResult result)) continue;
-            // the call with the result's id, else the oldest one still open
-            Content.ToolCall answered = open.getFirst();
-            for (Content.ToolCall call : open)
-                if (!result.callId().isEmpty() && call.id().equals(result.callId()))
-                    answered = call;
+            if (open.isEmpty()) {
+                throw new UnsupportedConversation("tool result without an open tool call");
+            }
+            Content.ToolCall answered = matchOpenCall(open, result.callId());
+            if (answered == null) {
+                throw new UnsupportedConversation(
+                        "tool result '" + result.callId() + "' matches no open tool call");
+            }
             open.remove(answered);
             out.id(tool).text(answered.name()).id(text).text(result.text()).id(end);
         }
+    }
+
+    private static Content.ToolCall matchOpenCall(List<Content.ToolCall> open, String callId) {
+        if (!callId.isEmpty()) {
+            for (Content.ToolCall call : open) {
+                if (call.id().equals(callId)) return call;
+            }
+            for (Content.ToolCall call : open) {
+                if (call.id().isEmpty()) return call;
+            }
+            return null;
+        }
+        for (Content.ToolCall call : open) {
+            if (call.id().isEmpty()) return call;
+        }
+        return open.getFirst();
     }
 
     /** The part kinds a turn is framed from; anything else is refused. */

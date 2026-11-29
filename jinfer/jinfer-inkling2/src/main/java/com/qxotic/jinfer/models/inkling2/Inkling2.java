@@ -8,10 +8,12 @@ import com.qxotic.jinfer.ContextConfiguration;
 import com.qxotic.jinfer.ContextState;
 import com.qxotic.jinfer.LanguageModel;
 import com.qxotic.jinfer.Parallel;
+import com.qxotic.jinfer.Segments;
 import com.qxotic.jinfer.Views;
 import com.qxotic.jinfer.kernels.Activations;
 import com.qxotic.jinfer.kernels.Convert;
 import com.qxotic.jinfer.kernels.Convolutions;
+import com.qxotic.jinfer.kernels.FastMath;
 import com.qxotic.jinfer.kernels.FlashAttention;
 import com.qxotic.jinfer.kernels.GatedDeltaNet;
 import com.qxotic.jinfer.kernels.MatMul;
@@ -19,10 +21,12 @@ import com.qxotic.jinfer.kernels.ModelLoader;
 import com.qxotic.jinfer.kernels.Moe;
 import com.qxotic.jinfer.kernels.Norms;
 import com.qxotic.jinfer.kernels.Ops;
+import com.qxotic.jinfer.kernels.Raw;
 import com.qxotic.jinfer.kernels.Trace;
 import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.media.MediaProjector;
 import com.qxotic.jinfer.media.Multimodal;
+import com.qxotic.jota.DataType;
 import com.qxotic.jota.Shape;
 import com.qxotic.jota.memory.MemoryAllocators;
 import com.qxotic.jota.memory.MemoryArena;
@@ -168,9 +172,14 @@ public final class Inkling2
             }
             // projected image rows enter as they are: the embedding norm is the tokens'
             case Batch.Input.Embeddings embeddings -> {
-                if (embeddings.bidirectional() || embeddings.rows().shape().flatAt(1) != dim)
+                if (embeddings.bidirectional()
+                        || embeddings.rows().dataType() != DataType.FP32
+                        || embeddings.rows().shape().rank() != 2
+                        || embeddings.rows().shape().flatAt(0) != rows
+                        || embeddings.rows().shape().flatAt(1) != dim)
                     throw new IllegalArgumentException(
-                            "Inkling 2 takes causal embedding rows of width " + dim);
+                            "Inkling 2 takes causal FP32 [rows, " + dim + "] embedding rows");
+                Views.checkAlive(weights.tokenEmbedding, "tokenEmbedding");
                 Convert.copyF32(
                         Views.castToSegmentBacked(embeddings.rows(), "embedding rows"),
                         0,
@@ -298,7 +307,18 @@ public final class Inkling2
             MemoryView<MemorySegment>[] out,
             int rows) {
         Parallel.forLoop(
-                rows, row -> mixRow(state, blocks, count, current, query, queries, out, row));
+                rows,
+                (row, slot) ->
+                        mixRow(
+                                state,
+                                blocks,
+                                count,
+                                current,
+                                query,
+                                queries,
+                                out,
+                                row,
+                                state.mixScratch[slot]));
     }
 
     private void mixRow(
@@ -309,12 +329,12 @@ public final class Inkling2
             MemoryView<MemorySegment> query,
             int queries,
             MemoryView<MemorySegment>[] out,
-            int row) {
+            int row,
+            float[] score) {
         int dim = configuration.embeddingLength;
         long at = (long) row * dim;
         float scale = 1f / (float) Math.sqrt(dim);
         Norms.rmsnormNoWeight(state.scratch, at, current, at, dim, MIX_EPS);
-        float[] score = new float[count + 1];
         for (int q = 0; q < queries; q++) {
             float max = Float.NEGATIVE_INFINITY, sum = 0f;
             for (int i = 0; i <= count; i++) {
@@ -328,7 +348,7 @@ public final class Inkling2
                                         dim);
                 max = Math.max(max, score[i]);
             }
-            for (int i = 0; i <= count; i++) sum += score[i] = (float) Math.exp(score[i] - max);
+            for (int i = 0; i <= count; i++) sum += score[i] = FastMath.expNeg(score[i] - max);
             Ops.fillInPlace(out[q], at, dim, 0f);
             for (int i = 0; i <= count; i++)
                 Ops.saxpyInPlace(
@@ -349,6 +369,7 @@ public final class Inkling2
             MemoryView<MemorySegment> out,
             int rows) {
         int dim = configuration.embeddingLength, rank = configuration.gateRank;
+        Math.multiplyExact(rows, dim);
         Parallel.forLoop(
                 rows,
                 row -> {
@@ -360,26 +381,33 @@ public final class Inkling2
         // gain and forget are dim outputs of rank inputs: a vector update per input, not a dot
         // per output
         MemoryView<MemorySegment> gain = state.branch, forget = state.scratch;
-        Parallel.forLoop(
-                rows,
-                row -> {
-                    int at = row * dim; // softcap indexes by int
-                    Ops.fillInPlace(gain, at, dim, 0f);
-                    Ops.fillInPlace(forget, at, dim, 0f);
-                    for (int r = 0; r < rank; r++) {
-                        float gate =
-                                Views.getFloat(state.controlGate, (long) row * rank + r, "gate");
-                        Ops.saxpyInPlace(gain, at, w.gain, (long) r * dim, dim, gate);
-                        Ops.saxpyInPlace(forget, at, w.forget, (long) r * dim, dim, gate);
-                    }
-                    Activations.softcap(gain, at, dim, 1f); // tanh, as a soft cap at 1
-                    Activations.softcap(forget, at, dim, 1f);
-                    Ops.multiplyInPlace(gain, at, message, at, dim);
-                    Ops.multiplyInPlace(forget, at, x, at, dim);
-                    if (out != x) Convert.copyF32(x, at, out, at, dim);
-                    Ops.saxpyInPlace(out, at, forget, at, dim, -1f);
-                    Ops.addInPlace(out, at, gain, at, dim);
-                });
+        Raw gateRaw = Raw.f32(state.controlGate, "gate");
+        try {
+            Parallel.forLoop(
+                    rows,
+                    row -> {
+                        int at = row * dim; // softcap indexes by int (checked above)
+                        Ops.fillInPlace(gain, at, dim, 0f);
+                        Ops.fillInPlace(forget, at, dim, 0f);
+                        long rowBase = gateRaw.vbase() + (long) row * rank * Float.BYTES;
+                        for (int r = 0; r < rank; r++) {
+                            float gate =
+                                    Segments.readFloat(
+                                            gateRaw.vseg(), rowBase + (long) r * Float.BYTES);
+                            Ops.saxpyInPlace(gain, at, w.gain, (long) r * dim, dim, gate);
+                            Ops.saxpyInPlace(forget, at, w.forget, (long) r * dim, dim, gate);
+                        }
+                        Activations.softcap(gain, at, dim, 1f); // tanh, as a soft cap at 1
+                        Activations.softcap(forget, at, dim, 1f);
+                        Ops.multiplyInPlace(gain, at, message, at, dim);
+                        Ops.multiplyInPlace(forget, at, x, at, dim);
+                        if (out != x) Convert.copyF32(x, at, out, at, dim);
+                        Ops.saxpyInPlace(out, at, forget, at, dim, -1f);
+                        Ops.addInPlace(out, at, gain, at, dim);
+                    });
+        } finally {
+            Reference.reachabilityFence(state.controlGate);
+        }
         return out;
     }
 
@@ -556,24 +584,34 @@ public final class Inkling2
         Convolutions.causalDepthwise1d(in, weight, out, past + rows, channels, length);
         if (taps != null) {
             int heads = channels / headSize;
-            Parallel.forLoop(
-                    rows,
-                    row -> {
-                        for (int head = 0; head < heads; head++)
-                            for (int lag = 0; lag < length; lag++)
-                                Ops.saxpyInPlace(
-                                        out,
-                                        lead + (long) row * channels + (long) head * headSize,
-                                        in,
-                                        lead
-                                                + (long) (row - lag) * channels
-                                                + (long) head * headSize,
-                                        headSize,
-                                        Views.getFloat(
-                                                taps,
-                                                ((long) row * heads + head) * length + lag,
-                                                "taps"));
-                    });
+            Raw tapsRaw = Raw.f32(taps, "taps");
+            try {
+                Parallel.forLoop(
+                        rows,
+                        row -> {
+                            for (int head = 0; head < heads; head++) {
+                                long tapBase =
+                                        tapsRaw.vbase()
+                                                + ((long) row * heads + head)
+                                                        * length
+                                                        * Float.BYTES;
+                                for (int lag = 0; lag < length; lag++)
+                                    Ops.saxpyInPlace(
+                                            out,
+                                            lead + (long) row * channels + (long) head * headSize,
+                                            in,
+                                            lead
+                                                    + (long) (row - lag) * channels
+                                                    + (long) head * headSize,
+                                            headSize,
+                                            Segments.readFloat(
+                                                    tapsRaw.vseg(),
+                                                    tapBase + (long) lag * Float.BYTES));
+                            }
+                        });
+            } finally {
+                Reference.reachabilityFence(taps);
+            }
         }
         float scale = 1f / (float) Math.sqrt((taps == null ? 1 : 2) * length + 1);
         Parallel.forLoop(
@@ -593,8 +631,10 @@ public final class Inkling2
     private void moe(State state, LayerWeights w, MemoryView<MemorySegment> x, int rows) {
         Configuration c = configuration;
         int experts = c.expertCount, used = c.expertUsedCount, ff = c.expertFeedForwardLength;
+        int routerCount = Math.multiplyExact(rows, experts);
+        int routeCount = Math.multiplyExact(rows, used);
         MatMul.gemm(w.router, x, state.moeRouter, rows);
-        Ops.mapInPlace(state.moeRouter, 0, rows * experts, Activations::sigmoid);
+        Ops.mapInPlace(state.moeRouter, 0, routerCount, Activations::sigmoid);
         Convert.copyF32(state.moeRouter, 0, state.moeSelection, 0, (long) rows * experts);
         Ops.addRowBiasInPlace(state.moeSelection, 0, w.selectionBias, 0, rows, experts);
         Moe.selectTopK(
@@ -607,7 +647,7 @@ public final class Inkling2
                 state.moeRowTopP,
                 state.moeExpertCounts);
         Moe.normalizeTopP(state.moeRowTopP, rows, used);
-        for (int route = 0; route < rows * used; route++)
+        for (int route = 0; route < routeCount; route++)
             state.moeRowTopP[route] *= c.expertWeightsScale;
         Moe.dispatch(
                 state.moeRouting,
@@ -646,6 +686,7 @@ public final class Inkling2
         if (output < 0 || output >= state.outputCount())
             throw new IllegalArgumentException(
                     "output " + output + " outside [0," + state.outputCount() + ")");
+        Views.checkAlive(weights.output, "output");
         Configuration c = configuration;
         int dim = c.embeddingLength, vocabulary = c.vocabularySize;
         int row = state.lastBatchSize() - state.outputCount() + output;
@@ -659,7 +700,8 @@ public final class Inkling2
                 weights.outputQuery,
                 1,
                 state.input,
-                row);
+                row,
+                state.mixScratch[0]);
         Norms.rmsnormGgml(x, at, x, at, weights.outputNorm, dim, c.rmsNormEps);
         // the rows past the vocabulary are padding
         MatMul.mm(
@@ -820,6 +862,7 @@ public final class Inkling2
         final FlashAttention.DecodeScratch decodeScratch;
         final int[] moeExpertCounts, moeRowTopE;
         final float[] moeRowTopP;
+        final float[][] mixScratch;
         final Moe.Routing moeRouting;
         int blockCount;
 
@@ -862,8 +905,9 @@ public final class Inkling2
                             rows,
                             heads * Math.max(c.slidingWindow, c.relativeExtent));
             taps = Views.allocateF32(memoryArena(), rows, c.numberOfKeyValueHeads * c.convLength);
-            convIn = Views.allocateF32(memoryArena(), past + rows, dim);
-            convOut = Views.allocateF32(memoryArena(), past + rows, dim);
+            int convWidth = Math.max(dim, kvDim);
+            convIn = Views.allocateF32(memoryArena(), past + rows, convWidth);
+            convOut = Views.allocateF32(memoryArena(), past + rows, convWidth);
             controlIn = Views.allocateF32(memoryArena(), rows, 2 * dim);
             controlGate = Views.allocateF32(memoryArena(), rows, c.gateRank);
             moeRouter = Views.allocateF32(memoryArena(), rows, c.expertCount);
@@ -875,6 +919,7 @@ public final class Inkling2
             moeExpertCounts = new int[c.expertCount];
             moeRowTopE = new int[rows * c.expertUsedCount];
             moeRowTopP = new float[rows * c.expertUsedCount];
+            mixScratch = new float[Parallel.threads()][Math.max(block.length, bank.length) + 1];
             moeRouting =
                     new Moe.Routing(moeRowTopE, moeRowTopP, moeExpertCounts, c.expertUsedCount);
             keyCache = views(c.slots());
@@ -888,6 +933,7 @@ public final class Inkling2
                 // the last inputs of the K, V, attention and feed-forward convolutions
                 conv[slot] = Views.allocateF32(memoryArena(), past, 2 * kvDim + 2 * dim);
             }
+            clearHistory();
         }
 
         private MemoryView<MemorySegment>[] rowsOf(int count, int rows, int width) {
@@ -963,15 +1009,18 @@ public final class Inkling2
         String a = ARCHITECTURE + ".";
         int layers = gguf.getValue(int.class, a + "block_count");
         int dim = gguf.getValue(int.class, a + "embedding_length");
-        int heads = uniform(gguf, a + "attention.head_count");
+        require(layers > 0 && dim > 0, "invalid core dimensions");
+        int heads = uniform(gguf, a + "attention.head_count", layers);
+        require(heads > 0, "invalid core dimensions");
         int headSize = gguf.getValueOrDefault(int.class, a + "attention.key_length", dim / heads);
         boolean[] swa = gguf.getValue(boolean[].class, a + "attention.sliding_window_pattern");
+        require(swa != null && swa.length == layers, "invalid core dimensions");
         Configuration c =
                 new Configuration(
                         dim,
                         layers,
                         heads,
-                        uniform(gguf, a + "attention.head_count_kv"),
+                        uniform(gguf, a + "attention.head_count_kv", layers),
                         headSize,
                         vocabularySize,
                         gguf.getValue(int.class, a + "vocab_size"),
@@ -979,7 +1028,7 @@ public final class Inkling2
                         gguf.getValue(float.class, a + "attention.layer_norm_rms_epsilon"),
                         gguf.getValue(int.class, a + "expert_count"),
                         gguf.getValue(int.class, a + "expert_used_count"),
-                        uniform(gguf, a + "expert_feed_forward_length"),
+                        uniform(gguf, a + "expert_feed_forward_length", layers),
                         gguf.getValueOrDefault(float.class, a + "expert_weights_scale", 1f),
                         gguf.getValue(float.class, a + "activation.situ_beta"),
                         gguf.getValue(float.class, a + "activation.situ_linear_beta"),
@@ -999,14 +1048,10 @@ public final class Inkling2
                         gguf.getValue(int.class, a + "loop.count"),
                         gguf.getValue(int.class, a + "loop.gate_rank"));
         require(
-                dim > 0
-                        && layers > 0
-                        && heads > 0
-                        && c.numberOfKeyValueHeads > 0
+                c.numberOfKeyValueHeads > 0
                         && heads % c.numberOfKeyValueHeads == 0
                         && headSize > 0
-                        && c.maxContextLength > 0
-                        && swa.length == layers,
+                        && c.maxContextLength > 0,
                 "invalid core dimensions");
         require(
                 gguf.getValueOrDefault(int.class, a + "attention.value_length", headSize)
@@ -1033,6 +1078,10 @@ public final class Inkling2
                 Float.isFinite(c.logScaleAlpha) && c.logScaleAlpha >= 0f,
                 "invalid logarithmic position scale");
         require(
+                Float.isFinite(c.logitSoftcap) && c.logitSoftcap >= 0f,
+                "invalid final logit softcap");
+        require(Float.isFinite(c.expertWeightsScale), "invalid expert weights scale");
+        require(
                 c.expertCount > 0
                         && c.expertUsedCount > 0
                         && c.expertUsedCount <= c.expertCount
@@ -1048,13 +1097,27 @@ public final class Inkling2
                         && c.loopStart % c.blockSize == 0
                         && c.loopEnd % c.blockSize == 0,
                 "invalid loop [" + c.loopStart + ", " + c.loopEnd + ") x " + c.loopCount);
+        // Verify derived dimensions do not overflow int arithmetic.
+        try {
+            int queryDim = Math.multiplyExact(heads, headSize);
+            int kvDim = Math.multiplyExact(c.numberOfKeyValueHeads, headSize);
+            Math.multiplyExact(heads, c.relativeLength);
+            Math.multiplyExact(heads, Math.max(c.slidingWindow, c.relativeExtent));
+            Math.addExact(Math.multiplyExact(2, kvDim), Math.multiplyExact(2, dim));
+            Math.multiplyExact(2, c.expertFeedForwardLength);
+            Math.addExact(layers, Math.multiplyExact(c.loopCount - 1, c.loopEnd - c.loopStart));
+            require(queryDim > 0 && kvDim > 0, "invalid derived dimensions");
+        } catch (ArithmeticException overflow) {
+            throw new IllegalArgumentException("Inkling 2: dimension overflow", overflow);
+        }
         return c;
     }
 
     /** A per-layer metadata array whose layers all agree, or the scalar it may be instead. */
-    private static int uniform(GGUF gguf, String key) {
+    private static int uniform(GGUF gguf, String key, int layers) {
         Object value = gguf.getValue(Object.class, key);
         if (!(value instanceof int[] perLayer)) return ((Number) value).intValue();
+        require(perLayer.length == layers, key + " length must equal block_count (" + layers + ")");
         for (int layer : perLayer)
             require(layer == perLayer[0], key + " must be the same for every layer");
         return perLayer[0];
