@@ -21,7 +21,7 @@ final class VectorMamba2 {
 
     private VectorMamba2() {}
 
-    /** The two {@code -Djinfer.mamba2.*} switches, for the selection tests. */
+    /** The two {@code -Djinfer.vector.mamba2*} switches, for the selection tests. */
     static boolean scanEnabled() {
         return SCAN_ENABLED;
     }
@@ -153,11 +153,26 @@ final class VectorMamba2 {
                                     sum0.add(sum1)
                                             .add(sum2.add(sum3))
                                             .reduceLanes(VectorOperators.ADD);
-                            float gate = Activations.silu(get(zv, (long) row * inner + index));
                             writeFloat(
-                                    out.vseg(),
-                                    out.vbase() + rowBase + scalarByte,
-                                    (sum + x * dh) * gate);
+                                    out.vseg(), out.vbase() + rowBase + scalarByte, sum + x * dh);
+                        }
+                        // Vectorized SiLU gate across this head's contiguous lanes while hot in L1
+                        long headByte = (long) head * headDim * Float.BYTES;
+                        long outHead = out.vbase() + rowBase + headByte;
+                        long zHead = zv.vbase() + rowBase + headByte;
+                        int bound = F_SPECIES.loopBound(headDim);
+                        int lane = 0;
+                        for (; lane < bound; lane += lanes) {
+                            long lb = (long) lane * Float.BYTES;
+                            FloatVector gv = load(zv, zHead + lb);
+                            FloatVector uv = load(out, outHead + lb);
+                            store(Ops.siluVec(gv).mul(uv), out, outHead + lb);
+                        }
+                        for (; lane < headDim; lane++) {
+                            long lb = (long) lane * Float.BYTES;
+                            float uv = readFloat(out.vseg(), outHead + lb);
+                            float gate = Activations.silu(readFloat(zv.vseg(), zHead + lb));
+                            writeFloat(out.vseg(), outHead + lb, uv * gate);
                         }
                     }
                 });

@@ -84,4 +84,33 @@ final class MediaFingerprintTest {
                     "different decoder positions, different fingerprints");
         }
     }
+
+    @Test
+    void bidirectionalFlagAndContentKeyCountAffectFingerprints() {
+        ContentKey key = new ContentKey("media:flag");
+        try (Arena arena = Arena.ofConfined()) {
+            MemoryView<MemorySegment> rows2 =
+                    Views.allocateF32(MemoryAllocators.ofArena(arena), 2, 4);
+            MemoryView<MemorySegment> rows1 =
+                    Views.allocateF32(MemoryAllocators.ofArena(arena), 1, 4);
+            long[] bidirKeyless =
+                    CachedSession.fingerprints(List.of(Batch.embeddings(rows2, 2, true)));
+            long[] causalKeyless =
+                    CachedSession.fingerprints(List.of(Batch.embeddings(rows2, 2, false)));
+            assertFalse(Arrays.equals(bidirKeyless, causalKeyless));
+
+            long[] bidirKeyed =
+                    CachedSession.fingerprints(
+                            List.of(Batch.embeddings(rows2, 2, true, key, null)));
+            long[] causalKeyed =
+                    CachedSession.fingerprints(
+                            List.of(Batch.embeddings(rows2, 2, false, key, null)));
+            assertFalse(Arrays.equals(bidirKeyed, causalKeyed));
+
+            long[] oneRow =
+                    CachedSession.fingerprints(
+                            List.of(Batch.embeddings(rows1, 1, true, key, null)));
+            assertFalse(bidirKeyed[0] == oneRow[0], "count must distinguish content-keyed digests");
+        }
+    }
 }

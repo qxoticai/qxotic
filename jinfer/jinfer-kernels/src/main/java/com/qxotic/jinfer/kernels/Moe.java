@@ -105,7 +105,7 @@ public final class Moe {
                         first = value;
                     } else if (value > second) second = value;
                 }
-                groupScores[group] = first + second;
+                groupScores[group] = perGroup == 1 ? first : first + second;
             }
             for (int k = 0; k < groupsUsed; k++) {
                 int best = -1;
@@ -135,11 +135,11 @@ public final class Moe {
                 }
                 if (best < 0) best = firstUnpicked(rowTopE, rowBase, k, experts);
                 rowTopE[rowBase + k] = best;
+                rowTopP[rowBase + k] = readFloat(w.vseg(), w.vbase() + (base + best) * Float.BYTES);
                 writeFloat(
                         sel.vseg(),
                         sel.vbase() + (base + best) * Float.BYTES,
                         Float.NEGATIVE_INFINITY);
-                rowTopP[rowBase + k] = readFloat(w.vseg(), w.vbase() + (base + best) * Float.BYTES);
                 counts[best]++;
             }
         }

@@ -34,6 +34,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.IntVector;
@@ -243,11 +244,11 @@ public final class MatMul {
         int k = Math.toIntExact(w.shape().flatAt(1) * w.dataType().elementsPerBlock());
         checkShapedOperand(a, k, n, "a");
         checkShapedOperand(c, m, n, "c");
-        checkNotAliased(a, c);
         // stride()[0] is the row width (not shape()[1]): it carries the packed-output width, and
         // for the common dense case it is exactly k / m respectively.
         int aStride = (int) a.stride().flatAt(0);
         int cStride = (int) c.stride().flatAt(0);
+        checkNotAliased(a, aStride, k, c, cStride, m, n);
         mm(w, 0, k, a, 0, aStride, c, 0, cStride, m, n, k);
     }
 
@@ -269,15 +270,22 @@ public final class MatMul {
                     name + ": inner width " + v.shape().flatAt(1) + " < required " + inner);
     }
 
-    /**
-     * A/C must not be the same region; in-place matmul is not expressible in the shaped contract.
-     */
-    private static void checkNotAliased(MemoryView<MemorySegment> a, MemoryView<MemorySegment> c) {
-        if (sameRegion(a, 0, c, 0))
-            throw new IllegalArgumentException("gemm: a and c must not alias the same region");
+    /** A/C must not overlap; in-place matmul is not expressible in the shaped contract. */
+    private static void checkNotAliased(
+            MemoryView<MemorySegment> a,
+            int aStride,
+            int k,
+            MemoryView<MemorySegment> c,
+            int cStride,
+            int m,
+            int n) {
+        long aBytes = ((long) (n - 1) * aStride + k) * Float.BYTES;
+        long cBytes = ((long) (n - 1) * cStride + m) * Float.BYTES;
+        if (overlaps(a, 0, aBytes, c, 0, cBytes))
+            throw new IllegalArgumentException("gemm: a and c must not alias or overlap");
     }
 
-    /** Aliasing by resolved address, so two views or two Memory objects over one region agree. */
+    /** Exact-start aliasing by resolved address (the in-place contract of {@link #mm}). */
     private static boolean sameRegion(
             MemoryView<MemorySegment> a, long aOff, MemoryView<MemorySegment> c, long cOff) {
         MemorySegment as = a.memory().base(), cs = c.memory().base();
@@ -286,6 +294,29 @@ public final class MatMul {
                     == cs.address() + c.byteOffset() + cOff * 4L;
         }
         return as == cs && a.byteOffset() + aOff * 4L == c.byteOffset() + cOff * 4L;
+    }
+
+    /** Byte-range overlap by resolved address, catching partial overlap as well as exact alias. */
+    private static boolean overlaps(
+            MemoryView<MemorySegment> a,
+            long aOff,
+            long aBytes,
+            MemoryView<MemorySegment> c,
+            long cOff,
+            long cBytes) {
+        if (aBytes <= 0 || cBytes <= 0) return false;
+        MemorySegment as = a.memory().base(), cs = c.memory().base();
+        long aStart, cStart;
+        if (as.isNative() && cs.isNative()) {
+            aStart = as.address() + a.byteOffset() + aOff * Float.BYTES;
+            cStart = cs.address() + c.byteOffset() + cOff * Float.BYTES;
+        } else if (as == cs) {
+            aStart = a.byteOffset() + aOff * Float.BYTES;
+            cStart = c.byteOffset() + cOff * Float.BYTES;
+        } else {
+            return false;
+        }
+        return aStart < cStart + cBytes && cStart < aStart + aBytes;
     }
 
     public static void mm(
@@ -308,6 +339,13 @@ public final class MatMul {
         Raw av = Raw.f32(a, "a");
         Raw cv = Raw.f32(c, "c");
         boolean inPlace = sameRegion(a, aOff, c, cOff);
+        if (!inPlace && n > 0 && m > 0 && k > 0) {
+            long aBytes = ((long) (n - 1) * aStride + k) * Float.BYTES;
+            long cBytes = ((long) (n - 1) * cStride + m) * Float.BYTES;
+            if (overlaps(a, aOff, aBytes, c, cOff, cBytes)) {
+                throw new IllegalArgumentException("mm: a and c partially overlap");
+            }
+        }
         DataType dt = w.dataType();
         Views.requireContiguous(w, "w");
         MemorySegment ws = w.memory().base();
@@ -424,9 +462,18 @@ public final class MatMul {
         try {
             if (dt.elementsPerBlock() > 1) {
                 Raw wv = Raw.of(w, dt, "w");
-                // block-quantized weights: element offsets fold to block bytes (rows are k long and
-                // k % epb == 0 for quant weights, so wOff/wStride are block-aligned)
+                // block-quantized weights: element offsets fold to block bytes
                 long epb = dt.elementsPerBlock();
+                if (wOff % epb != 0 || wStride % epb != 0) {
+                    throw new IllegalArgumentException(
+                            dt.name()
+                                    + ": wOff ("
+                                    + wOff
+                                    + ") and wStride ("
+                                    + wStride
+                                    + ") must be multiples of "
+                                    + epb);
+                }
                 run(
                         wv.vseg(),
                         wv.vbase() + wOff / epb * dt.byteSize(),
@@ -566,7 +613,7 @@ public final class MatMul {
         if (weightType == DataType.Q4_0) return dotQ4_0(w, wByte, x, xByte, k);
         if (weightType == DataType.Q4_1) return dotQ4_1(w, wByte, x, xByte, k);
         if (weightType == DataType.Q5_0) return dotQ5_0(w, wByte, x, xByte, k);
-        if (weightType == DataType.Q5_1) return dotQ5_1(w, wByte, x, xByte, k);
+        if (weightType == DataType.Q5_1) return dotQ5_1(w, wByte, x, xByte, k, slot);
         if (weightType == DataType.Q4_K) return dotQ4K(w, wByte, x, xByte, k);
         if (weightType == DataType.Q5_K) return dotQ5K(w, wByte, x, xByte, k);
         if (weightType == DataType.Q6_K) return dotQ6K(w, wByte, x, xByte, k);
@@ -1072,15 +1119,23 @@ public final class MatMul {
         return d * sc * q6;
     }
 
+    private static final float[] UE4M3_TABLE = new float[128];
+
+    static {
+        for (int i = 1; i < 0x7F; i++) {
+            int e = (i >>> 3) & 0xF, m = i & 0x7;
+            // the codes are twice the E2M1 values: the scale carries the half, as ggml's does
+            UE4M3_TABLE[i] =
+                    0.5f
+                            * (e != 0
+                                    ? (1f + m / 8f) * (float) Math.scalb(1.0, e - 7)
+                                    : m * (float) Math.scalb(1.0, -9));
+        }
+    }
+
     /** UE4M3 (unsigned FP8 E4M3) -> float; matches ggml_ue4m3_to_fp32 (bit 7 ignored). */
     static float ue4m3ToFp32(int x) {
-        if (x == 0 || x == 0x7F) return 0f;
-        int e = (x >>> 3) & 0xF, m = x & 0x7;
-        // the codes are twice the E2M1 values: the scale carries the half, as ggml's does
-        return 0.5f
-                * (e != 0
-                        ? (1f + m / 8f) * (float) Math.scalb(1.0, e - 7)
-                        : m * (float) Math.scalb(1.0, -9));
+        return UE4M3_TABLE[x & 0x7F];
     }
 
     static float getNvfp4(MemorySegment w, long wByte, long i) {
@@ -1453,11 +1508,14 @@ public final class MatMul {
     // Q5_1·F32 dot - Q5_1FloatTensor.vectorDot (decode one block to a scratch, then F32 fma).
     // ------------------------------------------------------------------
 
-    private static float dotQ5_1(MemorySegment w, long wByte, MemorySegment x, long xByte, int k) {
+    private static final float[][] Q5_1_SCRATCH = new float[Parallel.threads()][Q4_BLOCK];
+
+    private static float dotQ5_1(
+            MemorySegment w, long wByte, MemorySegment x, long xByte, int k, int slot) {
         if (!USE_VECTOR_API) return scalarDotLegacy(w, wByte, x, xByte, k, DataType.Q5_1);
         float result = 0f;
         int upperBound = k / Q4_BLOCK * Q4_BLOCK;
-        float[] decoded = new float[Q4_BLOCK];
+        float[] decoded = Q5_1_SCRATCH[slot];
         int vecUpper = F_SPECIES.loopBound(Q4_BLOCK);
         long bo = wByte;
         int j = 0;
@@ -1878,11 +1936,9 @@ public final class MatMul {
     // xor-negate analogue); sums accumulate unscaled and fold in the block scale once via fma.
     // ------------------------------------------------------------------
 
-    private static final IntVector LANE_IOTA =
-            USE_VECTOR_API ? IntVector.zero(I_SPECIES).addIndex(1) : null;
-
     private static float dotQ1_0(MemorySegment w, long wByte, MemorySegment x, long xByte, int k) {
         if (!USE_VECTOR_API) return scalarDotLegacy(w, wByte, x, xByte, k, DataType.Q1_0);
+        final IntVector laneIota = IntVector.zero(I_SPECIES).addIndex(1);
         final int lanes = F_SPECIES.length();
         int upperBound = k / Q1_0_BLOCK * Q1_0_BLOCK;
         FloatVector acc0 = FloatVector.zero(F_SPECIES);
@@ -1899,14 +1955,14 @@ public final class MatMul {
                 int g1 = g + lanes;
                 IntVector sign0 =
                         IntVector.broadcast(I_SPECIES, (int) (g < 64 ? lo >>> g : hi >>> (g - 64)))
-                                .lanewise(VectorOperators.LSHR, LANE_IOTA)
+                                .lanewise(VectorOperators.LSHR, laneIota)
                                 .not()
                                 .and(1)
                                 .lanewise(VectorOperators.LSHL, 31);
                 IntVector sign1 =
                         IntVector.broadcast(
                                         I_SPECIES, (int) (g1 < 64 ? lo >>> g1 : hi >>> (g1 - 64)))
-                                .lanewise(VectorOperators.LSHR, LANE_IOTA)
+                                .lanewise(VectorOperators.LSHR, laneIota)
                                 .not()
                                 .and(1)
                                 .lanewise(VectorOperators.LSHL, 31);
@@ -1938,13 +1994,11 @@ public final class MatMul {
     // become (code - 1) floats; sums accumulate unscaled and fold in the block scale once via fma.
     // ------------------------------------------------------------------
 
-    private static final IntVector LANE_SHIFT2 =
-            USE_VECTOR_API ? IntVector.zero(I_SPECIES).addIndex(2) : null;
-
     private static float dotQ2(
             MemorySegment w, long wByte, MemorySegment x, long xByte, int k, int qk) {
         DataType dt = qk == 64 ? DataType.Q2_0 : DataType.PQ2_0;
         if (!USE_VECTOR_API) return scalarDotLegacy(w, wByte, x, xByte, k, dt);
+        final IntVector laneShift2 = IntVector.zero(I_SPECIES).addIndex(2);
         final int lanes = F_SPECIES.length(), bytes = 2 + qk / 4;
         int upperBound = k / qk * qk;
         FloatVector acc = FloatVector.zero(F_SPECIES);
@@ -1960,7 +2014,7 @@ public final class MatMul {
                                                 (int)
                                                         (readLong(w, b0 + 2 + g / 32 * 8)
                                                                 >>> (2 * g % 64)))
-                                        .lanewise(VectorOperators.LSHR, LANE_SHIFT2)
+                                        .lanewise(VectorOperators.LSHR, laneShift2)
                                         .and(3)
                                         .sub(1)
                                         .convert(VectorOperators.I2F, 0);
@@ -1988,7 +2042,9 @@ public final class MatMul {
         final int lanes = F_SPECIES.length();
         FloatVector acc = FloatVector.zero(F_SPECIES);
         float tail = 0f;
-        for (int i = 0; i < k; i += PTQ1_0_BLOCK) {
+        int upperBound = k - (k % PTQ1_0_BLOCK);
+        int i = 0;
+        for (; i < upperBound; i += PTQ1_0_BLOCK) {
             long bo = wByte + (long) i / PTQ1_0_BLOCK * PTQ1_0_BYTES, xb = xByte + 4L * i;
             ByteVector lo =
                     ByteVector.fromMemorySegment(
@@ -2012,6 +2068,16 @@ public final class MatMul {
             }
             acc = sum.fma(FloatVector.broadcast(F_SPECIES, d), acc);
             tail += qh * d;
+        }
+        if (i < k) {
+            tail +=
+                    scalarDotLegacy(
+                            w,
+                            wByte + (long) i / PTQ1_0_BLOCK * PTQ1_0_BYTES,
+                            x,
+                            xByte + 4L * i,
+                            k - i,
+                            DataType.PTQ1_0);
         }
         return acc.reduceLanes(VectorOperators.ADD) + tail;
     }
@@ -2160,15 +2226,32 @@ public final class MatMul {
      * equal to one seen before (same address and size) but from a new arena is offered again. Weak
      * both ways, so a state's buffers and arena are never kept alive from here.
      */
+    private record ShareSlot(
+            long address, long byteSize, WeakReference<MemorySegment.Scope> scope) {}
+
+    private static final int SHARE_CACHE_MASK = 63;
+    private static final AtomicReferenceArray<ShareSlot> SHARE_CACHE =
+            new AtomicReferenceArray<>(SHARE_CACHE_MASK + 1);
+
     private static final Map<MemorySegment, WeakReference<MemorySegment.Scope>> OFFERED =
             Collections.synchronizedMap(new WeakHashMap<>());
 
     /** An activation or result buffer on its first matmul; a decline is remembered too. */
     private static void shareOnce(MemorySegment buffer) {
+        long addr = buffer.address();
+        long size = buffer.byteSize();
+        MemorySegment.Scope scope = buffer.scope();
+        int idx = Long.hashCode(addr ^ (size * 31)) & SHARE_CACHE_MASK;
+        ShareSlot hit = SHARE_CACHE.get(idx);
+        if (hit != null && hit.address == addr && hit.byteSize == size && hit.scope.get() == scope)
+            return;
         WeakReference<MemorySegment.Scope> seen = OFFERED.get(buffer);
-        if (seen != null && seen.get() == buffer.scope()) return;
-        NATIVE.jam.share(buffer, false);
-        OFFERED.put(buffer, new WeakReference<>(buffer.scope()));
+        if (seen == null || seen.get() != scope) {
+            NATIVE.jam.share(buffer, false);
+            seen = new WeakReference<>(scope);
+            OFFERED.put(buffer, seen);
+        }
+        SHARE_CACHE.set(idx, new ShareSlot(addr, size, seen));
     }
 
     /** {@link JamPack}'s policy+size query: 0 without a native backend (nothing packs). */

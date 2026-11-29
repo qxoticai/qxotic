@@ -1,5 +1,6 @@
 package com.qxotic.jinfer;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -10,7 +11,6 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -28,30 +28,35 @@ import org.junit.jupiter.api.Test;
  */
 final class StateArenaDisciplineTest {
 
-    private static final Pattern STATE_CLASS =
-            Pattern.compile("\\bclass\\s+(\\w*State)\\b[^{]*\\{");
+    private static final Pattern CLASS_DECL = Pattern.compile("\\bclass\\s+(\\w+)\\b([^{]*)\\{");
+    private static final Pattern EXTENDS_STATE =
+            Pattern.compile("\\bextends\\s+(?:ContextState|RuntimeState)\\b");
     private static final Pattern CREATES_ARENA =
-            Pattern.compile("Arena\\s*\\.\\s*(of\\w+|global)\\s*\\(");
+            Pattern.compile(
+                    "(?:Arena\\s*\\.\\s*(?:of\\w+|global)|Arenas\\s*\\.\\s*new\\w+)\\s*\\(");
 
     @Test
     void noStateCreatesItsOwnArena() throws IOException {
         List<Path> sources = mainSources();
-        Assumptions.assumeFalse(sources.isEmpty(), "sources not found above the working directory");
+        assertFalse(sources.isEmpty(), "sources not found above the working directory");
 
         List<String> offenders = new ArrayList<>();
         int scanned = 0;
         for (Path source : sources) {
-            String text = Files.readString(source);
-            Matcher declaration = STATE_CLASS.matcher(text);
+            String code = stripCommentsAndLiterals(Files.readString(source));
+            Matcher declaration = CLASS_DECL.matcher(code);
             while (declaration.find()) {
+                String name = declaration.group(1);
+                String header = stripTypeParameters(declaration.group(2));
+                if (!name.endsWith("State") && !EXTENDS_STATE.matcher(header).find()) continue;
                 scanned++;
-                String body = classBody(text, declaration.end() - 1);
+                String body = classBody(code, declaration.end() - 1);
                 Matcher creation = CREATES_ARENA.matcher(body);
                 if (creation.find()) {
                     offenders.add(
                             source.getFileName()
                                     + " -> class "
-                                    + declaration.group(1)
+                                    + name
                                     + " creates "
                                     + creation.group());
                 }
@@ -63,6 +68,94 @@ final class StateArenaDisciplineTest {
                 "a State must allocate only from the arena it was given, so that close() frees"
                         + " everything it allocated:\n  "
                         + String.join("\n  ", offenders));
+    }
+
+    /**
+     * Removes generic type parameters {@code <...>} so bounds like {@code <S extends ContextState>}
+     * do not look like a superclass clause.
+     */
+    private static String stripTypeParameters(String header) {
+        StringBuilder out = new StringBuilder(header.length());
+        int depth = 0;
+        for (int i = 0; i < header.length(); i++) {
+            char c = header.charAt(i);
+            if (c == '<') depth++;
+            else if (c == '>' && depth > 0) depth--;
+            else if (depth == 0) out.append(c);
+        }
+        return out.toString();
+    }
+
+    /**
+     * Replaces comments, strings, text blocks and char literals with spaces so braces and calls
+     * match code only.
+     */
+    private static String stripCommentsAndLiterals(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        int n = text.length();
+        for (int i = 0; i < n; ) {
+            char c = text.charAt(i);
+            char next = i + 1 < n ? text.charAt(i + 1) : 0;
+            if (c == '/' && next == '/') {
+                while (i < n && text.charAt(i) != '\n') {
+                    out.append(' ');
+                    i++;
+                }
+            } else if (c == '/' && next == '*') {
+                out.append("  ");
+                i += 2;
+                while (i < n
+                        && !(text.charAt(i) == '*' && i + 1 < n && text.charAt(i + 1) == '/')) {
+                    out.append(text.charAt(i) == '\n' ? '\n' : ' ');
+                    i++;
+                }
+                if (i + 1 < n) {
+                    out.append("  ");
+                    i += 2;
+                }
+            } else if (c == '"'
+                    && i + 2 < n
+                    && text.charAt(i + 1) == '"'
+                    && text.charAt(i + 2) == '"') {
+                out.append("   ");
+                i += 3;
+                while (i < n) {
+                    if (text.charAt(i) == '\\' && i + 1 < n) {
+                        out.append("  ");
+                        i += 2;
+                    } else if (text.charAt(i) == '"'
+                            && i + 2 < n
+                            && text.charAt(i + 1) == '"'
+                            && text.charAt(i + 2) == '"') {
+                        out.append("   ");
+                        i += 3;
+                        break;
+                    } else {
+                        out.append(text.charAt(i) == '\n' ? '\n' : ' ');
+                        i++;
+                    }
+                }
+            } else if (c == '"' || c == '\'') {
+                char quote = c;
+                out.append(' ');
+                i++;
+                while (i < n) {
+                    char ch = text.charAt(i);
+                    out.append(ch == '\n' ? '\n' : ' ');
+                    i++;
+                    if (ch == '\\' && i < n) {
+                        out.append(' ');
+                        i++;
+                    } else if (ch == quote) {
+                        break;
+                    }
+                }
+            } else {
+                out.append(c);
+                i++;
+            }
+        }
+        return out.toString();
     }
 
     /** The source text between the brace at {@code open} and its match. */

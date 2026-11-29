@@ -283,7 +283,8 @@ public final class CachedSession<S extends ContextState> {
             if (!(b.input() instanceof Batch.Input.Tokens t)) {
                 throw new IllegalStateException("cache hit inside a non-token batch");
             }
-            out.add(Batch.prefill(Arrays.copyOfRange(t.ids(), skip, n)));
+            int[] sliced = Arrays.copyOfRange(t.ids(), skip, n);
+            out.add(b.outputs() == Batch.Outputs.ALL ? Batch.score(sliced) : Batch.prefill(sliced));
             skip = 0;
         }
         return out;
@@ -313,6 +314,7 @@ public final class CachedSession<S extends ContextState> {
             sha.update(base.asSlice(start + off, n).asByteBuffer());
             off += n;
         }
+        updateInt(sha, e.bidirectional() ? 1 : 0);
         updatePositions(sha, e.positions());
         return Sha256.digestLongs(sha);
     }
@@ -320,6 +322,8 @@ public final class CachedSession<S extends ContextState> {
     private static long[] contentDigest(Batch.Input.Embeddings e, ContentKey key) {
         MessageDigest sha = Sha256.sha256();
         sha.update(key.value().getBytes(UTF_8));
+        updateInt(sha, e.count());
+        updateInt(sha, e.bidirectional() ? 1 : 0);
         updatePositions(sha, e.positions());
         return Sha256.digestLongs(sha);
     }

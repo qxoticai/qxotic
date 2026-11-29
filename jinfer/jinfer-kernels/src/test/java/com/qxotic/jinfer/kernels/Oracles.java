@@ -93,8 +93,9 @@ final class Oracles {
         for (long b = 0; b < elements / type.getElementsPerBlock(); b++) {
             long bo = b * bs;
             switch (type) {
-                case Q4_0, Q5_0, Q1_0, Q2_0, PQ2_0 ->
+                case Q4_0, Q5_0, Q8_0, Q1_0, Q2_0, PQ2_0 ->
                         seg.set(ValueLayout.JAVA_SHORT_UNALIGNED, bo, d);
+                case MXFP4 -> seg.set(ValueLayout.JAVA_BYTE, bo, (byte) 127);
                 case Q4_1, Q5_1, Q4_K, Q5_K -> {
                     seg.set(ValueLayout.JAVA_SHORT_UNALIGNED, bo, d);
                     seg.set(ValueLayout.JAVA_SHORT_UNALIGNED, bo + 2, dmin);

@@ -53,7 +53,8 @@ public final class BlockTreeEvictionTest {
             long[] fp = new long[64];
             for (int i = 0; i < 64; i++) {
                 fp[i] = round * 1000L + i;
-                if (i < 8) fp[i] = i; // shared prefix across rounds (dedup)
+                if (i < 3)
+                    fp[i] = i; // shared prefix shorter than the 6-block budget so branches evict
                 s.resumeAt(i + 1);
                 tip = cache.commit(tip, fp, i, 1, s);
             }
@@ -61,7 +62,15 @@ public final class BlockTreeEvictionTest {
             FakeState r = new FakeState();
             cache.resume(fp, 64, r);
         }
-        System.out.println(cache.stats());
+        BlockTree.Sample sample = cache.sample();
+        Assertions.assertTrue(
+                sample.bytes() <= sample.budgetBytes(),
+                "bytes " + sample.bytes() + " exceeded budget " + sample.budgetBytes());
+        Assertions.assertTrue(sample.evictions() > 0, "tiny budget must force evictions");
+        Assertions.assertTrue(
+                sample.refusals() > 0, "chains longer than budget detach softly via refusal");
+        Assertions.assertTrue(sample.hits() > 0, "surviving blocks are resumed");
+        Assertions.assertTrue(sample.blocks() > 0, "live blocks remain within budget");
     }
 
     @Test

@@ -88,6 +88,71 @@ class MatMulTest {
         }
     }
 
+    @Test
+    void rejectsPartialOverlapAndUnalignedQuantOffsets() {
+        try (Arena arena = Arena.ofConfined()) {
+            // Partial overlap in gemm: c starts 4 floats into a's [2, 8] region
+            MemorySegment buf = arena.allocate(32 * 4L);
+            var a = Views.wrap(buf.asSlice(0, 16 * 4L), DataType.FP32, Shape.flat(2, 8));
+            var c = Views.wrap(buf.asSlice(4 * 4L, 8 * 4L), DataType.FP32, Shape.flat(2, 4));
+            var w = Views.wrap(arena.allocate(4 * 8 * 4L), DataType.FP32, Shape.flat(4, 8));
+            assertThrows(IllegalArgumentException.class, () -> MatMul.gemm(w, a, c, 2));
+
+            // Unaligned wOff on Q8_0 (epb=32) must throw instead of silently truncating
+            var qw = Oracles.q8(arena, 4, 64, 1);
+            var x = Oracles.f32(arena, 64, 2);
+            var out = Oracles.f32(arena, 4, 3);
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            MatMul.mmFloor(
+                                    Oracles.q8View(qw, 4L * 64),
+                                    1,
+                                    64,
+                                    Raw.f32(Oracles.f32View(x, 64), "a"),
+                                    0,
+                                    64,
+                                    Raw.f32(Oracles.f32View(out, 4), "c"),
+                                    0,
+                                    4,
+                                    1,
+                                    1,
+                                    64,
+                                    DataType.Q8_0,
+                                    false));
+        }
+    }
+
+    @Test
+    void ptq1_0DotHandlesNonMultipleOf128TailWithoutOob() {
+        // 1 full block (128 elems) + 2 tail elems from a second block (total 2 blocks = 56 bytes)
+        int k = 130;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment wSeg = arena.allocate(2L * 28, 64); // zeroed blocks -> scale d = 0
+            MemorySegment xSeg = arena.allocate((long) k * 4L, 64);
+            MemorySegment cSeg = arena.allocate(4L, 64);
+            var wView = Views.wrap(wSeg, DataType.PTQ1_0, Shape.flat(2));
+            var xView = Views.wrap(xSeg, DataType.FP32, Shape.flat(k));
+            var cView = Views.wrap(cSeg, DataType.FP32, Shape.flat(1));
+            MatMul.mmFloor(
+                    wView,
+                    0,
+                    256,
+                    Raw.f32(xView, "a"),
+                    0,
+                    k,
+                    Raw.f32(cView, "c"),
+                    0,
+                    1,
+                    1,
+                    1,
+                    k,
+                    DataType.PTQ1_0,
+                    false);
+            assertEquals(0f, Views.getFloat(cView, 0, "c"), 0f);
+        }
+    }
+
     /** A matmul from inside a region would order the backend lock after the pool's: refused. */
     @Test
     void refusesACallFromInsideARegion() {
@@ -125,8 +190,8 @@ class MatMulTest {
     void inPlaceMatchesOutOfPlaceOnBothPaths() {
         try (Arena arena = Arena.ofShared()) {
             int[][] shapes = {
-                {64, 64, 1}, {600, 600, 1}, {64, 64, 3}, {600, 600, 3}
-            }; // m=k: aliasable
+                {64, 64, 1}, {608, 608, 1}, {64, 64, 3}, {608, 608, 3}
+            }; // m=k: aliasable, multiple of Q8_0 block size 32
             for (int[] shape : shapes) {
                 int m = shape[0], k = shape[1], n = shape[2];
                 var weights = Oracles.q8(arena, m, k, 11);

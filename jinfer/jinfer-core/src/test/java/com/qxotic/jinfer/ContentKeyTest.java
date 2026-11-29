@@ -31,6 +31,14 @@ class ContentKeyTest {
                 MessageDigest.getInstance("SHA-256")
                         .digest("my-model-v1".getBytes(StandardCharsets.UTF_8)),
                 new ContentKey("my-model-v1").digestBytes());
+        // keys that happen to start with "sha256:" but carry non-hex or wrong length fall back to
+        // hashing the key string rather than throwing or returning a truncated digest
+        for (String key : new String[] {"sha256:not-hex", "sha256:abcd"}) {
+            assertArrayEquals(
+                    MessageDigest.getInstance("SHA-256")
+                            .digest(key.getBytes(StandardCharsets.UTF_8)),
+                    new ContentKey(key).digestBytes());
+        }
     }
 
     @Test

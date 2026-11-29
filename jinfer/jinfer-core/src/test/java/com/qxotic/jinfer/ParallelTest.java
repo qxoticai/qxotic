@@ -1490,7 +1490,9 @@ class ParallelTest {
             long self = sun.getThreadAllocatedBytes(me) - selfBefore, workersAfter = 0;
             for (long id : ids) workersAfter += sun.getThreadAllocatedBytes(id);
             long perRegion = self / (2L * regions);
-            assertTrue(perRegion <= 96, "submitter allocates " + perRegion + " bytes per region");
+            assertTrue(
+                    perRegion <= 160,
+                    "submitter allocates " + perRegion + " bytes per region (one padded Region)");
             assertTrue(
                     workersAfter - workersBefore < 64L * 1024,
                     "workers allocated " + (workersAfter - workersBefore) + " bytes");

@@ -51,4 +51,26 @@ class WorkspaceTest {
             assertEquals(3, workspace.heapAllocations());
         }
     }
+
+    @Test
+    void alternatingSizeAndAlignmentStabilizesAtHighWaterMark() {
+        try (Arena arena = Arena.ofShared()) {
+            var workspace = new Workspace(MemoryAllocators.ofArena(arena));
+            workspace.allocateMemory(128, 8);
+            assertEquals(1, workspace.backingAllocations());
+
+            workspace.rewind();
+            Memory<MemorySegment> upgraded = workspace.allocateMemory(32, 64);
+            assertEquals(128, upgraded.byteSize());
+            assertEquals(2, workspace.backingAllocations());
+
+            for (int i = 0; i < 4; i++) {
+                workspace.rewind();
+                assertSame(upgraded, workspace.allocateMemory(128, 8));
+                workspace.rewind();
+                assertSame(upgraded, workspace.allocateMemory(32, 64));
+            }
+            assertEquals(2, workspace.backingAllocations());
+        }
+    }
 }

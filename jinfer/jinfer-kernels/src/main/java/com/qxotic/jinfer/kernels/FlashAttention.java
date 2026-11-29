@@ -81,7 +81,7 @@ public final class FlashAttention {
         final float[] s = new float[Br * Bc];
         final float[] m = new float[Br];
         final double[] l = new double[Br];
-        final int[] kvOff = new int[Bc];
+        final long[] kvOff = new long[Bc];
         MemorySegment kDec, vDec; // F16-cache block decode scratch, grown to Bc*headSize
         Raw kDecRaw, vDecRaw;
 
@@ -129,18 +129,17 @@ public final class FlashAttention {
      * tiles.
      */
     @NeverInline("a memory-in, memory-out decode: its own Vector API expansion unit in the image")
-    static void decodeF16Run(Src src, int[] kvOff, int count, int headSize, Raw dst) {
+    static void decodeF16Run(Src src, long[] kvOff, int count, int headSize, Raw dst) {
         if (!Segments.USE_VECTOR_API) {
             for (int j = 0; j < count; j++) {
-                int so = kvOff[j];
+                long so = kvOff[j];
                 long dstByte = dst.vbase() + (long) j * headSize * Float.BYTES;
                 for (int d = 0; d < headSize; d++) {
                     writeFloat(
                             dst.vseg(),
                             dst.vbase() + ((long) j * headSize + d) * Float.BYTES,
                             readFloat16(
-                                    src.raw().vseg(),
-                                    src.raw().vbase() + (long) (so + d) * F16_BYTES));
+                                    src.raw().vseg(), src.raw().vbase() + (so + d) * F16_BYTES));
                 }
             }
             return;
@@ -149,7 +148,7 @@ public final class FlashAttention {
         int len = sp.length();
         int bound = sp.loopBound(headSize);
         for (int j = 0; j < count; j++) {
-            int so = kvOff[j];
+            long so = kvOff[j];
             long dstByte = dst.vbase() + (long) j * headSize * Float.BYTES;
             for (int d = 0; d < bound; d += len) {
                 loadF16(src.raw(), so + d)
@@ -162,8 +161,7 @@ public final class FlashAttention {
                 writeFloat(
                         dst.vseg(),
                         dst.vbase() + ((long) j * headSize + d) * Float.BYTES,
-                        readFloat16(
-                                src.raw().vseg(), src.raw().vbase() + (long) (so + d) * F16_BYTES));
+                        readFloat16(src.raw().vseg(), src.raw().vbase() + (so + d) * F16_BYTES));
             }
         }
     }
@@ -340,7 +338,7 @@ public final class FlashAttention {
             "hot Vector API helper: escaping FloatVector boxes per call (see"
                     + " hotspot_compile_commands)")
     static void accumulate(
-            Raw out, int outOffset, Src value, int valueOffset, int headSize, float scale) {
+            Raw out, int outOffset, Src value, long valueOffset, int headSize, float scale) {
         if (Segments.USE_VECTOR_API) {
             FloatVector scaleVector = FloatVector.broadcast(Segments.F_SPECIES, scale);
             int upperBound = Segments.F_SPECIES.loopBound(headSize);
@@ -358,7 +356,7 @@ public final class FlashAttention {
                             FloatVector.fromMemorySegment(
                                     Segments.F_SPECIES,
                                     valueF32.vseg(),
-                                    valueF32.vbase() + (long) (valueOffset + d) * Float.BYTES,
+                                    valueF32.vbase() + (valueOffset + d) * Float.BYTES,
                                     ByteOrder.LITTLE_ENDIAN);
                     v.fma(scaleVector, acc)
                             .intoMemorySegment(out.vseg(), byteOffset, ByteOrder.LITTLE_ENDIAN);
@@ -376,7 +374,7 @@ public final class FlashAttention {
                     FloatVector v =
                             Convert.f16ToF32Vector(
                                     f16Value.vseg(),
-                                    f16Value.vbase() + (long) (valueOffset + d) * F16_BYTES);
+                                    f16Value.vbase() + (valueOffset + d) * F16_BYTES);
                     v.fma(scaleVector, acc)
                             .intoMemorySegment(out.vseg(), byteOffset, ByteOrder.LITTLE_ENDIAN);
                 }
@@ -404,7 +402,7 @@ public final class FlashAttention {
     private static void pvTileF16(
             Raw out,
             Raw value,
-            int[] kvOff,
+            long[] kvOff,
             int runStart,
             int nKeys,
             float[] P,
@@ -472,7 +470,7 @@ public final class FlashAttention {
     private static void pvTileF32(
             Raw out,
             Raw value,
-            int[] kvOff,
+            long[] kvOff,
             int runStart,
             int nKeys,
             float[] P,
@@ -523,11 +521,11 @@ public final class FlashAttention {
     @AlwaysInline(
             "hot Vector API helper: escaping FloatVector boxes per call (see"
                     + " hotspot_compile_commands)")
-    private static FloatVector loadF32(Raw t, int off) {
+    private static FloatVector loadF32(Raw t, long off) {
         return FloatVector.fromMemorySegment(
                 Segments.F_SPECIES,
                 t.vseg(),
-                t.vbase() + (long) off * Float.BYTES,
+                t.vbase() + off * Float.BYTES,
                 ByteOrder.LITTLE_ENDIAN);
     }
 
@@ -535,8 +533,8 @@ public final class FlashAttention {
     @AlwaysInline(
             "hot Vector API helper: escaping FloatVector boxes per call (see"
                     + " hotspot_compile_commands)")
-    private static FloatVector loadF16(Raw t, int off) {
-        return Convert.f16ToF32Vector(t.vseg(), t.vbase() + (long) off * F16_BYTES);
+    private static FloatVector loadF16(Raw t, long off) {
+        return Convert.f16ToF32Vector(t.vseg(), t.vbase() + off * F16_BYTES);
     }
 
     /**
@@ -554,7 +552,7 @@ public final class FlashAttention {
             int qb0,
             int qStride,
             Raw key,
-            int[] kvOff,
+            long[] kvOff,
             int runStart,
             int nKeys,
             float scale,
@@ -579,7 +577,7 @@ public final class FlashAttention {
                 q32 = loadF32(q, qb3 + 32),
                 q33 = loadF32(q, qb3 + 48);
         for (int k = 0; k < nKeys; k++) {
-            int ko = kvOff[runStart + k];
+            long ko = kvOff[runStart + k];
             FloatVector k0 = loadF32(key, ko),
                     k1 = loadF32(key, ko + 16),
                     k2 = loadF32(key, ko + 32),
@@ -623,7 +621,7 @@ public final class FlashAttention {
             Raw q,
             int qOffset,
             Raw key,
-            int[] kvOff,
+            long[] kvOff,
             int runStart,
             int nKeys,
             int headSize,
@@ -634,7 +632,7 @@ public final class FlashAttention {
         int len = sp.length();
         int bound = sp.loopBound(headSize);
         for (int k = 0; k < nKeys; k++) {
-            int ko = kvOff[runStart + k];
+            long ko = kvOff[runStart + k];
             FloatVector a = FloatVector.zero(sp);
             for (int d = 0; d < bound; d += len) {
                 a = loadF32(q, qOffset + d).fma(loadF32(key, ko + d), a);
@@ -643,8 +641,7 @@ public final class FlashAttention {
             for (int d = bound; d < headSize; d++) {
                 s +=
                         readFloat(q.vseg(), q.vbase() + (long) (qOffset + d) * Float.BYTES)
-                                * readFloat(
-                                        key.vseg(), key.vbase() + (long) (ko + d) * Float.BYTES);
+                                * readFloat(key.vseg(), key.vbase() + (ko + d) * Float.BYTES);
             }
             S[sRowBase + runStart + k] = s * scale;
         }
@@ -656,7 +653,7 @@ public final class FlashAttention {
             int qb0,
             int qStride,
             Raw key,
-            int[] kvOff,
+            long[] kvOff,
             int runStart,
             int nKeys,
             int headSize,
@@ -674,7 +671,7 @@ public final class FlashAttention {
         long q0 = q.vbase() + (long) qb0 * Float.BYTES, qStep = (long) qStride * Float.BYTES;
         long q1 = q0 + qStep, q2 = q1 + qStep, q3 = q2 + qStep;
         for (int k = 0; k < nKeys; k++) {
-            long kRow = key.vbase() + (long) kvOff[runStart + k] * Float.BYTES;
+            long kRow = key.vbase() + kvOff[runStart + k] * Float.BYTES;
             FloatVector a0 = FloatVector.zero(F), a1 = a0, a2 = a0, a3 = a0;
             for (int d = 0; d < headSize; d += 64) {
                 long o = (long) d * Float.BYTES;
@@ -713,7 +710,7 @@ public final class FlashAttention {
             int qBase,
             int qStride,
             Src key,
-            int[] kvOff,
+            long[] kvOff,
             int runStart,
             int nKeys,
             int headSize,
@@ -745,7 +742,7 @@ public final class FlashAttention {
         boolean f16 = key.f16();
         Raw kRaw = key.raw();
         for (int k = 0; k < nKeys; k++) {
-            int ko = kvOff[runStart + k];
+            long ko = kvOff[runStart + k];
             FloatVector a0 = FloatVector.zero(sp),
                     a1 = FloatVector.zero(sp),
                     a2 = FloatVector.zero(sp),
@@ -801,7 +798,7 @@ public final class FlashAttention {
             int oBase,
             int oStride,
             Src value,
-            int[] kvOff,
+            long[] kvOff,
             int runStart,
             int nKeys,
             int headSize,
@@ -1003,6 +1000,9 @@ public final class FlashAttention {
         Raw outRaw = Raw.f32(out, "out");
         Src ck = src(cK, "cK");
         Src cv = src(cV, "cV");
+        if (ck.f16() != cv.f16()) {
+            throw new IllegalArgumentException("cK and cV must have the same data type");
+        }
         boolean vec = Segments.USE_VECTOR_API; // qkTile/pvTile handle both F32 and F16 caches
         int nQBlocks = (seqLen + Br - 1) / Br;
 
@@ -1018,7 +1018,7 @@ public final class FlashAttention {
                                 float[] S = buf.s;
                                 float[] M = buf.m;
                                 double[] L = buf.l;
-                                int[] kvOff = buf.kvOff;
+                                long[] kvOff = buf.kvOff;
                                 int hHead = h * headSize;
                                 int kvHeadOffset = (h / kvMul) * headSize;
 
@@ -1040,7 +1040,7 @@ public final class FlashAttention {
                                     int BcRows = kvEnd - kvStart;
                                     if (BcRows <= 0) continue;
                                     for (int j = 0; j < BcRows; j++) {
-                                        kvOff[j] = (kvStart + j) * kvDim + kvHeadOffset;
+                                        kvOff[j] = (long) (kvStart + j) * kvDim + kvHeadOffset;
                                     }
                                     // an F16 cache decodes to F32 scratch ONCE per block, exactly
                                     // like
@@ -1357,6 +1357,9 @@ public final class FlashAttention {
         Raw outRaw = Raw.f32(out, "out");
         Src ck = src(cK, "cK");
         Src cv = src(cV, "cV");
+        if (ck.f16() != cv.f16()) {
+            throw new IllegalArgumentException("cK and cV must have the same data type");
+        }
         Src bk = src(bK, "bK");
         Src bv = src(bV, "bV");
         Raw sinksRaw = sinks != null ? Raw.f32(sinks, "sinks") : null;
@@ -1376,7 +1379,7 @@ public final class FlashAttention {
                                 float[] S = buffers.s;
                                 float[] M = buffers.m;
                                 double[] L = buffers.l;
-                                int[] kvOff = buffers.kvOff;
+                                long[] kvOff = buffers.kvOff;
                                 int hHead = h * headSize;
                                 int kvHeadOffset = (h / kvMul) * headSize;
 
@@ -1423,12 +1426,14 @@ public final class FlashAttention {
                                         int kvPos = kvStart + j;
                                         kvOff[j] =
                                                 kvPos < startPos
-                                                        ? (ringMask != 0
-                                                                                ? (kvPos & ringMask)
-                                                                                : kvPos)
+                                                        ? (long)
+                                                                                (ringMask != 0
+                                                                                        ? (kvPos
+                                                                                                & ringMask)
+                                                                                        : kvPos)
                                                                         * kvDim
                                                                 + kvHeadOffset
-                                                        : (kvPos - startPos) * batchKvStride
+                                                        : (long) (kvPos - startPos) * batchKvStride
                                                                 + kvHeadOffset;
                                     }
                                     Src cacheK = ck;
@@ -1691,10 +1696,10 @@ public final class FlashAttention {
                     double l = 0.0;
                     for (int t = attStart; t <= position; t++) {
                         boolean cur = bK != null && t >= position;
-                        int off =
+                        long off =
                                 cur
                                         ? kvHeadOffset
-                                        : ((ringMask != 0 ? (t & ringMask) : t) * kvDim
+                                        : ((long) (ringMask != 0 ? (t & ringMask) : t) * kvDim
                                                 + kvHeadOffset);
                         float score = dotQK(q, qOff, cur ? bK : cK, off, headSize) * scale;
                         if (score > m) { // new running max -> rescale accumulator
@@ -1821,10 +1826,11 @@ public final class FlashAttention {
                                 double l = 0.0;
                                 for (int t = tStart; t < tEnd; t++) {
                                     boolean cur = bk != null && t >= position;
-                                    int off =
+                                    long off =
                                             cur
                                                     ? kvHeadOffset
-                                                    : ((ringMask != 0 ? (t & ringMask) : t) * kvDim
+                                                    : ((long) (ringMask != 0 ? (t & ringMask) : t)
+                                                                    * kvDim
                                                             + kvHeadOffset);
                                     float score =
                                             dotQK(qRaw, qOff, cur ? bk : ck, off, headSize) * scale;

@@ -42,10 +42,21 @@ public record ContentKey(String value) {
      * digest a cache artifact stores.
      */
     public byte[] digestBytes() {
-        if (!value.startsWith(SHA256_PREFIX)) {
-            return sha256(value.getBytes(StandardCharsets.UTF_8)).digestBytes();
+        if (value.startsWith(SHA256_PREFIX)
+                && value.length() == SHA256_PREFIX.length() + 64
+                && isHex(value, SHA256_PREFIX.length())) {
+            return HexFormat.of().parseHex(value.substring(SHA256_PREFIX.length()));
         }
-        return HexFormat.of().parseHex(value.substring(SHA256_PREFIX.length()));
+        return sha256(value.getBytes(StandardCharsets.UTF_8)).digestBytes();
+    }
+
+    private static boolean isHex(String s, int from) {
+        for (int i = from; i < s.length(); i++) {
+            if (!HexFormat.isHexDigit(s.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override

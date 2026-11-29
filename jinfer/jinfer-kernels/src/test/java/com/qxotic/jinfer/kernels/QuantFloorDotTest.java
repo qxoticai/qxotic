@@ -48,6 +48,68 @@ class QuantFloorDotTest {
         check(GGMLType.PTQ1_0);
     }
 
+    @Test
+    void q4_0() {
+        check(GGMLType.Q4_0);
+    }
+
+    @Test
+    void q4_1() {
+        check(GGMLType.Q4_1);
+    }
+
+    @Test
+    void q5_0() {
+        check(GGMLType.Q5_0);
+    }
+
+    @Test
+    void q5_1() {
+        check(GGMLType.Q5_1);
+    }
+
+    @Test
+    void nvfp4() {
+        check(GGMLType.NVFP4);
+    }
+
+    @Test
+    void q1_0() {
+        check(GGMLType.Q1_0);
+    }
+
+    @Test
+    void q8_0() {
+        check(GGMLType.Q8_0);
+    }
+
+    @Test
+    void mxfp4() {
+        check(GGMLType.MXFP4);
+    }
+
+    private static final float[] E2M1 = {
+        0f, 0.5f, 1f, 1.5f, 2f, 3f, 4f, 6f, -0f, -0.5f, -1f, -1.5f, -2f, -3f, -4f, -6f
+    };
+
+    private static float decodeElement(MemorySegment w, long rowBase, int i, DataType dt) {
+        if (dt == DataType.Q8_0) {
+            long bo = rowBase + (long) (i / 32) * 34;
+            float scale = Float.float16ToFloat(w.get(ValueLayout.JAVA_SHORT_UNALIGNED, bo));
+            return scale * w.get(ValueLayout.JAVA_BYTE, bo + 2 + (i & 31));
+        }
+        if (dt == DataType.MXFP4) {
+            long bo = rowBase + (long) (i / 32) * 17;
+            int e = Byte.toUnsignedInt(w.get(ValueLayout.JAVA_BYTE, bo));
+            float scale = (float) Math.scalb(1.0, e - 127);
+            int lane = i & 31;
+            int packed = Byte.toUnsignedInt(w.get(ValueLayout.JAVA_BYTE, bo + 1 + (lane & 15)));
+            int nibble = lane < 16 ? (packed & 0xF) : (packed >>> 4);
+            return scale * E2M1[nibble];
+        }
+        return MatMul.getLegacy(w, rowBase, i, dt);
+    }
+
     private static void check(GGMLType type) {
         DataType dt = GGMLDataTypes.toDataType(type);
         String width =
@@ -79,7 +141,7 @@ class QuantFloorDotTest {
                     double expected = 0;
                     for (int i = 0; i < k; i++) {
                         expected +=
-                                (double) MatMul.getLegacy(w, r * rowBytes, i, dt)
+                                (double) decodeElement(w, r * rowBytes, i, dt)
                                         * x.getAtIndex(ValueLayout.JAVA_FLOAT, i);
                     }
                     float actual = out.getAtIndex(ValueLayout.JAVA_FLOAT, r);

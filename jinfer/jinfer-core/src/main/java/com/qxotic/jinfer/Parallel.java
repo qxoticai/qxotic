@@ -277,21 +277,8 @@ public final class Parallel implements AutoCloseable {
         return p;
     }
 
-    /** One loop: jobs are claimed from {@code next}; {@code finished} counts done jobs. */
-    private final class Region {
-        private static final VarHandle NEXT, FINISHED, FAILURE;
-
-        static {
-            try {
-                MethodHandles.Lookup l = MethodHandles.lookup();
-                NEXT = l.findVarHandle(Region.class, "next", long.class);
-                FINISHED = l.findVarHandle(Region.class, "finished", long.class);
-                FAILURE = l.findVarHandle(Region.class, "failure", Throwable.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
-
+    /** Cache-line padded claim counter, isolated from {@link Region#finished}. */
+    private abstract static class RegionClaim {
         final int start;
         final long size; // offsets from start: int arithmetic would wrap near MAX_VALUE
         final int jobs; // job j covers [size * j / jobs, size * (j + 1) / jobs)
@@ -299,16 +286,41 @@ public final class Parallel implements AutoCloseable {
         volatile IntConsumer simple; // one of the two is the loop body
         volatile Job body;
         volatile long next;
-        volatile long finished;
-        volatile Throwable failure;
 
-        Region(int start, long size, int jobs, IntConsumer simple, Job body, Thread submitter) {
+        @SuppressWarnings("unused")
+        long p0, p1, p2, p3, p4, p5, p6;
+
+        RegionClaim(
+                int start, long size, int jobs, IntConsumer simple, Job body, Thread submitter) {
             this.start = start;
             this.size = size;
             this.jobs = jobs;
             this.simple = simple;
             this.body = body;
             this.submitter = submitter;
+        }
+    }
+
+    /** One loop: jobs are claimed from {@code next}; {@code finished} counts done jobs. */
+    private static final class Region extends RegionClaim {
+        private static final VarHandle NEXT, FINISHED, FAILURE;
+
+        static {
+            try {
+                MethodHandles.Lookup l = MethodHandles.lookup();
+                NEXT = l.findVarHandle(RegionClaim.class, "next", long.class);
+                FINISHED = l.findVarHandle(Region.class, "finished", long.class);
+                FAILURE = l.findVarHandle(Region.class, "failure", Throwable.class);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        volatile long finished;
+        volatile Throwable failure;
+
+        Region(int start, long size, int jobs, IntConsumer simple, Job body, Thread submitter) {
+            super(start, size, jobs, simple, body, submitter);
         }
 
         boolean done() {

@@ -90,6 +90,33 @@ class GatedDeltaNetTest {
         }
     }
 
+    @Test
+    void vectorScanWithZeroRowsIsANoOp() {
+        assumeTrue(F_SPECIES != null && 128 % F_SPECIES.length() == 0);
+        try (Arena arena = Arena.ofConfined()) {
+            int heads = 2, dim = 128;
+            float[] initialState = values(heads * dim * dim, .003f, .01f);
+            var empty = view(arena, new float[0]);
+            var state = view(arena, initialState);
+            var sk = view(arena, new float[heads * dim]);
+            var delta = view(arena, new float[heads * dim]);
+            VectorGatedDeltaNet.scan(
+                    Raw.f32(empty, "q"),
+                    Raw.f32(empty, "k"),
+                    Raw.f32(empty, "v"),
+                    Raw.f32(empty, "gate"),
+                    Raw.f32(empty, "beta"),
+                    Raw.f32(state, "state"),
+                    Raw.f32(empty, "output"),
+                    Raw.f32(sk, "sk"),
+                    Raw.f32(delta, "delta"),
+                    0,
+                    heads,
+                    dim);
+            assertArrayEquals(initialState, floats(state), 0f);
+        }
+    }
+
     /**
      * Strong decays: log-gates down to -8 make a chunk's cumulative decay underflow, which is why
      * chunked formulations of this scan were rejected (see the design note in git history,

@@ -78,8 +78,20 @@ public final class FrozenBlocks {
             int from,
             int to,
             long offset,
+            long byteLen,
             MemorySegment mem,
-            int crc) {}
+            int crc) {
+        Entry(
+                BlockTree.BlockKey key,
+                BlockTree.BlockKey parentKey,
+                int from,
+                int to,
+                long offset,
+                MemorySegment mem,
+                int crc) {
+            this(key, parentKey, from, to, offset, mem.byteSize(), mem, crc);
+        }
+    }
 
     private record Commit(
             int slot, long generation, int blockCount, long indexOffset, int indexCrc) {
@@ -132,12 +144,12 @@ public final class FrozenBlocks {
      */
     public static FrozenBlocks open(Path file, ContentKey modelSeed) throws IOException {
         try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ)) {
-            return open(file, modelSeed, ch);
+            return open(file, modelSeed, ch, true);
         }
     }
 
-    private static FrozenBlocks open(Path file, ContentKey modelSeed, FileChannel ch)
-            throws IOException {
+    private static FrozenBlocks open(
+            Path file, ContentKey modelSeed, FileChannel ch, boolean mapBlobs) throws IOException {
         long size = ch.size();
         if (size < 8) throw notACache(file, "truncated header");
         ByteBuffer prefix = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
@@ -166,9 +178,9 @@ public final class FrozenBlocks {
             throw corrupt(file, "commit slots conflict at generation " + a.generation());
         }
         Commit first = newer(a, b), second = first == a ? b : a;
-        FrozenBlocks opened = openCommit(file, modelSeed, ch, first);
+        FrozenBlocks opened = openCommit(file, modelSeed, ch, first, mapBlobs);
         if (opened != null) return opened;
-        opened = openCommit(file, modelSeed, ch, second);
+        opened = openCommit(file, modelSeed, ch, second, mapBlobs);
         if (opened != null) return opened;
         throw corrupt(file, "no valid commit slot");
     }
@@ -286,15 +298,21 @@ public final class FrozenBlocks {
         MemorySegment map;
         try (Arena arena = Arena.ofConfined()) {
             map = ch.map(FileChannel.MapMode.READ_ONLY, 0, live.committedLength(), arena);
-            boolean indexOk =
-                    crc32c(map.asSlice(live.indexOffset(), live.indexBytes())) == live.indexCrc();
+            MemorySegment idxSlice = map.asSlice(live.indexOffset(), live.indexBytes());
+            boolean indexOk = crc32c(idxSlice) == live.indexCrc();
             out.append(row("index crc", indexOk ? "ok" : "MISMATCH - index is corrupt"));
             List<Entry> entries;
             try {
                 // the chain root hangs from the digest, which is all a file carries
                 ContentKey seed =
                         new ContentKey("sha256:" + HexFormat.of().formatHex(storedDigest));
-                entries = parseEntries(file, seed, map, live);
+                entries =
+                        parseEntries(
+                                file,
+                                seed,
+                                map,
+                                idxSlice.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN),
+                                live);
             } catch (IllegalStateException e) {
                 out.append(row("blocks", "unreadable: " + e.getMessage()));
                 return;
@@ -424,35 +442,42 @@ public final class FrozenBlocks {
     }
 
     private static FrozenBlocks openCommit(
-            Path file, ContentKey modelSeed, FileChannel ch, Commit candidate) throws IOException {
+            Path file, ContentKey modelSeed, FileChannel ch, Commit candidate, boolean mapBlobs)
+            throws IOException {
         if (candidate == null) return null;
-        MemorySegment map =
-                ch.map(
-                        FileChannel.MapMode.READ_ONLY,
-                        0,
-                        candidate.committedLength(),
-                        Arena.ofAuto());
-        if (crc32c(map.asSlice(candidate.indexOffset(), candidate.indexBytes()))
-                != candidate.indexCrc()) return null;
+        MemorySegment map = null;
+        ByteBuffer idx;
+        if (mapBlobs) {
+            map =
+                    ch.map(
+                            FileChannel.MapMode.READ_ONLY,
+                            0,
+                            candidate.committedLength(),
+                            Arena.ofAuto());
+            MemorySegment idxSlice = map.asSlice(candidate.indexOffset(), candidate.indexBytes());
+            if (crc32c(idxSlice) != candidate.indexCrc()) return null;
+            idx = idxSlice.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
+        } else {
+            idx = ByteBuffer.allocate((int) candidate.indexBytes()).order(ByteOrder.LITTLE_ENDIAN);
+            readFully(ch, idx, candidate.indexOffset());
+            idx.flip();
+            if (crc32c(idx) != candidate.indexCrc()) return null;
+        }
         try {
             return new FrozenBlocks(
-                    file, modelSeed, parseEntries(file, modelSeed, map, candidate), candidate);
+                    file, modelSeed, parseEntries(file, modelSeed, map, idx, candidate), candidate);
         } catch (IllegalStateException e) {
             return null;
         }
     }
 
     private static List<Entry> parseEntries(
-            Path file, ContentKey modelSeed, MemorySegment map, Commit commit) {
+            Path file, ContentKey modelSeed, MemorySegment map, ByteBuffer idx, Commit commit) {
         int count = commit.blockCount();
         long indexOffset = commit.indexOffset();
         // one compact validation pass: every header/index value is ranged BEFORE it is used, so a
         // corrupt artifact fails here with one stable error, never an incidental slice/allocation
         // exception from inside the JDK. Blob CRCs stay lazy (verified once at first restore).
-        ByteBuffer idx =
-                map.asSlice(indexOffset, commit.indexBytes())
-                        .asByteBuffer()
-                        .order(ByteOrder.LITTLE_ENDIAN);
         BlockTree.BlockKey root = BlockTree.chainRoot(modelSeed);
         Map<BlockTree.BlockKey, Integer> ends = new HashMap<>();
         ends.put(root, 0);
@@ -484,7 +509,16 @@ public final class FrozenBlocks {
             if (ends.putIfAbsent(key, to) != null) {
                 throw corrupt(file, "block " + i + " duplicates an earlier key");
             }
-            entries.add(new Entry(key, parentKey, from, to, offset, map.asSlice(offset, len), crc));
+            entries.add(
+                    new Entry(
+                            key,
+                            parentKey,
+                            from,
+                            to,
+                            offset,
+                            len,
+                            map == null ? null : map.asSlice(offset, len),
+                            crc));
         }
         return entries;
     }
@@ -671,7 +705,7 @@ public final class FrozenBlocks {
         try (FileChannel ch =
                         FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE);
                 FileLock ignored = ch.lock()) {
-            FrozenBlocks disk = open(file, modelSeed, ch);
+            FrozenBlocks disk = open(file, modelSeed, ch, false);
             disk.appendLocked(ch, disk.unseen(fresh));
             keys = disk.keys;
         }
@@ -818,7 +852,7 @@ public final class FrozenBlocks {
                     e.from(),
                     e.to(),
                     e.offset(),
-                    e.mem().byteSize(),
+                    e.byteLen(),
                     e.crc());
         }
         return index.flip();

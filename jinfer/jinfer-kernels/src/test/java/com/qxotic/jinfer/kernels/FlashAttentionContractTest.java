@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.qxotic.jinfer.RuntimeFlags;
 import com.qxotic.jinfer.Segments;
 import com.qxotic.jinfer.Views;
 import com.qxotic.jota.DataType;
@@ -100,6 +101,24 @@ class FlashAttentionContractTest {
             assertEquals(tiny, Views.getFloat(out32, i, "out32"), 1e-9f, "reference dim 0 at " + i);
         }
         assertClose(out32, out16);
+    }
+
+    @Test
+    void rejectsMismatchedKvCacheDataTypes() {
+        int elements = 16 * KV_DIM;
+        MemoryView<MemorySegment> q = randomF32(4 * QUERY_DIM, 71);
+        MemoryView<MemorySegment> out = Views.allocateF32(memory, 4 * QUERY_DIM);
+        MemoryView<MemorySegment> k16 = Views.allocateF16(memory, elements);
+        MemoryView<MemorySegment> v32 = Views.allocateF32(memory, elements);
+        MemoryView<MemorySegment> bk = randomF32(4 * KV_DIM, 72);
+        MemoryView<MemorySegment> bv = randomF32(4 * KV_DIM, 73);
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        FlashAttention.causalPrefill(
+                                q, out, k16, v32, HEADS, 0, 4, HEAD_SIZE, KV_DIM, QUERY_DIM,
+                                KV_MUL));
+        assertThrows(IllegalArgumentException.class, () -> prefill(q, out, k16, v32, bk, bv, 8, 4));
     }
 
     @Test
@@ -270,5 +289,218 @@ class FlashAttentionContractTest {
         assertThrows(
                 IllegalStateException.class,
                 () -> FlashAttention.softmaxRows(closedScores, 4, 4, 1f));
+    }
+
+    @Test
+    void softmaxRowsMatchesDoublePrecisionOracle() {
+        int rows = 5, cols = 37;
+        float scale = 0.25f;
+        float[] src = randomFloats(rows * cols, 81);
+        MemoryView<MemorySegment> scores = Views.fromFloatArray(memory, src);
+        FlashAttention.softmaxRows(scores, rows, cols, scale);
+        for (int r = 0; r < rows; r++) {
+            double max = Double.NEGATIVE_INFINITY;
+            for (int c = 0; c < cols; c++) max = Math.max(max, src[r * cols + c] * scale);
+            double sum = 0;
+            double[] exp = new double[cols];
+            for (int c = 0; c < cols; c++)
+                sum += exp[c] = Math.exp(src[r * cols + c] * scale - max);
+            for (int c = 0; c < cols; c++) {
+                assertEquals(
+                        exp[c] / sum,
+                        Views.getFloat(scores, (long) r * cols + c, "scores"),
+                        1e-5,
+                        "row " + r + " col " + c);
+            }
+        }
+    }
+
+    @Test
+    void slidingWindowPrefillWithRingMaskSinksAndBidirMatchesOracle() {
+        int window = 16, ringMask = window - 1;
+        int startPos = 21, seqLen = 13, total = startPos + seqLen;
+        float scale = 1f / 8f;
+        float[] q = randomFloats(seqLen * QUERY_DIM, 91);
+        float[] fullK = randomFloats(total * KV_DIM, 92);
+        float[] fullV = randomFloats(total * KV_DIM, 93);
+        float[] sinkVals = {0.3f, -0.5f, 1.2f, 0.0f};
+        MemoryView<MemorySegment> ringK = Views.allocateF32(memory, window * KV_DIM);
+        MemoryView<MemorySegment> ringV = Views.allocateF32(memory, window * KV_DIM);
+        // populate ring with the most recent `window` prefix positions [startPos - window,
+        // startPos)
+        for (int p = startPos - window; p < startPos; p++) {
+            int slot = p & ringMask;
+            for (int i = 0; i < KV_DIM; i++) {
+                setFloat(ringK, slot * KV_DIM + i, fullK[p * KV_DIM + i]);
+                setFloat(ringV, slot * KV_DIM + i, fullV[p * KV_DIM + i]);
+            }
+        }
+        float[] bK = new float[seqLen * KV_DIM];
+        float[] bV = new float[seqLen * KV_DIM];
+        System.arraycopy(fullK, startPos * KV_DIM, bK, 0, bK.length);
+        System.arraycopy(fullV, startPos * KV_DIM, bV, 0, bV.length);
+        MemoryView<MemorySegment> qView = Views.fromFloatArray(memory, q);
+        MemoryView<MemorySegment> bKView = Views.fromFloatArray(memory, bK);
+        MemoryView<MemorySegment> bVView = Views.fromFloatArray(memory, bV);
+        MemoryView<MemorySegment> sinksView = Views.fromFloatArray(memory, sinkVals);
+
+        for (boolean bidir : new boolean[] {false, true}) {
+            MemoryView<MemorySegment> out = Views.allocateF32(memory, seqLen * QUERY_DIM);
+            FlashAttention.slidingWindowPrefill(
+                    qView, out, ringK, ringV, bKView, bVView, HEADS, startPos, seqLen, HEAD_SIZE,
+                    KV_DIM, QUERY_DIM, KV_DIM, KV_MUL, scale, window, ringMask, sinksView, bidir);
+            for (int t = 0; t < seqLen; t++) {
+                int pos = startPos + t;
+                int kEnd = bidir ? total - 1 : pos;
+                int kStart = Math.max(0, pos - window + 1);
+                for (int h = 0; h < HEADS; h++) {
+                    assertAttentionHead(
+                            q,
+                            t * QUERY_DIM + h * HEAD_SIZE,
+                            fullK,
+                            fullV,
+                            (h / KV_MUL) * HEAD_SIZE,
+                            kStart,
+                            kEnd,
+                            scale,
+                            sinkVals[h],
+                            out,
+                            t * QUERY_DIM + h * HEAD_SIZE,
+                            "bidir=" + bidir + " t=" + t + " h=" + h);
+                }
+            }
+        }
+    }
+
+    @Test
+    void flashDecodeSingleAndMultiPartitionF32AndF16WithRingAndSinksMatchesOracle() {
+        float scale = 1f / 8f;
+        float[] sinkVals = {0.4f, -0.2f, 0.9f, -1.1f};
+        MemoryView<MemorySegment> sinksView = Views.fromFloatArray(memory, sinkVals);
+        FlashAttention.DecodeScratch scratch = new FlashAttention.DecodeScratch(memory);
+
+        int[] positions = {37, RuntimeFlags.DECODE_BLOCK_SIZE * 2 + 19};
+        for (int pos : positions) {
+            int total = pos + 1;
+            float[] q = randomFloats(QUERY_DIM, 101 + pos);
+            float[] fullK = randomFloats(total * KV_DIM, 102 + pos);
+            float[] fullV = randomFloats(total * KV_DIM, 103 + pos);
+            MemoryView<MemorySegment> qView = Views.fromFloatArray(memory, q);
+
+            // Linear cache (F32 and F16), current token passed via bK/bV, with sinks
+            MemoryView<MemorySegment> k32 = Views.fromFloatArray(memory, fullK);
+            MemoryView<MemorySegment> v32 = Views.fromFloatArray(memory, fullV);
+            MemoryView<MemorySegment> k16 = Views.allocateF16(memory, total * KV_DIM);
+            MemoryView<MemorySegment> v16 = Views.allocateF16(memory, total * KV_DIM);
+            MemoryView<MemorySegment> k16W = Views.allocateF32(memory, total * KV_DIM);
+            MemoryView<MemorySegment> v16W = Views.allocateF32(memory, total * KV_DIM);
+            for (int i = 0; i < total * KV_DIM; i++) {
+                roundToF16(k32, i, k16, k16W, i);
+                roundToF16(v32, i, v16, v16W, i);
+            }
+            MemoryView<MemorySegment> curK = slice(k32, (long) pos * KV_DIM, KV_DIM);
+            MemoryView<MemorySegment> curV = slice(v32, (long) pos * KV_DIM, KV_DIM);
+            MemoryView<MemorySegment> out32 = Views.allocateF32(memory, QUERY_DIM);
+            MemoryView<MemorySegment> out16 = Views.allocateF32(memory, QUERY_DIM);
+
+            FlashAttention.flashDecode(
+                    qView, out32, k32, v32, curK, curV, HEADS, pos, 0, HEAD_SIZE, KV_DIM, KV_MUL,
+                    scale, 0, sinksView, scratch);
+            FlashAttention.flashDecode(
+                    qView, out16, k16, v16, null, null, HEADS, pos, 0, HEAD_SIZE, KV_DIM, KV_MUL,
+                    scale, 0, sinksView, scratch);
+
+            for (int h = 0; h < HEADS; h++) {
+                assertAttentionHead(
+                        q,
+                        h * HEAD_SIZE,
+                        fullK,
+                        fullV,
+                        (h / KV_MUL) * HEAD_SIZE,
+                        0,
+                        pos,
+                        scale,
+                        sinkVals[h],
+                        out32,
+                        h * HEAD_SIZE,
+                        "decodeF32 pos=" + pos + " h=" + h);
+            }
+            // Compare F16 decode against widened-F16 F32 decode
+            MemoryView<MemorySegment> out16Ref = Views.allocateF32(memory, QUERY_DIM);
+            FlashAttention.flashDecode(
+                    qView, out16Ref, k16W, v16W, null, null, HEADS, pos, 0, HEAD_SIZE, KV_DIM,
+                    KV_MUL, scale, 0, sinksView, scratch);
+            assertClose(out16Ref, out16);
+
+            // Ring-masked SWA decode with window > DECODE_BLOCK_SIZE for multi-partition case
+            int window = pos < 64 ? 32 : 512;
+            int ringMask = window - 1;
+            int attStart = Math.max(0, pos - window + 1);
+            MemoryView<MemorySegment> ringK = Views.allocateF32(memory, window * KV_DIM);
+            MemoryView<MemorySegment> ringV = Views.allocateF32(memory, window * KV_DIM);
+            for (int p = attStart; p <= pos; p++) {
+                int slot = p & ringMask;
+                for (int i = 0; i < KV_DIM; i++) {
+                    setFloat(ringK, slot * KV_DIM + i, fullK[p * KV_DIM + i]);
+                    setFloat(ringV, slot * KV_DIM + i, fullV[p * KV_DIM + i]);
+                }
+            }
+            MemoryView<MemorySegment> outRing = Views.allocateF32(memory, QUERY_DIM);
+            FlashAttention.flashDecode(
+                    qView, outRing, ringK, ringV, null, null, HEADS, pos, attStart, HEAD_SIZE,
+                    KV_DIM, KV_MUL, scale, ringMask, sinksView, scratch);
+            for (int h = 0; h < HEADS; h++) {
+                assertAttentionHead(
+                        q,
+                        h * HEAD_SIZE,
+                        fullK,
+                        fullV,
+                        (h / KV_MUL) * HEAD_SIZE,
+                        attStart,
+                        pos,
+                        scale,
+                        sinkVals[h],
+                        outRing,
+                        h * HEAD_SIZE,
+                        "decodeRing pos=" + pos + " h=" + h);
+            }
+        }
+    }
+
+    private static void assertAttentionHead(
+            float[] q,
+            int qAt,
+            float[] k,
+            float[] v,
+            int kvHead,
+            int kStart,
+            int kEnd,
+            float scale,
+            float sink,
+            MemoryView<MemorySegment> actual,
+            int outAt,
+            String label) {
+        int count = kEnd - kStart + 1;
+        double[] w = new double[count];
+        double max = sink;
+        for (int idx = 0; idx < count; idx++) {
+            int j = kStart + idx;
+            double dot = 0;
+            for (int d = 0; d < HEAD_SIZE; d++)
+                dot += (double) q[qAt + d] * k[j * KV_DIM + kvHead + d];
+            w[idx] = dot * scale;
+            max = Math.max(max, w[idx]);
+        }
+        double sum = Math.exp(sink - max);
+        for (int idx = 0; idx < count; idx++) sum += w[idx] = Math.exp(w[idx] - max);
+        for (int d = 0; d < HEAD_SIZE; d++) {
+            double expected = 0;
+            for (int idx = 0; idx < count; idx++) {
+                int j = kStart + idx;
+                expected += w[idx] / sum * v[j * KV_DIM + kvHead + d];
+            }
+            assertEquals(
+                    expected, Views.getFloat(actual, outAt + d, "out"), 1e-5, label + " d=" + d);
+        }
     }
 }

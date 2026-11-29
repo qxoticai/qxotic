@@ -1,12 +1,15 @@
 package com.qxotic.jinfer.cache;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.qxotic.jinfer.Batch;
+import com.qxotic.jinfer.CheckpointCodec;
 import com.qxotic.jinfer.ContentKey;
 import com.qxotic.jinfer.cache.PromptCacheTest.FakeCodec;
 import com.qxotic.jinfer.cache.PromptCacheTest.FakeModel;
 import com.qxotic.jinfer.cache.PromptCacheTest.FakeState;
+import java.lang.foreign.MemorySegment;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -75,5 +78,47 @@ public final class CachedSessionPartialGroupTest {
                         List.of(Batch.prefill(new int[] {60, 61}))));
         assertEquals(
                 List.of(60, 61), state3.ingested, "boundary resume ingests only the new group");
+    }
+
+    @Test
+    void partialResumePreservesOutputsAllAndFailedCaptureReleasesStore() {
+        FakeModel model = new FakeModel(new FakeCodec(0));
+        BlockTree<FakeState> cache =
+                new BlockTree<>(
+                        new FakeCodec(0),
+                        CacheStore.inMemory(),
+                        1 << 20,
+                        ContentKey.sha256(new byte[] {2}));
+        CachedSession<FakeState> s1 = CachedSession.start(model, cache, model.newState(0, 0));
+        s1.ingestGroups(List.of(List.of(Batch.prefill(new int[] {10, 11}))));
+
+        FakeState state2 = model.newState(0, 0);
+        CachedSession<FakeState> s2 =
+                CachedSession.resume(model, cache, state2, new long[] {10, 11, 12, 13}, 4, true);
+        s2.ingestGroups(List.of(List.of(Batch.score(new int[] {10, 11, 12, 13}))));
+        assertEquals(2, state2.outputCount(), "Batch.Outputs.ALL must survive partial-group slice");
+
+        // BlockTree.commit must free allocated bytes if codec.capture throws
+        CacheStore store = CacheStore.inMemory();
+        CheckpointCodec<FakeState> failing =
+                new FakeCodec(0) {
+                    @Override
+                    protected void transfer(
+                            FakeState state,
+                            int from,
+                            int to,
+                            MemorySegment memory,
+                            boolean capture) {
+                        if (capture) throw new IllegalStateException("capture boom");
+                    }
+                };
+        BlockTree<FakeState> failingTree =
+                new BlockTree<>(failing, store, 1 << 20, ContentKey.sha256(new byte[] {3}));
+        FakeState st = model.newState(0, 0);
+        CachedSession<FakeState> failingSession = CachedSession.start(model, failingTree, st);
+        assertThrows(
+                IllegalStateException.class,
+                () -> failingSession.ingest(List.of(Batch.prefill(new int[] {1, 2}))));
+        assertEquals(0L, store.usedBytes(), "failed capture must release its allocated block");
     }
 }

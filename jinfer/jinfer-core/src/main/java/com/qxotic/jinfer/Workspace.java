@@ -147,8 +147,10 @@ public final class Workspace implements MemoryAllocator<MemorySegment> {
         }
         Memory<MemorySegment> buffer = buffers[top];
         if (buffer == null || buffer.byteSize() < byteSize || alignments[top] < byteAlignment) {
-            buffer = buffers[top] = arena.allocateMemory(byteSize, byteAlignment);
-            alignments[top] = byteAlignment;
+            long size = buffer == null ? byteSize : Math.max(buffer.byteSize(), byteSize);
+            long alignment = Math.max(alignments[top], byteAlignment);
+            buffer = buffers[top] = arena.allocateMemory(size, alignment);
+            alignments[top] = alignment;
             backingAllocations++;
         }
         top++;

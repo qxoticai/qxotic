@@ -7,13 +7,16 @@ import com.qxotic.jinfer.Segments;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import jdk.incubator.vector.VectorSpecies;
 import org.junit.jupiter.api.Test;
@@ -42,6 +45,13 @@ final class VectorSpeciesConstantTest {
 
         List<String> offenders = new ArrayList<>();
         for (Class<?> kernel : kernels) {
+            for (Constructor<?> ctor : kernel.getDeclaredConstructors()) {
+                for (Class<?> parameter : ctor.getParameterTypes()) {
+                    if (VectorSpecies.class.isAssignableFrom(parameter)) {
+                        offenders.add(kernel.getSimpleName() + ".<init>");
+                    }
+                }
+            }
             for (Method method : kernel.getDeclaredMethods()) {
                 for (Class<?> parameter : method.getParameterTypes()) {
                     if (VectorSpecies.class.isAssignableFrom(parameter)) {
@@ -123,22 +133,28 @@ final class VectorSpeciesConstantTest {
         }
     }
 
-    /** Every kernel class in this package, auto-discovered off build output (as InlinePinsTest). */
+    private static final Pattern ANONYMOUS_CLASS = Pattern.compile(".*\\$\\d+\\.class$");
+
+    /**
+     * Every kernel class (including named inner classes) in this package, auto-discovered off build
+     * output.
+     */
     private static List<Class<?>> kernelClasses() {
         Path root =
-                Path.of("target", "classes", "com", "qxotic", "jinfer", "kernels").toAbsolutePath();
+                classesRoot().resolve("com").resolve("qxotic").resolve("jinfer").resolve("kernels");
         if (!Files.isDirectory(root)) return List.of();
         List<Class<?>> classes = new ArrayList<>();
         try (Stream<Path> files = Files.list(root)) {
             for (Path file : files.sorted().toList()) {
                 String name = file.getFileName().toString();
-                if (!name.endsWith(".class") || name.contains("$")) continue;
+                if (!name.endsWith(".class") || ANONYMOUS_CLASS.matcher(name).matches()) continue;
                 try {
                     classes.add(
                             Class.forName(
                                     "com.qxotic.jinfer.kernels."
-                                            + name.substring(
-                                                    0, name.length() - ".class".length())));
+                                            + name.substring(0, name.length() - ".class".length()),
+                                    false,
+                                    VectorSpeciesConstantTest.class.getClassLoader()));
                 } catch (ClassNotFoundException | NoClassDefFoundError skip) {
                     // backend-gated class absent from this classpath
                 }
@@ -147,5 +163,21 @@ final class VectorSpeciesConstantTest {
             throw new UncheckedIOException(e);
         }
         return classes;
+    }
+
+    private static Path classesRoot() {
+        try {
+            Path location =
+                    Path.of(
+                            FlashAttention.class
+                                    .getProtectionDomain()
+                                    .getCodeSource()
+                                    .getLocation()
+                                    .toURI());
+            if (Files.isDirectory(location)) return location;
+        } catch (URISyntaxException | NullPointerException ignored) {
+            // fall back to Maven's standard classes directory
+        }
+        return Path.of("target", "classes").toAbsolutePath();
     }
 }

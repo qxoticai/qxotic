@@ -180,23 +180,39 @@ public final class Convolutions {
         // whole vector; band edges sit on vector boundaries so the thread count never moves a
         // channel between the two.
         Parallel parallel = Parallel.shared();
-        int bands = Math.min(channels, 2 * parallel.width());
+        int bands = Math.min(channels, (rows == 1 ? 1 : 2) * parallel.width());
         int lanes = USE_VECTOR_API ? F_SPECIES.length() : 1;
         try {
-            parallel.run(
-                    bands,
-                    (band, slot) ->
-                            depthwiseSiluBand(
-                                    x,
-                                    w,
-                                    b,
-                                    state,
-                                    out,
-                                    rows,
-                                    channels,
-                                    kernel,
-                                    bandEdge(channels, bands, lanes, band),
-                                    bandEdge(channels, bands, lanes, band + 1)));
+            if (rows == 1) {
+                parallel.run(
+                        bands,
+                        (band, slot) ->
+                                depthwiseSiluDecodeBand(
+                                        x,
+                                        w,
+                                        b,
+                                        state,
+                                        out,
+                                        channels,
+                                        kernel,
+                                        bandEdge(channels, bands, lanes, band),
+                                        bandEdge(channels, bands, lanes, band + 1)));
+            } else {
+                parallel.run(
+                        bands,
+                        (band, slot) ->
+                                depthwiseSiluBand(
+                                        x,
+                                        w,
+                                        b,
+                                        state,
+                                        out,
+                                        rows,
+                                        channels,
+                                        kernel,
+                                        bandEdge(channels, bands, lanes, band),
+                                        bandEdge(channels, bands, lanes, band + 1)));
+            }
         } finally {
             Reference.reachabilityFence(input);
             Reference.reachabilityFence(taps);
@@ -209,6 +225,53 @@ public final class Convolutions {
     /** Vector-aligned start of {@code band}; the last band ends at {@code channels}. */
     private static int bandEdge(int channels, int bands, int lanes, int band) {
         return band == bands ? channels : (int) ((long) channels * band / bands) / lanes * lanes;
+    }
+
+    /** Decode (rows == 1): no tap transpose or heap scratch, same vector/scalar SiLU split. */
+    private static void depthwiseSiluDecodeBand(
+            Raw x, Raw w, Raw b, Raw state, Raw out, int channels, int kernel, int c0, int c1) {
+        int hist = kernel - 1, width = c1 - c0;
+        int vectorEnd = USE_VECTOR_API ? c0 + F_SPECIES.loopBound(width) : c0;
+        for (int c = c0; c < c1; c++) {
+            float xc = readFloat(x.vseg(), x.vbase() + (long) c * Float.BYTES);
+            float sum = b == null ? 0f : readFloat(b.vseg(), b.vbase() + (long) c * Float.BYTES);
+            long wBase = w.vbase() + (long) c * kernel * Float.BYTES;
+            for (int k = 0; k < hist; k++) {
+                float hv =
+                        readFloat(
+                                state.vseg(),
+                                state.vbase() + ((long) k * channels + c) * Float.BYTES);
+                sum += readFloat(w.vseg(), wBase + (long) k * Float.BYTES) * hv;
+            }
+            sum += readFloat(w.vseg(), wBase + (long) hist * Float.BYTES) * xc;
+            writeFloat(out.vseg(), out.vbase() + (long) c * Float.BYTES, sum);
+            for (int k = 0; k < hist - 1; k++) {
+                float next =
+                        readFloat(
+                                state.vseg(),
+                                state.vbase() + ((long) (k + 1) * channels + c) * Float.BYTES);
+                writeFloat(
+                        state.vseg(),
+                        state.vbase() + ((long) k * channels + c) * Float.BYTES,
+                        next);
+            }
+            if (hist > 0) {
+                writeFloat(
+                        state.vseg(),
+                        state.vbase() + ((long) (hist - 1) * channels + c) * Float.BYTES,
+                        xc);
+            }
+        }
+        int c = c0;
+        for (; c < vectorEnd; c += F_SPECIES.length()) {
+            long at = out.vbase() + (long) c * Float.BYTES;
+            Ops.siluVec(FloatVector.fromMemorySegment(F_SPECIES, out.vseg(), at, LE))
+                    .intoMemorySegment(out.vseg(), at, LE);
+        }
+        for (; c < c1; c++) {
+            long at = out.vbase() + (long) c * Float.BYTES;
+            writeFloat(out.vseg(), at, Activations.silu(readFloat(out.vseg(), at)));
+        }
     }
 
     private static void depthwiseSiluBand(

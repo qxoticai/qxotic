@@ -14,6 +14,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -75,7 +76,7 @@ public final class BlockTree<S extends ContextState> {
     private final ContentKey modelSeed;
     private final Map<BlockKey, Block> blocks = new HashMap<>();
     private final Set<Block> leaves = new HashSet<>();
-    private final List<Block> freshBlocks = new ArrayList<>(); // committed here, not yet on disk
+    private final Set<Block> freshBlocks = new LinkedHashSet<>(); // committed here, not yet on disk
     private FrozenBlocks base; // the grafted artifact, target of appendTo; null when standalone
     private final Block sentinel;
     private final Block detached;
@@ -237,7 +238,12 @@ public final class BlockTree<S extends ContextState> {
             return detached;
         }
         MemorySegment mem = store.allocate(bytes);
-        codec.capture(state, tip.to, to, mem);
+        try {
+            codec.capture(state, tip.to, to, mem);
+        } catch (Throwable t) {
+            store.free(mem);
+            throw t;
+        }
         Block block = new Block(key, tip, tip.to, to, mem);
         blocks.put(key, block);
         // fresh = not yet on disk. A block appended earlier stays evictable (its bytes are safe in
