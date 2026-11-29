@@ -91,6 +91,35 @@ class SentencePieceBpeModelTest {
     }
 
     @Test
+    void neverMergesIntoControlOrByteTokens() {
+        List<String> tokens = new ArrayList<>();
+        int[] types = new int[262];
+        float[] scores = new float[262];
+        for (int b = 0; b < 256; b++) {
+            tokens.add(String.format("<0x%02X>", b));
+            types[b] = StandardTokenType.BYTE.getId();
+        }
+        tokens.add("a");
+        types[256] = StandardTokenType.NORMAL.getId();
+        tokens.add("b");
+        types[257] = StandardTokenType.NORMAL.getId();
+        // A CONTROL token whose text equals "ab" with a higher score must NOT be produced by BPE
+        tokens.add("ab");
+        types[258] = StandardTokenType.CONTROL.getId();
+        scores[258] = 100f;
+        tokens.add("<");
+        types[259] = StandardTokenType.NORMAL.getId();
+        tokens.add("0x41");
+        types[260] = StandardTokenType.NORMAL.getId();
+        tokens.add(">");
+        types[261] = StandardTokenType.NORMAL.getId();
+        SentencePieceBpeModel model =
+                SentencePieceBpeModel.fromVocabulary(
+                        new VocabularyImpl(tokens.toArray(new String[0]), types), scores);
+        assertArrayEquals(new int[] {256, 257}, model.encode("ab").toArray());
+    }
+
+    @Test
     void encodeGreedilyMergesHighestScorePairs() {
         String[] tokens = {"<0x00>", " ", "h", "e", "l", "o", "he", "ll", "llo", "hello", " hello"};
         float[] scores = {0f, 0f, 0f, 0f, 0f, 0f, 1f, 2f, 3f, 4f, 5f};

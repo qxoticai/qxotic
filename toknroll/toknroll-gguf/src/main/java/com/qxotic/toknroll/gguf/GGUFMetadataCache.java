@@ -300,32 +300,33 @@ final class GGUFMetadataCache {
     }
 
     private static String normalizeHuggingFaceRevision(String revision) {
-        if (revision == null) {
-            return "main";
-        }
-        if (revision.isBlank()) {
-            throw new IllegalArgumentException("revision must be null or non-blank");
-        }
-        return revision;
+        return revision == null ? "main" : requireSegment(revision, "revision");
     }
 
     private static String normalizeModelScopeRevision(String revision) {
-        if (revision == null) {
-            return "master";
-        }
-        if (revision.isBlank()) {
-            throw new IllegalArgumentException("revision must be null or non-blank");
-        }
-        return revision;
+        return revision == null ? "master" : requireSegment(revision, "revision");
     }
 
     private static String requireSegment(String value, String name) {
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException(name + " must not be blank");
         }
-        if (value.contains("/") || value.contains("\\") || value.contains("..")) {
+        if (value.equals(".")
+                || value.contains("/")
+                || value.contains("\\")
+                || value.contains("..")
+                || value.contains("?")
+                || value.contains("#")
+                || value.contains(":")) {
             throw new IllegalArgumentException(
                     name + " contains invalid path characters: " + value);
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c <= 0x20 || c == 0x7F) {
+                throw new IllegalArgumentException(
+                        name + " contains invalid path characters: " + value);
+            }
         }
         return value;
     }

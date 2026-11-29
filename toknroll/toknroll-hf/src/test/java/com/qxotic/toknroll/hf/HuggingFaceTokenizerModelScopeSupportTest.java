@@ -40,13 +40,16 @@ class HuggingFaceTokenizerModelScopeSupportTest {
 
     @Test
     void fromModelScope_blankRevisionRejected() {
-        IllegalArgumentException error =
-                assertThrows(
-                        IllegalArgumentException.class,
-                        () ->
-                                HuggingFaceTokenizerLoader.fromModelScope(
-                                        "org", "repo", "   ", true, false));
-        assertTrue(error.getMessage().contains("revision"));
+        for (String bad : new String[] {"   ", "../evil", "a/b", ".", "rev?x=1", "rev#frag"}) {
+            IllegalArgumentException error =
+                    assertThrows(
+                            IllegalArgumentException.class,
+                            () ->
+                                    HuggingFaceTokenizerLoader.fromModelScope(
+                                            "org", "repo", bad, true, false),
+                            bad);
+            assertTrue(error.getMessage().contains("revision"), error.getMessage());
+        }
     }
 
     @Test

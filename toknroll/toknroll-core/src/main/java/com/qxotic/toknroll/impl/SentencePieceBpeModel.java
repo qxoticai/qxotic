@@ -158,23 +158,6 @@ final class SentencePieceBpeModel extends AbstractTokenizationModel {
             }
         }
 
-        int[] bmpSingletonIds = new int[BMP_SIZE];
-        Arrays.fill(bmpSingletonIds, -1);
-        for (Map.Entry<String, Integer> entry : tokenToId.entrySet()) {
-            String token = entry.getKey();
-            if (token.codePointCount(0, token.length()) == 1) {
-                int cp = token.codePointAt(0);
-                if (cp >= 0 && cp < bmpSingletonIds.length) {
-                    bmpSingletonIds[cp] = entry.getValue();
-                }
-            }
-        }
-
-        LongLongMap packedMerges =
-                tokenScores == null
-                        ? directMerges
-                        : buildPackedMergesFromScores(tokenToId, tokenScores);
-
         boolean[] isByteToken = new boolean[size];
         int[] byteTokenIds = new int[BYTE_FALLBACK_SIZE];
         Arrays.fill(byteTokenIds, -1);
@@ -188,6 +171,28 @@ final class SentencePieceBpeModel extends AbstractTokenizationModel {
                 }
             }
         }
+
+        int[] bmpSingletonIds = new int[BMP_SIZE];
+        Arrays.fill(bmpSingletonIds, -1);
+        for (Map.Entry<String, Integer> entry : tokenToId.entrySet()) {
+            String token = entry.getKey();
+            int id = entry.getValue();
+            if (isNonMergeable(vocabulary, isByteToken, id)) {
+                continue;
+            }
+            if (token.codePointCount(0, token.length()) == 1) {
+                int cp = token.codePointAt(0);
+                if (cp >= 0 && cp < bmpSingletonIds.length) {
+                    bmpSingletonIds[cp] = id;
+                }
+            }
+        }
+
+        LongLongMap packedMerges =
+                tokenScores == null
+                        ? directMerges
+                        : buildPackedMergesFromScores(
+                                vocabulary, isByteToken, tokenToId, tokenScores);
 
         if (tokenToId.containsKey(BYTE_00_TOKEN) && byteTokenIds[0] < 0) {
             throw new IllegalArgumentException("Token <0x00> exists but is not marked as BYTE");
@@ -232,8 +237,15 @@ final class SentencePieceBpeModel extends AbstractTokenizationModel {
                 estimateTokensPerChar(vocabulary.size()));
     }
 
+    private static boolean isNonMergeable(Vocabulary vocabulary, boolean[] isByteToken, int id) {
+        return isByteToken[id] || vocabulary.isTokenOfType(id, StandardTokenType.CONTROL);
+    }
+
     private static LongLongMap buildPackedMergesFromScores(
-            Map<String, Integer> tokenToId, float[] tokenScores) {
+            Vocabulary vocabulary,
+            boolean[] isByteToken,
+            Map<String, Integer> tokenToId,
+            float[] tokenScores) {
         Objects.requireNonNull(tokenToId, "tokenToId");
         Objects.requireNonNull(tokenScores, "tokenScores");
 
@@ -245,6 +257,9 @@ final class SentencePieceBpeModel extends AbstractTokenizationModel {
                 continue;
             }
             int mergedId = mergedIdObj;
+            if (isNonMergeable(vocabulary, isByteToken, mergedId)) {
+                continue;
+            }
             float mergedScore = tokenScores[mergedId];
             if (!Float.isFinite(mergedScore)) {
                 continue;
@@ -254,7 +269,10 @@ final class SentencePieceBpeModel extends AbstractTokenizationModel {
             while (split < merged.length()) {
                 Integer leftId = tokenToId.get(merged.substring(0, split));
                 Integer rightId = tokenToId.get(merged.substring(split));
-                if (leftId != null && rightId != null) {
+                if (leftId != null
+                        && rightId != null
+                        && !isNonMergeable(vocabulary, isByteToken, leftId)
+                        && !isNonMergeable(vocabulary, isByteToken, rightId)) {
                     long pair = IntPair.of(leftId, rightId);
                     pairToMergedId.putIfAbsent(pair, mergedId);
                 }
@@ -661,6 +679,7 @@ final class SentencePieceBpeModel extends AbstractTokenizationModel {
                 continue; // stale entry
             }
 
+            edgeStamp[left] = 0; // popped: refreshEdge must re-enqueue even on identical rank/id
             s.popLeft = left;
             s.popMergedId = edgeMergedId[left];
             return true;

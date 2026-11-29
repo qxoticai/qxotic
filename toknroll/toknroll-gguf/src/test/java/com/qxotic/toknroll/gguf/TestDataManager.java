@@ -173,7 +173,7 @@ public class TestDataManager {
             if (e instanceof IOException ioe) {
                 throw ioe;
             }
-            throw new IOException("Failed to parse GGUF metadata from " + url, e);
+            throw (RuntimeException) e;
         }
     }
 

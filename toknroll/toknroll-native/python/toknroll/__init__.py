@@ -186,10 +186,11 @@ class Tokenizer:
     that made it: libtoknroll, or libjinfer for a model's tokenizer.
     """
 
-    __slots__ = ("_h", "_source", "_lib", "__weakref__")
+    __slots__ = ("_h", "_source", "_lib", "_lock", "__weakref__")
     _h: int | None  # None once closed
     _source: str
     _lib: C.CDLL
+    _lock: threading.Lock
 
     def __init__(self, *args, **kwargs):
         # a wrapper over a handle another owns would free it under its owner: _wrap makes the only one
@@ -288,7 +289,12 @@ class Tokenizer:
     def close(self) -> None:
         """Frees the tokenizer; idempotent. Every other method is refused afterwards. Close it
         when no other thread is using it, as with a file."""
-        handle, self._h = getattr(self, "_h", None), None
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                handle, self._h = getattr(self, "_h", None), None
+        else:
+            handle, self._h = getattr(self, "_h", None), None
         if handle is not None:
             self._lib.toknroll_tokenizer_free(handle)
 
@@ -349,5 +355,5 @@ def load(source: str | os.PathLike) -> Tokenizer:
 def _wrap(handle: int, source: str, lib: C.CDLL) -> Tokenizer:
     """load's, and libjinfer's for a model's tokenizer: the one Tokenizer over a new handle, which it frees."""
     t = object.__new__(Tokenizer)
-    t._h, t._source, t._lib = handle, source, lib
+    t._h, t._source, t._lib, t._lock = handle, source, lib, threading.Lock()
     return t

@@ -41,6 +41,8 @@ final class TiktokenModel extends AbstractTokenizationModel {
 
     private static final int MEMO_WORDS = 1 << MEMO_BITS;
 
+    private static final System.Logger LOG = System.getLogger(TiktokenModel.class.getName());
+
     private static final List<TiktokenEngine> ENGINES = engines();
 
     private static final VarHandle LONGS =
@@ -392,8 +394,15 @@ final class TiktokenModel extends AbstractTokenizationModel {
             for (TiktokenEngine engine : ServiceLoader.load(TiktokenEngine.class)) {
                 engines.add(engine);
             }
+        } catch (VirtualMachineError e) {
+            throw e;
         } catch (Throwable e) {
             // a provider that cannot even be loaded is no engine
+            LOG.log(
+                    e instanceof LinkageError
+                            ? System.Logger.Level.DEBUG
+                            : System.Logger.Level.WARNING,
+                    "skipping unloadable TiktokenEngine provider: " + e);
         }
         return engines;
     }
@@ -461,6 +470,12 @@ final class TiktokenModel extends AbstractTokenizationModel {
                 throw e; // out of memory or stack: this call fails, the next one tries again
             } catch (Throwable e) {
                 // passed over like an encoder that disagrees
+                LOG.log(
+                        e instanceof LinkageError || e instanceof UnsupportedOperationException
+                                ? System.Logger.Level.DEBUG
+                                : System.Logger.Level.WARNING,
+                        "TiktokenEngine " + engine.getClass().getName() + " word encoder failed",
+                        e);
             }
         }
         return NO_ENCODER;
@@ -481,6 +496,12 @@ final class TiktokenModel extends AbstractTokenizationModel {
                 throw e; // out of memory or stack: this call fails, the next one tries again
             } catch (Throwable e) {
                 // passed over like one that disagrees: say, the Vector API module is not enabled
+                LOG.log(
+                        e instanceof LinkageError || e instanceof UnsupportedOperationException
+                                ? System.Logger.Level.DEBUG
+                                : System.Logger.Level.WARNING,
+                        "TiktokenEngine " + engine.getClass().getName() + " encoder failed",
+                        e);
             }
         }
         return NO_ENCODER;

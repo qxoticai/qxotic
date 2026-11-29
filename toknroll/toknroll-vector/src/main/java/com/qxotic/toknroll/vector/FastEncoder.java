@@ -730,7 +730,9 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
                 if (k == key) {
                     int id = ids[slot];
                     if (length <= INLINE_BYTES
-                            || Arrays.equals(tokenBytes[id], 0, length, bytes, off, off + length)) {
+                            || (tokenBytes[id].length == length
+                                    && Arrays.equals(
+                                            tokenBytes[id], 0, length, bytes, off, off + length))) {
                         return id;
                     }
                 }

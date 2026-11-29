@@ -22,6 +22,21 @@ class GGUFTokenizerLoaderApiTest {
         assertNotNull(GGUFTokenizerLoader.createEmptyBuilder().build());
     }
 
+    @Test
+    void metadataCacheRejectsTraversalAndSpecialRevisions(@TempDir Path tempDir) {
+        GGUFMetadataCache cache = GGUFMetadataCache.create(tempDir);
+        for (String bad : new String[] {"../evil", "a/b", ".", "rev?x=1", "rev#frag"}) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> cache.fetchHuggingFace("org", "repo", bad, "m.gguf", true),
+                    bad);
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> cache.fetchModelScope("org", "repo", bad, "m.gguf", true),
+                    bad);
+        }
+    }
+
     /**
      * Pins builtin coverage of the common llama.cpp pre-tokenizer names (llama-vocab.cpp). Aliasing
      * TO a name only succeeds when that name is registered, so this walks the public API.

@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import com.qxotic.format.gguf.GGUF;
 import com.qxotic.toknroll.IntSequence;
 import com.qxotic.toknroll.Tokenizer;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -211,7 +213,8 @@ class GGUFTokenizerLoaderParityTest {
         GGUF gguf;
         try {
             gguf = dataManager.getOrDownloadMetadata(c.cacheKey(), c.hfUrl());
-        } catch (Exception e) {
+        } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             Assumptions.abort("Skipping " + c.id + ": " + e);
             return;
         }
@@ -230,9 +233,8 @@ class GGUFTokenizerLoaderParityTest {
         try {
             localGguf = Files.createTempFile("toknroll-gguf-family-", ".gguf");
             Files.copy(localPartial, localGguf, StandardCopyOption.REPLACE_EXISTING);
-        } catch (Exception e) {
-            Assumptions.abort("Skipping " + c.id + " local prep: " + e);
-            return;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
 
         GGUFTokenizerLoader loader = GGUFTokenizerLoader.createBuilderWithBuiltins().build();

@@ -148,6 +148,21 @@ class BitSplitTest {
     private static final String R50K_NUMBERS =
             CONTRACTION + "| ?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+|\\s+(?=\\p{N})|\\s+(?!\\S)|\\s+";
 
+    @Test
+    void overlongAndInvalidUtf8BytesDoNotDecodeAsLetters() {
+        // Overlong 'a' (0xC1 0xA1) and invalid continuation (0xC3 0x20): neither is a valid letter
+        byte[] bad = new byte[] {(byte) 0xC1, (byte) 0xA1, 'a', (byte) 0xC3, ' '};
+        int[] ends = new int[16];
+        int n =
+                BitSplit.forRules(TiktokenEngine.CL100K)
+                        .split(bad, 0, bad.length, ends, new BitSplit.Registers());
+        List<Integer> list = new ArrayList<>();
+        for (int i = 0; i < n; i++) list.add(ends[i]);
+        assertEquals(bad.length, list.get(list.size() - 1));
+        // Overlong bytes must split apart from ASCII letter 'a' (unlike decoding 0xC1 0xA1 as 'a')
+        assertTrue(list.contains(2), "overlong 0xC1 0xA1 must not merge into letter 'a': " + list);
+    }
+
     static Stream<Object[]> rules() {
         String suffix = "(?i:" + CONTRACTION + ")?";
         return Stream.of(
@@ -319,7 +334,7 @@ class BitSplitTest {
         StringBuilder chars = new StringBuilder();
         List<Integer> byteAt = new ArrayList<>(); // byte offset of each char index
         for (int i = 0; i < end; ) {
-            int at = at(utf8, i, end);
+            int at = BitSplit.at(utf8, i, end);
             byteAt.add(i);
             int cp = at & 0x1FFFFF;
             if (cp > Character.MAX_CODE_POINT) {
@@ -354,29 +369,5 @@ class BitSplitTest {
                 expected,
                 actual,
                 () -> pattern + " on " + chars + " " + Arrays.toString(Arrays.copyOf(utf8, end)));
-    }
-
-    private static int at(byte[] text, int i, int end) {
-        int b = text[i];
-        if (b >= 0) {
-            return (1 << 24) | b;
-        }
-        if ((b & 0xE0) == 0xC0 && i + 1 < end) {
-            return (2 << 24) | ((b & 0x1F) << 6) | (text[i + 1] & 0x3F);
-        }
-        if ((b & 0xF0) == 0xE0 && i + 2 < end) {
-            return (3 << 24)
-                    | ((b & 0x0F) << 12)
-                    | ((text[i + 1] & 0x3F) << 6)
-                    | (text[i + 2] & 0x3F);
-        }
-        if ((b & 0xF8) == 0xF0 && i + 3 < end) {
-            return (4 << 24)
-                    | ((b & 0x07) << 18)
-                    | ((text[i + 1] & 0x3F) << 12)
-                    | ((text[i + 2] & 0x3F) << 6)
-                    | (text[i + 3] & 0x3F);
-        }
-        return (1 << 24) | 0xFFFD;
     }
 }

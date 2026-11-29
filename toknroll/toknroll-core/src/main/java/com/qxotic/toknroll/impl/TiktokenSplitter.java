@@ -1058,25 +1058,38 @@ final class TiktokenSplitter implements Splitter {
      * for U+FFFD and is one byte long.
      */
     private static int at(byte[] text, int i, int end) {
-        int b = text[i];
-        if (b >= 0) {
-            return (1 << 24) | b;
+        int b0 = text[i];
+        if (b0 >= 0) {
+            return (1 << 24) | b0;
         }
-        if ((b & 0xE0) == 0xC0 && i + 1 < end) {
-            return (2 << 24) | ((b & 0x1F) << 6) | (text[i + 1] & 0x3F);
-        }
-        if ((b & 0xF0) == 0xE0 && i + 2 < end) {
-            return (3 << 24)
-                    | ((b & 0x0F) << 12)
-                    | ((text[i + 1] & 0x3F) << 6)
-                    | (text[i + 2] & 0x3F);
-        }
-        if ((b & 0xF8) == 0xF0 && i + 3 < end) {
-            return (4 << 24)
-                    | ((b & 0x07) << 18)
-                    | ((text[i + 1] & 0x3F) << 12)
-                    | ((text[i + 2] & 0x3F) << 6)
-                    | (text[i + 3] & 0x3F);
+        if ((b0 & 0xE0) == 0xC0 && i + 1 < end) {
+            int b1 = text[i + 1];
+            if ((b1 & 0xC0) == 0x80) {
+                int cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+                if (cp >= 0x80) {
+                    return (2 << 24) | cp;
+                }
+            }
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < end) {
+            int b1 = text[i + 1], b2 = text[i + 2];
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+                int cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+                if (cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF)) {
+                    return (3 << 24) | cp;
+                }
+            }
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < end) {
+            int b1 = text[i + 1], b2 = text[i + 2], b3 = text[i + 3];
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+                int cp =
+                        ((b0 & 0x07) << 18)
+                                | ((b1 & 0x3F) << 12)
+                                | ((b2 & 0x3F) << 6)
+                                | (b3 & 0x3F);
+                if (cp >= 0x10000 && cp <= 0x10FFFF) {
+                    return (4 << 24) | cp;
+                }
+            }
         }
         return (1 << 24) | 0xFFFD;
     }

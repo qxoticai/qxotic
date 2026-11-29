@@ -205,16 +205,22 @@ static int any_busy(void) {   /* the caller holds the gate's lock */
  * batch does to list its workers. A thread entering meanwhile steps back, seeing forking. */
 static void fork_prepare(void) {
     if (forked_by_runtime()) return;
-    __atomic_store_n(&forking, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&forking, 1, __ATOMIC_SEQ_CST);
     for (;;) {
         gate_lock();
-        if (!any_busy()) return;   /* held until fork_done */
+        if (!any_busy()) return;   /* held until fork_parent / fork_child */
         gate_unlock();
         sched_yield();
     }
 }
 
-static void fork_done(void) {
+static void fork_parent(void) {
+    if (forked_by_runtime()) return;
+    __atomic_sub_fetch(&forking, 1, __ATOMIC_SEQ_CST);
+    gate_unlock();
+}
+
+static void fork_child(void) {
     if (forked_by_runtime()) return;
     __atomic_store_n(&forking, 0, __ATOMIC_SEQ_CST);
     gate_unlock();
@@ -384,7 +390,7 @@ static void start(void) {
     pin();
     if (port_tls_create(&key, detach) != 0) { out_of_memory(); return; }
 #ifdef GATE
-    if (pthread_atfork(fork_prepare, fork_done, fork_done) != 0) { out_of_memory(); return; }
+    if (pthread_atfork(fork_prepare, fork_parent, fork_child) != 0) { out_of_memory(); return; }
 #elif defined(REFUSE)
     if (pthread_atfork(NULL, NULL, fork_child) != 0) { out_of_memory(); return; }
 #endif
@@ -451,7 +457,7 @@ static void start(void) {
         else failed("the runtime could not be started (error %d), a new process is needed", rc);
         return;
     }
-    attached(thread);
+    if (!attached(thread)) { isolate = NULL; out_of_memory(); return; }
     /* running from here: a call the log callback makes now, the start's own warning calling back in, goes
      * straight to the runtime instead of into the once that is still running this */
     port_store(&started, 1);

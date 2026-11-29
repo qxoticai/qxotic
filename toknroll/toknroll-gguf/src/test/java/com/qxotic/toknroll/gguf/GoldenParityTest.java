@@ -62,7 +62,8 @@ abstract class GoldenParityTest {
         GGUF gguf;
         try {
             gguf = dataManager.getOrDownloadMetadata(family.cacheKey(), family.ggufUrl());
-        } catch (Exception e) {
+        } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             Assumptions.abort(family.modelRef() + " GGUF metadata unavailable: " + e);
             return;
         }
