@@ -47,9 +47,9 @@ public final class Answers {
         return (A)
                 switch (question) {
                     case Question.Predicate q -> {
-                        if (probabilities.length != 2) {
+                        if (probabilities.length < 2) {
                             throw new IllegalArgumentException(
-                                    "predicate expects 2 probabilities, got "
+                                    "predicate expects at least 2 probabilities, got "
                                             + probabilities.length);
                         }
                         yield new Answer.Predicate(probabilities[1]); // no, yes
