@@ -18,7 +18,90 @@ import java.util.Map;
  */
 public final class ToolCallSyntax {
 
+    /**
+     * Format-instructions block emitted after XML function tool declarations, shared verbatim by
+     * Qwen 3.5 and Nemotron-H templates.
+     */
+    public static final String XML_TOOL_INSTRUCTIONS =
+            "\n\n"
+                + "If you choose to call a function ONLY reply in the following format with NO"
+                + " suffix:\n\n"
+                + "<tool_call>\n"
+                + "<function=example_function_name>\n"
+                + "<parameter=example_parameter_1>\n"
+                + "value_1\n"
+                + "</parameter>\n"
+                + "<parameter=example_parameter_2>\n"
+                + "This is the value for the second parameter\n"
+                + "that can span\n"
+                + "multiple lines\n"
+                + "</parameter>\n"
+                + "</function>\n"
+                + "</tool_call>\n\n"
+                + "<IMPORTANT>\n"
+                + "Reminder:\n"
+                + "- Function calls MUST follow the specified format: an inner"
+                + " <function=...></function> block must be nested within <tool_call></tool_call>"
+                + " XML tags\n"
+                + "- Required parameters MUST be specified\n"
+                + "- You may provide optional reasoning for your function call in natural language"
+                + " BEFORE the function call, but NOT after\n"
+                + "- If there is no function call available, answer the question like normal with"
+                + " your current knowledge and do not tell the user about function calls\n"
+                + "</IMPORTANT>";
+
     private ToolCallSyntax() {}
+
+    /** Validates that messages only contain text plus role-appropriate tool/reasoning parts. */
+    public static void requireTextToolShapes(List<Message> msgs) {
+        for (Message m : msgs) {
+            boolean assistant = m.role().equals(Role.ASSISTANT);
+            boolean tool = m.role().equals(Role.TOOL);
+            for (Content part : m.content()) {
+                boolean ok =
+                        part instanceof Content.Text
+                                || (assistant
+                                        && (part instanceof Content.ToolCall
+                                                || part instanceof Content.Reasoning))
+                                || (tool && part instanceof Content.ToolResult);
+                if (!ok) {
+                    throw new UnsupportedConversation(
+                            m.role().name() + " turn: " + part.getClass().getSimpleName());
+                }
+            }
+        }
+    }
+
+    /** Python {@code s.lstrip('\n')}. */
+    public static String stripLeadingNewlines(String s) {
+        int i = 0;
+        while (i < s.length() && s.charAt(i) == '\n') i++;
+        return s.substring(i);
+    }
+
+    /** Python {@code s.rstrip('\n')}. */
+    public static String stripTrailingNewlines(String s) {
+        int end = s.length();
+        while (end > 0 && s.charAt(end - 1) == '\n') end--;
+        return s.substring(0, end);
+    }
+
+    /** Python {@code s.strip('\n')}. */
+    public static String stripNewlines(String s) {
+        int end = s.length();
+        while (end > 0 && s.charAt(end - 1) == '\n') end--;
+        int start = 0;
+        while (start < end && s.charAt(start) == '\n') start++;
+        return s.substring(start, end);
+    }
+
+    /** Last index of {@code role} in {@code msgs}, or {@code -1}. */
+    public static int lastIndexOfRole(List<Message> msgs, Role role) {
+        for (int i = msgs.size() - 1; i >= 0; i--) {
+            if (msgs.get(i).role().equals(role)) return i;
+        }
+        return -1;
+    }
 
     /**
      * Parse one span's content as a JSON call envelope: a single {@code {name, arguments}} object

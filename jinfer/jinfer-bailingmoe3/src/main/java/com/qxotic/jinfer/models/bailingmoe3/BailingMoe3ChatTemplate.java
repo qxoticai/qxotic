@@ -206,27 +206,16 @@ final class BailingMoe3ChatTemplate implements ChatTemplate {
                         : THINK_OPEN + thought + THINK_CLOSE + message.text();
         int firstClose = content.indexOf(THINK_CLOSE);
         if (firstClose < 0) return new AssistantText("", content);
-        String before = stripTrailingNewlines(content.substring(0, firstClose));
+        String before = ToolCallSyntax.stripTrailingNewlines(content.substring(0, firstClose));
         int lastOpen = before.lastIndexOf(THINK_OPEN);
         String reasoning =
-                stripLeadingNewlines(
+                ToolCallSyntax.stripLeadingNewlines(
                         before.substring(lastOpen < 0 ? 0 : lastOpen + THINK_OPEN.length()));
         int lastClose = content.lastIndexOf(THINK_CLOSE);
         return new AssistantText(
-                stripNewlines(reasoning),
-                stripLeadingNewlines(content.substring(lastClose + THINK_CLOSE.length())));
-    }
-
-    private static String stripNewlines(String text) {
-        return stripTrailingNewlines(stripLeadingNewlines(text));
-    }
-
-    private static String stripLeadingNewlines(String text) {
-        return text.replaceFirst("^\n+", "");
-    }
-
-    private static String stripTrailingNewlines(String text) {
-        return text.replaceFirst("\n+$", "");
+                ToolCallSyntax.stripNewlines(reasoning),
+                ToolCallSyntax.stripLeadingNewlines(
+                        content.substring(lastClose + THINK_CLOSE.length())));
     }
 
     private static String text(Message message) {

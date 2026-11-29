@@ -101,7 +101,7 @@ final class MellumChatTemplate implements ChatTemplate {
         List<Message> msgs = conversation.messages();
         if (msgs.isEmpty())
             throw new UnsupportedConversation("Mellum requires at least one message");
-        requireShapes(msgs);
+        ToolCallSyntax.requireTextToolShapes(msgs);
         PromptWriter out = new PromptWriter(tokenizer, batchCapacity, sink);
         Message system = msgs.getFirst().role().equals(Role.SYSTEM) ? msgs.getFirst() : null;
         if (!conversation.tools().isEmpty()) {
@@ -176,12 +176,16 @@ final class MellumChatTemplate implements ChatTemplate {
     private void writeAssistant(PromptWriter out, Message m, boolean echoReasoning, boolean last) {
         String raw = textWithReasoning(m);
         int close = raw.lastIndexOf("</think>");
-        String content = stripLeading(close < 0 ? raw : raw.substring(close + "</think>".length()));
+        String content =
+                ToolCallSyntax.stripLeadingNewlines(
+                        close < 0 ? raw : raw.substring(close + "</think>".length()));
         String reasoning = "";
         if (close >= 0) {
             String head = raw.substring(0, raw.indexOf("</think>"));
             int open = head.lastIndexOf("<think>");
-            reasoning = stripBoth(open < 0 ? head : head.substring(open + "<think>".length()));
+            reasoning =
+                    ToolCallSyntax.stripNewlines(
+                            open < 0 ? head : head.substring(open + "<think>".length()));
         }
         out.id(imStart).text("assistant\n");
         if (echoReasoning && (last || !reasoning.isEmpty())) {
@@ -226,39 +230,6 @@ final class MellumChatTemplate implements ChatTemplate {
                 text.append("<think>").append(value.text()).append("</think>");
         }
         return text.toString();
-    }
-
-    /** Python {@code s.lstrip('\n')}. */
-    private static String stripLeading(String s) {
-        int i = 0;
-        while (i < s.length() && s.charAt(i) == '\n') i++;
-        return s.substring(i);
-    }
-
-    /** Python {@code s.strip('\n')}. */
-    private static String stripBoth(String s) {
-        int end = s.length();
-        while (end > 0 && s.charAt(end - 1) == '\n') end--;
-        return stripLeading(s.substring(0, end));
-    }
-
-    /** The part shapes the template frames; anything else (media) is rejected loudly. */
-    private static void requireShapes(List<Message> msgs) {
-        for (Message m : msgs) {
-            boolean assistant = m.role().equals(Role.ASSISTANT);
-            boolean tool = m.role().equals(Role.TOOL);
-            for (Content part : m.content()) {
-                boolean ok =
-                        part instanceof Content.Text
-                                || (assistant
-                                        && (part instanceof Content.ToolCall
-                                                || part instanceof Content.Reasoning))
-                                || (tool && part instanceof Content.ToolResult);
-                if (!ok)
-                    throw new UnsupportedConversation(
-                            m.role().name() + " turn: " + part.getClass().getSimpleName());
-            }
-        }
     }
 
     @Override

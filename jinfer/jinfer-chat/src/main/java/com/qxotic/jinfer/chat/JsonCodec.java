@@ -13,6 +13,8 @@ import java.util.Map;
 public final class JsonCodec {
     private static final Json.ParseOptions OPTIONS =
             Json.ParseOptions.defaults().decimalsAsBigDecimal(false);
+    private static final Json.ParseOptions STRICT_OPTIONS =
+            Json.ParseOptions.defaults().decimalsAsBigDecimal(false).failOnDuplicateKeys(true);
 
     private JsonCodec() {}
 
@@ -23,6 +25,14 @@ public final class JsonCodec {
      */
     public static Object parse(String text) {
         return JsonValues.freeze(fromLibrary(Json.parse(text, OPTIONS)));
+    }
+
+    /**
+     * As {@link #parse(String)}, rejecting duplicate object keys and leaving the parsed maps and
+     * lists mutable for server request decoding.
+     */
+    public static Object parseStrictMutable(String text) {
+        return fromLibrary(Json.parse(text, STRICT_OPTIONS));
     }
 
     /**

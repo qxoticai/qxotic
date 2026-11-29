@@ -41,39 +41,6 @@ import java.util.function.Consumer;
  */
 final class Qwen35ChatTemplate implements ChatTemplate {
 
-    /**
-     * The format-instructions block after the declarations - ONE constant, exactly the template's
-     * string; its literal {@code <tool_call>} spellings are emitted as trusted ids, matching the
-     * render+rescan. (Byte-identical to Nemotron's - the two families share the call wire.)
-     */
-    static final String TOOL_INSTRUCTIONS =
-            "\n\n"
-                + "If you choose to call a function ONLY reply in the following format with NO"
-                + " suffix:\n\n"
-                + "<tool_call>\n"
-                + "<function=example_function_name>\n"
-                + "<parameter=example_parameter_1>\n"
-                + "value_1\n"
-                + "</parameter>\n"
-                + "<parameter=example_parameter_2>\n"
-                + "This is the value for the second parameter\n"
-                + "that can span\n"
-                + "multiple lines\n"
-                + "</parameter>\n"
-                + "</function>\n"
-                + "</tool_call>\n\n"
-                + "<IMPORTANT>\n"
-                + "Reminder:\n"
-                + "- Function calls MUST follow the specified format: an inner"
-                + " <function=...></function> block must be nested within <tool_call></tool_call>"
-                + " XML tags\n"
-                + "- Required parameters MUST be specified\n"
-                + "- You may provide optional reasoning for your function call in natural language"
-                + " BEFORE the function call, but NOT after\n"
-                + "- If there is no function call available, answer the question like normal with"
-                + " your current knowledge and do not tell the user about function calls\n"
-                + "</IMPORTANT>";
-
     private final Tokenizer tokenizer;
     private final Multimodal media;
     private final int imStart; // <|im_start|>
@@ -143,7 +110,7 @@ final class Qwen35ChatTemplate implements ChatTemplate {
                 out.flush();
             }
         } else {
-            requireToolShapes(msgs);
+            ToolCallSyntax.requireTextToolShapes(msgs);
             SpecialTokens.require(tokenizer, "<tool_call>");
             SpecialTokens.require(tokenizer, "</tool_call>");
             writeToolConversation(out, conversation, msgs);
@@ -233,7 +200,7 @@ final class Qwen35ChatTemplate implements ChatTemplate {
                 out.text("\n").text(ToolCallSyntax.jinjaJson(tool.definition()));
             }
             out.text("\n</tools>");
-            out.trusted(TOOL_INSTRUCTIONS);
+            out.trusted(ToolCallSyntax.XML_TOOL_INSTRUCTIONS);
             if (sys != null) {
                 String sysText = sys.text().strip();
                 if (!sysText.isEmpty()) out.text("\n\n").text(sysText);
@@ -293,13 +260,16 @@ final class Qwen35ChatTemplate implements ChatTemplate {
                     String head = content.substring(0, at);
                     int open = head.lastIndexOf("<think>");
                     reasoningText =
-                            stripNl(open >= 0 ? head.substring(open + "<think>".length()) : head)
+                            ToolCallSyntax.stripNewlines(
+                                            open >= 0
+                                                    ? head.substring(open + "<think>".length())
+                                                    : head)
                                     .strip();
                 } else {
                     reasoningText = "";
                 }
                 content =
-                        stripLeadingNl(
+                        ToolCallSyntax.stripLeadingNewlines(
                                 at >= 0 ? content.substring(at + "</think>".length()) : content);
             }
             out.id(imStart).text("assistant\n");
@@ -353,25 +323,6 @@ final class Qwen35ChatTemplate implements ChatTemplate {
         return true;
     }
 
-    /** The part shapes the tool flow frames byte-exactly; anything else is rejected. */
-    private static void requireToolShapes(List<Message> msgs) {
-        for (Message m : msgs) {
-            boolean assistant = m.role().equals(Role.ASSISTANT);
-            boolean tool = m.role().equals(Role.TOOL);
-            for (Content part : m.content()) {
-                boolean ok =
-                        part instanceof Content.Text
-                                || (assistant
-                                        && (part instanceof Content.ToolCall
-                                                || part instanceof Content.Reasoning))
-                                || (tool && part instanceof Content.ToolResult);
-                if (!ok)
-                    throw new UnsupportedConversation(
-                            m.role().name() + " turn: " + part.getClass().getSimpleName());
-            }
-        }
-    }
-
     /**
      * The template keeps only the text after the last {@code </think>}, leading newlines stripped:
      * {@code content.split('</think>')[-1].lstrip('\n')}.
@@ -379,21 +330,7 @@ final class Qwen35ChatTemplate implements ChatTemplate {
     private static String stripThinking(String content) {
         int at = content.lastIndexOf("</think>");
         if (at < 0) return content;
-        return stripLeadingNl(content.substring(at + "</think>".length()));
-    }
-
-    /** Python {@code lstrip('\n')}. */
-    private static String stripLeadingNl(String s) {
-        int i = 0;
-        while (i < s.length() && s.charAt(i) == '\n') i++;
-        return s.substring(i);
-    }
-
-    /** The template's {@code rstrip('\n')} + {@code lstrip('\n')} around the think split. */
-    private static String stripNl(String s) {
-        int end = s.length();
-        while (end > 0 && s.charAt(end - 1) == '\n') end--;
-        return stripLeadingNl(s.substring(0, end));
+        return ToolCallSyntax.stripLeadingNewlines(content.substring(at + "</think>".length()));
     }
 
     @Override

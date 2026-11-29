@@ -61,27 +61,83 @@ public final class Models {
 
     private Models() {}
 
-    // The in-repo provider classes, for the SHADING fallback below and its drift test. Absent
-    // classes are silently skipped, so this list is a superset of any given classpath.
-    private static final List<String> KNOWN_PROVIDER_CLASSES =
+    // Single source of truth for in-repo model ports: provider class (for shading fallback +
+    // drift test), Maven artifact, and architecture prefixes (for missing-port diagnostics).
+    private record Port(String providerClass, String artifact, List<String> archPrefixes) {}
+
+    private static final List<Port> KNOWN_PORTS =
             List.of(
-                    "com.qxotic.jinfer.models.llama.LlamaProvider",
-                    "com.qxotic.jinfer.models.llama.GraniteProvider",
-                    "com.qxotic.jinfer.models.gemma4.Gemma4Provider",
-                    "com.qxotic.jinfer.models.gemmaembedding2.GemmaEmbedding2Provider",
-                    "com.qxotic.jinfer.models.lfm2.Lfm2Provider",
-                    "com.qxotic.jinfer.models.lfm3.Lfm3Provider",
-                    "com.qxotic.jinfer.models.qwen3.Qwen3Provider",
-                    "com.qxotic.jinfer.models.qwen35.Qwen35Provider",
-                    "com.qxotic.jinfer.models.bailingmoe3.BailingMoe3Provider",
-                    "com.qxotic.jinfer.models.inkling2.Inkling2Provider",
-                    "com.qxotic.jinfer.models.laguna.LagunaProvider",
-                    "com.qxotic.jinfer.models.mellum.MellumProvider",
-                    "com.qxotic.jinfer.models.nemotronh.NemotronHProvider",
-                    "com.qxotic.jinfer.models.gptoss.GptOssProvider",
-                    "com.qxotic.jinfer.models.inflect2.Inflect2Provider",
-                    "com.qxotic.jinfer.models.kokoro.KokoroProvider",
-                    "com.qxotic.jinfer.models.parakeet.ParakeetProvider");
+                    new Port(
+                            "com.qxotic.jinfer.models.llama.LlamaProvider",
+                            "com.qxotic:jinfer-llama",
+                            List.of("llama", "minicpm", "mistral3", "smollm3")),
+                    new Port(
+                            "com.qxotic.jinfer.models.llama.GraniteProvider",
+                            "com.qxotic:jinfer-llama",
+                            List.of("granite")),
+                    new Port(
+                            "com.qxotic.jinfer.models.gemma4.Gemma4Provider",
+                            "com.qxotic:jinfer-gemma4",
+                            List.of("gemma4")),
+                    new Port(
+                            "com.qxotic.jinfer.models.gemmaembedding2.GemmaEmbedding2Provider",
+                            "com.qxotic:jinfer-gemma-embedding2",
+                            List.of("gemma-embedding2")),
+                    new Port(
+                            "com.qxotic.jinfer.models.lfm2.Lfm2Provider",
+                            "com.qxotic:jinfer-lfm2",
+                            List.of("lfm")),
+                    new Port(
+                            "com.qxotic.jinfer.models.lfm3.Lfm3Provider",
+                            "com.qxotic:jinfer-lfm3",
+                            List.of("lfm3")),
+                    new Port(
+                            "com.qxotic.jinfer.models.qwen3.Qwen3Provider",
+                            "com.qxotic:jinfer-qwen3",
+                            List.of("qwen3")),
+                    new Port(
+                            "com.qxotic.jinfer.models.qwen35.Qwen35Provider",
+                            "com.qxotic:jinfer-qwen35",
+                            List.of("qwen35")),
+                    new Port(
+                            "com.qxotic.jinfer.models.bailingmoe3.BailingMoe3Provider",
+                            "com.qxotic:jinfer-bailingmoe3",
+                            List.of("bailingmoe3")),
+                    new Port(
+                            "com.qxotic.jinfer.models.inkling2.Inkling2Provider",
+                            "com.qxotic:jinfer-inkling2",
+                            List.of("inkling2_loop")),
+                    new Port(
+                            "com.qxotic.jinfer.models.laguna.LagunaProvider",
+                            "com.qxotic:jinfer-laguna",
+                            List.of("laguna")),
+                    new Port(
+                            "com.qxotic.jinfer.models.mellum.MellumProvider",
+                            "com.qxotic:jinfer-mellum",
+                            List.of("mellum")),
+                    new Port(
+                            "com.qxotic.jinfer.models.nemotronh.NemotronHProvider",
+                            "com.qxotic:jinfer-nemotronh",
+                            List.of("nemotron_h")),
+                    new Port(
+                            "com.qxotic.jinfer.models.gptoss.GptOssProvider",
+                            "com.qxotic:jinfer-gptoss",
+                            List.of("gpt-oss")),
+                    new Port(
+                            "com.qxotic.jinfer.models.inflect2.Inflect2Provider",
+                            "com.qxotic:jinfer-inflect2",
+                            List.of("inflect")),
+                    new Port(
+                            "com.qxotic.jinfer.models.kokoro.KokoroProvider",
+                            "com.qxotic:jinfer-kokoro",
+                            List.of("kokoro")),
+                    new Port(
+                            "com.qxotic.jinfer.models.parakeet.ParakeetProvider",
+                            "com.qxotic:jinfer-parakeet",
+                            List.of("parakeet")));
+
+    private static final List<String> KNOWN_PROVIDER_CLASSES =
+            KNOWN_PORTS.stream().map(Port::providerClass).toList();
 
     private static final List<ModelProvider> PROVIDERS = discover();
 
@@ -482,31 +538,6 @@ public final class Models {
                             + " parts first: llama.cpp's llama-gguf-split --merge <part1> <out>");
     }
 
-    // arch (or prefix) -> the Maven artifact that provides it. DIAGNOSTICS ONLY - dispatch never
-    // reads this; it exists so "unsupported architecture" can name the jar to add.
-    private static final Map<String, String> PORT_ARTIFACTS =
-            Map.ofEntries(
-                    Map.entry("bailingmoe3", "com.qxotic:jinfer-bailingmoe3"),
-                    Map.entry("gemma4", "com.qxotic:jinfer-gemma4"),
-                    Map.entry("gemma-embedding2", "com.qxotic:jinfer-gemma-embedding2"),
-                    Map.entry("gpt-oss", "com.qxotic:jinfer-gptoss"),
-                    Map.entry("inkling2_loop", "com.qxotic:jinfer-inkling2"),
-                    Map.entry("laguna", "com.qxotic:jinfer-laguna"),
-                    Map.entry("lfm", "com.qxotic:jinfer-lfm2"),
-                    Map.entry("lfm3", "com.qxotic:jinfer-lfm3"),
-                    Map.entry("llama", "com.qxotic:jinfer-llama"),
-                    Map.entry("mellum", "com.qxotic:jinfer-mellum"),
-                    Map.entry("granite", "com.qxotic:jinfer-llama"),
-                    Map.entry("minicpm", "com.qxotic:jinfer-llama"),
-                    Map.entry("mistral3", "com.qxotic:jinfer-llama"),
-                    Map.entry("smollm3", "com.qxotic:jinfer-llama"),
-                    Map.entry("nemotron_h", "com.qxotic:jinfer-nemotronh"),
-                    Map.entry("qwen3", "com.qxotic:jinfer-qwen3"),
-                    Map.entry("qwen35", "com.qxotic:jinfer-qwen35"),
-                    Map.entry("inflect", "com.qxotic:jinfer-inflect2"),
-                    Map.entry("kokoro", "com.qxotic:jinfer-kokoro"),
-                    Map.entry("parakeet", "com.qxotic:jinfer-parakeet"));
-
     /**
      * The provider for {@code arch} among {@code providers}, or null: highest {@link
      * ModelProvider#priority()} wins (a third-party override REPLACES a bundled port by declaring a
@@ -552,11 +583,18 @@ public final class Models {
      * {@code qwen35moe} names qwen35, not qwen3 - deterministic, not the map's per-run hash order.
      */
     static String artifactFor(String arch) {
-        String best = null;
-        for (String key : PORT_ARTIFACTS.keySet()) {
-            if (arch.startsWith(key) && (best == null || key.length() > best.length())) best = key;
+        String bestKey = null;
+        String bestArtifact = null;
+        for (Port port : KNOWN_PORTS) {
+            for (String prefix : port.archPrefixes()) {
+                if (arch.startsWith(prefix)
+                        && (bestKey == null || prefix.length() > bestKey.length())) {
+                    bestKey = prefix;
+                    bestArtifact = port.artifact();
+                }
+            }
         }
-        return best == null ? null : PORT_ARTIFACTS.get(best);
+        return bestArtifact;
     }
 
     /** A numeric metadata value whatever its GGUF width (split.* is UINT16 in the wild). */

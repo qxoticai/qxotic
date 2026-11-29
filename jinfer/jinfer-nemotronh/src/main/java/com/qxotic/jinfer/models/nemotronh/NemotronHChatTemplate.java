@@ -58,39 +58,6 @@ final class NemotronHChatTemplate implements ChatTemplate {
         }
     }
 
-    /**
-     * The format-instructions block after the declarations - ONE constant, exactly the template's
-     * string: {@link PromptWriter#trusted} mints the literal {@code <tool_call>} spellings (example
-     * and reminder alike) as ids, matching the render+rescan.
-     */
-    static final String TOOL_INSTRUCTIONS =
-            "\n\n"
-                + "If you choose to call a function ONLY reply in the following format with NO"
-                + " suffix:\n\n"
-                + "<tool_call>\n"
-                + "<function=example_function_name>\n"
-                + "<parameter=example_parameter_1>\n"
-                + "value_1\n"
-                + "</parameter>\n"
-                + "<parameter=example_parameter_2>\n"
-                + "This is the value for the second parameter\n"
-                + "that can span\n"
-                + "multiple lines\n"
-                + "</parameter>\n"
-                + "</function>\n"
-                + "</tool_call>\n\n"
-                + "<IMPORTANT>\n"
-                + "Reminder:\n"
-                + "- Function calls MUST follow the specified format: an inner"
-                + " <function=...></function> block must be nested within <tool_call></tool_call>"
-                + " XML tags\n"
-                + "- Required parameters MUST be specified\n"
-                + "- You may provide optional reasoning for your function call in natural language"
-                + " BEFORE the function call, but NOT after\n"
-                + "- If there is no function call available, answer the question like normal with"
-                + " your current knowledge and do not tell the user about function calls\n"
-                + "</IMPORTANT>";
-
     private final Tokenizer tokenizer;
     private final Dialect dialect;
     private final int imStart; // <|im_start|>
@@ -135,13 +102,13 @@ final class NemotronHChatTemplate implements ChatTemplate {
         // are offered on THIS request (the server's lowering shape carries history without them)
         boolean toolTurns = msgs.stream().anyMatch(m -> m.role().equals(Role.TOOL));
         if (conversation.tools().isEmpty() && plainShape(msgs) && !toolTurns) {
-            int lastUser = lastUser(msgs);
+            int lastUser = ToolCallSyntax.lastIndexOfRole(msgs, Role.USER);
             for (int i = 0; i < msgs.size(); i++) {
                 writePlainTurn(out, msgs.get(i), i < lastUser);
                 out.flush();
             }
         } else {
-            requireToolShapes(msgs);
+            ToolCallSyntax.requireTextToolShapes(msgs);
             if (toolCall < 0 || toolResponse < 0) {
                 throw new UnsupportedConversation(
                         "tools need the <tool_call> and <tool_response> markers in the vocab");
@@ -169,12 +136,6 @@ final class NemotronHChatTemplate implements ChatTemplate {
         out.add(new Message(Role.SYSTEM, dialect.defaultSystem()));
         out.addAll(msgs);
         return out;
-    }
-
-    private static int lastUser(List<Message> msgs) {
-        int last = -1;
-        for (int i = 0; i < msgs.size(); i++) if (msgs.get(i).role().equals(Role.USER)) last = i;
-        return last;
     }
 
     /**
@@ -257,14 +218,14 @@ final class NemotronHChatTemplate implements ChatTemplate {
         Message sys = msgs.get(0).role().equals(Role.SYSTEM) ? msgs.get(0) : null;
         String sysText = sys != null ? sys.text() : dialect.defaultSystem();
         List<Message> loop = sys != null ? msgs.subList(1, msgs.size()) : msgs;
-        int lastUser = lastUser(loop);
+        int lastUser = ToolCallSyntax.lastIndexOfRole(loop, Role.USER);
 
         // system turn: message text, then declarations + instructions when tools are offered
         out.id(imStart).text("system\n").text(sysText);
         if (!conversation.tools().isEmpty()) {
             if (!sysText.isEmpty()) out.text("\n\n");
             out.text(NemotronToolSyntax.declarations(conversation.tools()));
-            out.trusted(TOOL_INSTRUCTIONS);
+            out.trusted(ToolCallSyntax.XML_TOOL_INSTRUCTIONS);
         }
         out.id(imEnd).text("\n");
 
@@ -332,25 +293,6 @@ final class NemotronHChatTemplate implements ChatTemplate {
             }
         }
         return true;
-    }
-
-    /** The part shapes the tool flow frames byte-exactly; anything else is rejected. */
-    private static void requireToolShapes(List<Message> msgs) {
-        for (Message m : msgs) {
-            boolean assistant = m.role().equals(Role.ASSISTANT);
-            boolean tool = m.role().equals(Role.TOOL);
-            for (Content part : m.content()) {
-                boolean ok =
-                        part instanceof Content.Text
-                                || (assistant
-                                        && (part instanceof Content.ToolCall
-                                                || part instanceof Content.Reasoning))
-                                || (tool && part instanceof Content.ToolResult);
-                if (!ok)
-                    throw new UnsupportedConversation(
-                            m.role().name() + " turn: " + part.getClass().getSimpleName());
-            }
-        }
     }
 
     @Override
