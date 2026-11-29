@@ -188,7 +188,7 @@ class JamBackendParityTest {
 
         assertEquals(JAM.OK, run(backend, w, a, r, m, n, k), name + " status");
         for (int j = 0; j < n; j++)
-            for (int i = 0; i < m; i += 7) {
+            for (int i = 0; i < m; i++) {
                 double[] ref = QuantWeights.refDot(w, av, i, j, k); // [dot, sumAbs]
                 float got = r.get(ValueLayout.JAVA_FLOAT_UNALIGNED, ((long) j * m + i) * 4);
                 assertEquals(
@@ -457,7 +457,7 @@ class JamBackendParityTest {
                         k),
                 name + " status");
         for (int j = 0; j < n; j++)
-            for (int i = 0; i < m; i += 7) {
+            for (int i = 0; i < m; i++) {
                 double[] ref =
                         QuantWeights.refDot(
                                 w, av, r0 + i, j, k); // reference row is r0+i in the tall weight
@@ -870,18 +870,6 @@ class JamBackendParityTest {
                     }
                 }
         }
-    }
-
-    // ---- 5. tile selection is a valid code and consistent with the vector width ----
-
-    @Test
-    void tileSelectionSane() {
-        assertTrue(
-                Q8Kernel.tileCode() >= 0 && Q8Kernel.tileCode() <= 12,
-                "TILE_CODE in [0,12], was " + Q8Kernel.tileCode());
-        assertTrue(
-                !VectorSupport.IS_512 || Q8Kernel.tileCode() <= 5,
-                "IS_512 implies a 512-bit tile code (<=5)");
     }
 
     /**

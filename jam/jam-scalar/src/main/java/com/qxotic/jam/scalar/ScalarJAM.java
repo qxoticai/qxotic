@@ -59,15 +59,14 @@ public final class ScalarJAM implements JAM {
         if (at != F32 || rt != F32) return EUNSUPPORTED;
         GGMLType t = GGMLType.byCode(wt);
         if (t == null) return EUNSUPPORTED;
-        if (m < 0
-                || n < 0
-                || k < 0
+        if (m <= 0
+                || n <= 0
+                || k <= 0
                 || k % t.elementsPerBlock() != 0
                 || ldw % t.elementsPerBlock() != 0
                 || ldw < k
                 || lda < k
                 || ldr < m) return EINVAL;
-        if (m == 0 || n == 0) return OK;
         MemoryChecks.requireWritable(r, "result R");
         // heap operands are fine here (every access is a checked accessor); the bounds are checked
         // up front all the same, so an undersized operand is refused whole, not mid-kernel

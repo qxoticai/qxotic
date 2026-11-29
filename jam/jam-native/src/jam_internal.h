@@ -2,10 +2,14 @@
 #define JAM_INTERNAL_H
 
 #include "jam.h"
+#include <float.h>    /* FLT_MAX */
 #include <stddef.h>   /* size_t */
 #include <stdint.h>   /* int8_t / int32_t */
 #include <stdlib.h>
 #include <string.h>
+
+/* Below this, 127/amax or 1/(amax/127) overflows float to +INF; treat the block as zero. */
+#define JAM_Q8_AMAX_MIN (128.0f / FLT_MAX)
 
 /* Internal names for the int32_t values jam.h passes, saying what each one holds. */
 typedef int32_t jam_status;   /* JAM_OK or a JAM_E* code */
@@ -336,6 +340,8 @@ void jam_mm_q6k_neon(void* job, int rb, int re, int tid);
 void jam_mm_nvfp4_neon(void* job, int rb, int re, int tid);               /* NVFP4: FP4 LUT + per-16 E4M3 */
 void jam_mm_q1_0_neon(void* job, int rb, int re, int tid);                /* Q1_0: b2b sign expand, vmull dot */
 void jam_mm_lowbit_neon(void* job, int rb, int re, int tid);              /* Q2_0/PQ2_0/PTQ1_0: row to codes, vmull dot */
+void jam_mm_f16_neon(void* job, int rb, int re, int tid);                 /* F16/BF16 dense, widen + FMA */
+void jam_mm_bf16_neon(void* job, int rb, int re, int tid);
 #endif
 #ifdef JAM_HAVE_DOTPROD
 void jam_mm_q8_0_dotprod(void* job, int a_begin, int a_end, int tid);      /* vdotq_s32 (sdot) */
@@ -357,8 +363,6 @@ void jam_mm_mxfp4_packed_dotprod(void* job, int gb, int ge, int tid);
 void jam_mm_q4k_packed_dotprod(void* job, int gb, int ge, int tid);        /*   ranges, KTN=4 column tile */
 void jam_mm_q5k_packed_dotprod(void* job, int gb, int ge, int tid);
 void jam_mm_q6k_packed_dotprod(void* job, int gb, int ge, int tid);
-void jam_mm_f16_neon(void* job, int rb, int re, int tid);                  /* F16/BF16 dense, widen + FMA */
-void jam_mm_bf16_neon(void* job, int rb, int re, int tid);
 void jam_mm_nvfp4_dotprod(void* job, int rb, int re, int tid);            /* NVFP4 sdot */
 void jam_mm_q1_0_dotprod(void* job, int rb, int re, int tid);             /* Q1_0 sdot */
 void jam_mm_lowbit_dotprod(void* job, int rb, int re, int tid);           /* Q2_0/PQ2_0/PTQ1_0 sdot */
@@ -385,6 +389,9 @@ void jam_mm_lowbit_i8mm(void* job, int rb, int re, int tid);               /* lo
 
 /* ---- Metal GPU backend (Apple aarch64, chosen by JAM_ISA_AUTO). A different executor, not a CPU
  * row-range kernel: jam_mm routes supported types to it before the pool path. In jam_metal.mm. ---- */
+/* Internal context constructor allowing the JNI binding to pass metal_resident without a global. */
+jam_context* jam_context_new_with(const jam_context_options* options, int metal_resident);
+
 #ifdef JAM_HAVE_METAL
 typedef struct jam_metal jam_metal;
 #ifdef __cplusplus
@@ -392,8 +399,7 @@ extern "C" {              /* jam_metal.mm is Objective-C++: match the extern "C"
 #endif
 extern int jam_debug;            /* JAM_DEBUG, read as the library loads (jam.c): Metal's failures on stderr */
 extern int jam_metal_profile;    /* JAM_METAL_PROFILE, read with it: per-call timings at context free and exit */
-extern int jam_metal_resident;   /* 0: no residency set for the shares (jam_metal.mm) */
-jam_metal* jam_metal_create(void);
+jam_metal* jam_metal_create(int resident);
 void       jam_metal_destroy(jam_metal* m);
 jam_status jam_metal_mm(jam_metal* m, const void* a, jam_dtype at, int lda,
                         const void* b, jam_dtype bt, int ldb, void* c, jam_dtype ct, int ldc,

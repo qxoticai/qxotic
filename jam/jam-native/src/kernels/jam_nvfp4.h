@@ -22,6 +22,7 @@ typedef struct __attribute__((packed)) { uint8_t d[4]; uint8_t qs[32]; } jam_nvf
 /* UE4M3 (unsigned OCP FP8 E4M3) -> float, matching ggml_ue4m3_to_fp32: bit 7 ignored; 0 and 0x7F -> 0;
  * normal (1 + m/8)·2^(e-7); subnormal (e == 0) m·2^-9; times the codes' half. */
 static inline float jam_ue4m3_to_float(uint8_t x) {
+    x &= 0x7F;
     if (x == 0 || x == 0x7F) return 0.0f;
     int e = (x >> 3) & 0xF, m = x & 0x7;
     return 0.5f * (e ? ldexpf(1.0f + (float) m / 8.0f, e - 7) : ldexpf((float) m, -9));

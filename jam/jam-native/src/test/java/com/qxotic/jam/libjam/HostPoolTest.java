@@ -11,6 +11,7 @@ import com.qxotic.jam.JAM;
 import com.qxotic.jam.internal.GGMLType;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -373,6 +374,40 @@ class HostPoolTest {
             }
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void phase1FailureSkipsPhase2AndLeavesOutputUntouched() {
+        var calls = new AtomicInteger();
+        JAM.Parallel failPhase1 =
+                new JAM.Parallel() {
+                    @Override
+                    public void run(int count, Job body) {
+                        calls.incrementAndGet();
+                        throw new IllegalStateException("phase 1 boom");
+                    }
+
+                    @Override
+                    public int width() {
+                        return 2;
+                    }
+                };
+        try (Arena ar = Arena.ofShared();
+                NativeJAM jam = NativeJAM.create(failPhase1)) {
+            int m = 64, n = 4, k = 64;
+            MemorySegment w = ar.allocate(m * GGMLType.byCode(JAM.Q8_0).rowBytes(k));
+            MemorySegment a = ar.allocate((long) n * k * Float.BYTES);
+            MemorySegment c = ar.allocate((long) m * n * Float.BYTES);
+            for (int i = 0; i < m * n; i++) c.setAtIndex(ValueLayout.JAVA_FLOAT, i, 42f);
+            IllegalStateException e =
+                    assertThrows(
+                            IllegalStateException.class, () -> jam.mm(w, a, c, JAM.Q8_0, m, n, k));
+            assertEquals("phase 1 boom", e.getMessage());
+            assertEquals(1, calls.get(), "phase 2 must not execute after phase 1 failed");
+            for (int i = 0; i < m * n; i++) {
+                assertEquals(42f, c.getAtIndex(ValueLayout.JAVA_FLOAT, i), 0f);
+            }
         }
     }
 }

@@ -15,17 +15,12 @@ Java_com_qxotic_jam_libjam_NativeJAM_newJni(JNIEnv* env, jclass cls, jint thread
                                             jlong parallel, jlong user, jboolean metal_resident)
 {
     (void) env; (void) cls;
-#ifdef JAM_HAVE_METAL
-    jam_metal_resident = metal_resident;
-#else
-    (void) metal_resident;
-#endif
     jam_context_options options = {0};
     options.parallel      = (jam_parallel_fn)(intptr_t) parallel;
     options.parallel_user = (void*)(intptr_t) user;
     options.threads       = threads;
     options.max_isa       = max_isa;
-    return (jlong)(intptr_t) jam_context_new(&options);
+    return (jlong)(intptr_t) jam_context_new_with(&options, metal_resident ? 1 : 0);
 }
 
 JNIEXPORT void JNICALL

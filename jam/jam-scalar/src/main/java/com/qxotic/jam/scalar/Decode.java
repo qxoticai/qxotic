@@ -187,7 +187,7 @@ final class Decode {
     static void mxfp4(byte[] q, int count, float[] out, int at) {
         for (int o = at, p = 0, end = at + count; o < end; o += 32, p += 17) {
             int e8 = q[p] & 0xFF;
-            float dhalf = 0.5f * Float.intBitsToFloat(e8 == 0 ? 0x00400000 : e8 << 23);
+            float dhalf = Float.intBitsToFloat(e8 < 2 ? (0x00200000 << e8) : ((e8 - 1) << 23));
             int s = p + 1, hi = o + 16;
             for (int e = 0; e < 16; e++) {
                 int b = q[s + e] & 0xFF;
@@ -282,6 +282,7 @@ final class Decode {
     /** NVFP4 per-16 scale, as ggml_ue4m3_to_fp32: bit 7 ignored, halved for the doubled codes. */
     @AlwaysInline("one call per 16 elements")
     private static float ue4m3(int x) {
+        x &= 0x7F;
         if (x == 0 || x == 0x7F) return 0f;
         int e = (x >> 3) & 0xF, m = x & 0x7;
         return 0.5f * (e != 0 ? Math.scalb(1f + m / 8f, e - 7) : Math.scalb((float) m, -9));

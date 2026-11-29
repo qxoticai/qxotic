@@ -92,7 +92,7 @@ INLINE float absmax(const float* x, int n) {                  /* n a multiple of
     __m512 m = _mm512_setzero_ps();
     for (int i = 0; i < n; i += 16) m = _mm512_max_ps(m, _mm512_abs_ps(_mm512_loadu_ps(x + i)));
     const float amax = _mm512_reduce_max_ps(m);
-    return amax < FLT_MIN ? 0.0f : amax;
+    return amax < JAM_Q8_AMAX_MIN ? 0.0f : amax;
 }
 
 /* what maps [-amax, amax] onto the s8 codes; an all-zero stretch quantizes to zeros */

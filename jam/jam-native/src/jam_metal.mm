@@ -54,7 +54,8 @@ kernel void mxfp4_mm(device const uchar* A [[buffer(0)]], device const float* B 
     device const uchar* wrow = A + (size_t)i*(ldw/32)*17;
     for (int b=0;b<nb;++b){
         device const uchar* blk = wrow + (size_t)b*17;
-        float dh = 0.5f * exp2(float(blk[0]) - 127.0f);
+        uint e = blk[0];
+        float dh = as_type<float>(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23));
         device const uchar* qs = blk+1;
         float wq[32]; for (int e=0;e<16;++e){ wq[e]=dh*MXFP4_LUT[qs[e]&0xF]; wq[e+16]=dh*MXFP4_LUT[qs[e]>>4]; }
         for (int c=0;c<TN;++c){ int j=j0+c; if (j>=n) break;
@@ -595,7 +596,7 @@ static int g_profile_atexit;
 static pid_t g_profile_pid;   /* the process that registered it: a forked child's exit prints nothing */
 static void jam_metal_profile_atexit(void);
 
-extern "C" jam_metal* jam_metal_create(void) {
+extern "C" jam_metal* jam_metal_create(int resident) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return NULL;
@@ -613,7 +614,7 @@ extern "C" jam_metal* jam_metal_create(void) {
         if (!m) { [lib release]; [dev release]; return NULL; }
         m->dev   = dev;                                  /* +1 from Create, owned */
         m->queue = [dev newCommandQueue];
-        if (jam_metal_resident) if (@available(macOS 15.0, *)) {
+        if (resident) if (@available(macOS 15.0, *)) {
             MTLResidencySetDescriptor* rd=[MTLResidencySetDescriptor new];
             id<MTLResidencySet> set=[dev newResidencySetWithDescriptor:rd error:NULL];
             [rd release];

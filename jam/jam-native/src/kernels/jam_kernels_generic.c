@@ -86,6 +86,7 @@ void jam_q8_0_requant(void* arg, int rb, int re, int tid) {
             float32x4_t v[8], mx = vdupq_n_f32(0);
             for (int h = 0; h < 8; ++h) { v[h] = vld1q_f32(b + 4 * h); mx = vmaxq_f32(mx, vabsq_f32(v[h])); }
             float amax = vmaxvq_f32(mx);
+            if (amax < JAM_Q8_AMAX_MIN) amax = 0.0f;
             float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
             int32x4_t r[8], s = vdupq_n_s32(0);
             for (int h = 0; h < 8; ++h) { r[h] = vcvtnq_s32_f32(vmulq_n_f32(v[h], id)); s = vaddq_s32(s, r[h]); }
@@ -97,7 +98,7 @@ void jam_q8_0_requant(void* arg, int rb, int re, int tid) {
 #else
             float amax = 0.0f;
             for (int e = 0; e < 32; ++e) { float a = fabsf(b[e]); if (a > amax) amax = a; }
-            if (amax < FLT_MIN) amax = 0.0f;   /* 1 / a subnormal d overflows: an all-zero block */
+            if (amax < JAM_Q8_AMAX_MIN) amax = 0.0f;
             float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
             int sum = 0;
             for (int e = 0; e < 32; ++e) {

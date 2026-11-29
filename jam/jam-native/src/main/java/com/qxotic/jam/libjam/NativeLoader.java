@@ -6,6 +6,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.Locale;
 
 /**
@@ -73,17 +76,25 @@ final class NativeLoader {
                 InputStream sum = NativeLoader.class.getResourceAsStream(res + ".sha256")) {
             if (sum == null) throw new UnsatisfiedLinkError("jam: " + res + ".sha256 missing");
             String sha = new String(sum.readNBytes(64), StandardCharsets.US_ASCII);
+            if (!isSha256Hex(sha)) {
+                throw new UnsatisfiedLinkError("jam: invalid " + res + ".sha256");
+            }
             Path path = cacheDir().resolve(sha).resolve(lib);
-            if (!Files.exists(path)) {
+            if (!isVerifiedCopy(path, sha)) {
                 Files.createDirectories(path.getParent());
                 // write aside, then rename: a concurrent run never sees a half-written file
                 Path part = Files.createTempFile(path.getParent(), lib, ".part");
                 Files.copy(src, part, StandardCopyOption.REPLACE_EXISTING);
                 try {
-                    Files.move(part, path, StandardCopyOption.ATOMIC_MOVE);
+                    Files.move(
+                            part,
+                            path,
+                            StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
                 } catch (IOException e) {
-                    // Windows: another run's copy is in place (and loaded), so use it
-                    Files.delete(part);
+                    // Windows: another run's copy is in place (and loaded); verify it before use
+                    Files.deleteIfExists(part);
+                    if (!isVerifiedCopy(path, sha)) throw e;
                 }
             }
             try {
@@ -98,14 +109,35 @@ final class NativeLoader {
         }
     }
 
+    private static boolean isSha256Hex(String sha) {
+        if (sha.length() != 64) return false;
+        for (int i = 0; i < 64; i++) {
+            if (!HexFormat.isHexDigit(sha.charAt(i))) return false;
+        }
+        return true;
+    }
+
+    private static boolean isVerifiedCopy(Path path, String expectedSha) {
+        if (!Files.exists(path) || Files.isSymbolicLink(path)) return false;
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (InputStream fileIn = Files.newInputStream(path)) {
+                byte[] buf = new byte[8192];
+                for (int n; (n = fileIn.read(buf)) >= 0; ) md.update(buf, 0, n);
+            }
+            return expectedSha.equalsIgnoreCase(HexFormat.of().formatHex(md.digest()));
+        } catch (IOException | NoSuchAlgorithmException e) {
+            return false;
+        }
+    }
+
     /**
      * Where extracted libraries live: {@code jinfer/jam} in the user's cache directory, found as
      * jinfer finds its own ({@code $XDG_CACHE_HOME} or {@code ~/.cache} on Linux, {@code
      * ~/Library/Caches} on macOS, {@code %LOCALAPPDATA%} on Windows), so it is private to the user;
-     * {@code <java.io.tmpdir>/jinfer/jam} when there is no writable one (a container user without a
-     * home), the one place another user could reach.
+     * a private temporary directory when there is no writable home cache.
      */
-    private static Path cacheDir() {
+    private static Path cacheDir() throws IOException {
         String os = os(), home = System.getenv("HOME");
         if (home == null || home.isEmpty() || os.equals("windows"))
             home = System.getProperty("user.home"); // a Windows $HOME is a shell's (Git Bash)
@@ -122,14 +154,15 @@ final class NativeLoader {
                                     ? Path.of(xdg)
                                     : Path.of(home, ".cache");
                 };
-        Path tmp = Path.of(System.getProperty("java.io.tmpdir"), "jinfer", "jam");
         try {
-            return dir.isAbsolute()
-                    ? Files.createDirectories(dir.resolve("jinfer").resolve("jam"))
-                    : tmp;
-        } catch (IOException e) {
-            return tmp;
+            if (dir.isAbsolute())
+                return Files.createDirectories(dir.resolve("jinfer").resolve("jam"));
+        } catch (IOException ignored) {
+            // fall through to a private temp dir
         }
+        Path tmp = Files.createTempDirectory("jinfer-jam-");
+        tmp.toFile().deleteOnExit();
+        return tmp;
     }
 
     /** Whether this jar carries a library for the current OS/arch. */

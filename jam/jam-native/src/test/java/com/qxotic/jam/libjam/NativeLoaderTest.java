@@ -41,6 +41,11 @@ class NativeLoaderTest {
         assertEquals("available=true", probe(classes(), env).strip());
         assertEquals(lib, theOnlyLibraryUnder(cache.resolve("jinfer/jam")));
         assertEquals(written, Files.getLastModifiedTime(lib).toMillis(), "rewritten, not reused");
+
+        // Tampering with the cached library must be detected by SHA-256 and atomically re-extracted
+        Files.writeString(lib, "tampered");
+        assertEquals("available=true", probe(classes(), env).strip());
+        assertTrue(Files.size(lib) > 1024, "tampered library should have been re-extracted");
     }
 
     @Test

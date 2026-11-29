@@ -84,6 +84,43 @@ class ScalarJAMValidationTest {
         }
     }
 
+    @Test
+    void zeroDimensionsReturnEinval() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment w = arena.allocate(weightBytes(), 64);
+            MemorySegment a = arena.allocate(A_BYTES, 64);
+            MemorySegment r = arena.allocate(R_BYTES, 64);
+            assertEquals(
+                    JAM.EINVAL,
+                    SCALAR.mm(w, 0, JAM.Q8_0, K, a, 0, JAM.F32, K, r, 0, JAM.F32, M, 0, N, K));
+            assertEquals(
+                    JAM.EINVAL,
+                    SCALAR.mm(w, 0, JAM.Q8_0, K, a, 0, JAM.F32, K, r, 0, JAM.F32, M, M, 0, K));
+            assertEquals(
+                    JAM.EINVAL,
+                    SCALAR.mm(w, 0, JAM.Q8_0, K, a, 0, JAM.F32, K, r, 0, JAM.F32, M, M, N, 0));
+        }
+    }
+
+    @Test
+    void edgeScalesDecodeConsistentlyForNvfp4AndMxfp4() {
+        // NVFP4 scale 0xFF (bit 7 ignored -> 0x7F -> 0.0f)
+        byte[] nv = new byte[36];
+        nv[0] = (byte) 0xFF;
+        nv[4] = 0x11;
+        float[] nvOut = new float[64];
+        Decode.nvfp4(nv, 64, nvOut, 0);
+        assertEquals(0f, nvOut[0], 0f);
+
+        // MXFP4 scale e=255 -> 0.5 * 2^(255-127) = 2^127 (finite, not +INF/NaN)
+        byte[] mx = new byte[17];
+        mx[0] = (byte) 255;
+        mx[1] = 0x01; // kv[1] = 1 -> 1 * 2^127
+        float[] mxOut = new float[32];
+        Decode.mxfp4(mx, 32, mxOut, 0);
+        assertEquals(Math.scalb(1f, 127), mxOut[0], 0f);
+    }
+
     private static void refused(String operand, Runnable call) {
         IndexOutOfBoundsException e = assertThrows(IndexOutOfBoundsException.class, call::run);
         assertEquals(true, e.getMessage().contains(operand), e.getMessage());

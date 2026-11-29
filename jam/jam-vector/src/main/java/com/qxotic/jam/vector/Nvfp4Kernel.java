@@ -203,6 +203,7 @@ final class Nvfp4Kernel {
      * ignored).
      */
     private static float ue4m3ToFp32(int x) {
+        x &= 0x7F;
         if (x == 0 || x == 0x7F) return 0f;
         int e = (x >>> 3) & 0xF, m = x & 0x7;
         // the codes are twice the E2M1 values: the scale carries the half, as ggml's does

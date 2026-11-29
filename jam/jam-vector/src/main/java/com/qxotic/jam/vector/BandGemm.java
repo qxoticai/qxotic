@@ -173,7 +173,7 @@ final class BandGemm {
     }
 
     /** The blocking of one gemm: k-blocks, panels, token splits and the task numbering. */
-    private static final class Plan {
+    static final class Plan {
         final int n, m, k, kc;
         final int kBlocks, tiles;
         final int panel, tailPanel, bulkRows, bulkPanels, panels;
@@ -189,9 +189,11 @@ final class BandGemm {
             tiles = ceilDiv(n, NR);
             panel = panelRows(kc, m, width);
             // Guided tail: the last ~2 tasks per worker are quarter panels (at least a granule).
+            // Keep bulkRows granule-aligned so every panel start is both 64B- and MR-aligned.
             tailPanel = Math.max(PANEL_GRANULE, panel / 4 / PANEL_GRANULE * PANEL_GRANULE);
-            int tailRows = tailPanel == panel ? 0 : Math.min(m, 2 * width * tailPanel);
-            bulkRows = m - tailRows;
+            int tailTarget = tailPanel == panel ? 0 : Math.min(m, 2 * width * tailPanel);
+            bulkRows = tailTarget == 0 ? m : (m - tailTarget) / PANEL_GRANULE * PANEL_GRANULE;
+            int tailRows = m - bulkRows;
             bulkPanels = ceilDiv(bulkRows, panel);
             panels = bulkPanels + ceilDiv(tailRows, tailPanel);
             // Few panels even at one granule (small m): split the tokens across tasks too.

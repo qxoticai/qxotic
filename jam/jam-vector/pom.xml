@@ -17,8 +17,8 @@
     <maven.deploy.skip>false</maven.deploy.skip>
   </properties>
 
-  <!-- Java Vector API backend: VectorJAM + the per-dtype register-tiled SIMD kernels (relocated from
-       jinfer, segment-based). Picks the tile shape from the CPU + JIT (-Djam.vector.tile). -->
+  <!-- Java Vector API backend: VectorJAM + the per-dtype band-tiled SIMD kernels (segment-based).
+       Picks the band shape from the CPU + JIT (-Djam.vector.band). -->
   <dependencies>
     <dependency>
       <groupId>com.qxotic</groupId>

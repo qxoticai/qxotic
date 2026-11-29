@@ -27,7 +27,6 @@ float jam_ue4m3_lut[256];
 int jam_debug;                         /* JAM_DEBUG: the dispatch on stderr */
 #ifdef JAM_HAVE_METAL
 int jam_metal_profile;                 /* JAM_METAL_PROFILE: Metal's per-call timings on stderr */
-int jam_metal_resident = 1;            /* 0: Metal's shares stay pageable; set by the Java binding */
 #endif
 static _Atomic unsigned g_fork_gen;    /* bumped in every forked child: a context remembers its own */
 
@@ -325,6 +324,11 @@ static void debug_report(const jam_context* c, jam_isa cap) {
 /* ---- context lifecycle ---- */
 
 jam_context* jam_context_new(const jam_context_options* options) {
+    return jam_context_new_with(options, 1);
+}
+
+jam_context* jam_context_new_with(const jam_context_options* options, int metal_resident) {
+    (void) metal_resident;
     const jam_context_options o = options ? *options : (jam_context_options) {0};
     if (!isa_of_this_arch(o.max_isa)) {
         jam_fail(JAM_EINVAL, "max_isa %d is not a level of this architecture (" JAM_ARCH ")", (int) o.max_isa);
@@ -440,6 +444,8 @@ jam_context* jam_context_new(const jam_context_options* options) {
                                 c->mxfp4_kernel = jam_mm_mxfp4_neon;
                                 c->kq[JAM_KQ_Q4K] = jam_mm_q4k_neon;
                                 c->kq[JAM_KQ_Q5K] = jam_mm_q5k_neon; c->kq[JAM_KQ_Q6K] = jam_mm_q6k_neon;
+                                c->dense_f16_kernel = jam_mm_f16_neon;
+                                c->dense_bf16_kernel = jam_mm_bf16_neon;
                                 c->nvfp4_kernel = jam_mm_nvfp4_neon;
                                 c->q1_0_kernel = jam_mm_q1_0_neon; c->lowbit_kernel = jam_mm_lowbit_neon; }
 #endif
@@ -455,8 +461,6 @@ jam_context* jam_context_new(const jam_context_options* options) {
         c->kq_decode[JAM_KQ_Q4K] = jam_gemv_q4k_dotprod_4x1;
         c->kq_decode[JAM_KQ_Q5K] = jam_gemv_q5k_dotprod_4x1;
         c->kq_decode[JAM_KQ_Q6K] = jam_gemv_q6k_dotprod_4x1;
-        c->dense_f16_kernel = jam_mm_f16_neon;   /* widen + FMA; the TU needs dotprod anyway */
-        c->dense_bf16_kernel = jam_mm_bf16_neon;
         c->nvfp4_kernel = jam_mm_nvfp4_dotprod;
         c->q1_0_kernel = jam_mm_q1_0_dotprod; c->lowbit_kernel = jam_mm_lowbit_dotprod;
         c->band4[JAM_Q8_0] = jam_q8_0_band4_dotprod;   c->band4[JAM_Q4_0] = jam_q4_0_band4_dotprod;
@@ -490,7 +494,7 @@ jam_context* jam_context_new(const jam_context_options* options) {
      * silently does too, and so does a forked child: Apple's frameworks are unusable after fork
      * without exec (seen: a child's first Metal context crashed). */
     if ((cap == JAM_ISA_AUTO || cap == JAM_ISA_METAL) && atomic_load(&g_fork_gen) == 0) {
-        c->metal = jam_metal_create();
+        c->metal = jam_metal_create(metal_resident);
         if (c->metal) c->active = JAM_ISA_METAL;
     }
 #endif
@@ -627,6 +631,7 @@ static void guarded_task(int32_t begin, int32_t end, int32_t slot, void* task_da
 
 /* run `fn` over [0,n) via the bound executor (the host's callback, the internal pool, or serially). */
 static void jam_run(jam_context* c, int n, jam_job_fn fn, void* arg) {
+    if (atomic_load(&c->bad_slot)) return;
     if (c->parallel) { jam_guarded g = { c, fn, arg }; c->parallel(n, guarded_task, &g, c->parallel_user); }
     else if (c->ipool)   jam_pool_parallel_for(c->ipool, n, fn, arg);
     else                 fn(arg, 0, n, 0);
@@ -1021,9 +1026,8 @@ static jam_status jam_mm_run(jam_context* ctx,
                 try_vnni_band_256(ctx, w, ldw, a, lda, c, ldc, m, n, k, JAM_Q8_0_BYTES, jam_q8_0_repack_band_avxvnni)) return JAM_OK;
 #endif
 #ifdef JAM_HAVE_AVX2
-            /* pre-VNNI prefill: the 8-row sign-trick band (avx-vnni clients use their own band above) */
-            if (ctx->active == JAM_ISA_AVX2 &&
-                try_band8_avx2(ctx, w, (int64_t)(ldw / JAM_QK) * JAM_Q8_0_BYTES,
+            /* pre-VNNI prefill (AVX2 and AVX-512 without VNNI): the 8-row sign-trick band */
+            if (try_band8_avx2(ctx, w, (int64_t)(ldw / JAM_QK) * JAM_Q8_0_BYTES,
                                a, lda, c, ldc, m, n, k, jam_q8_0_band8_avx2)) return JAM_OK;
 #endif
             /* No Q8_0 packed layout: measured +1.8% only - the plain SDOT stream already sits at the
@@ -1056,8 +1060,7 @@ static jam_status jam_mm_run(jam_context* ctx,
                 try_vnni_band_256(ctx, w, ldw, a, lda, c, ldc, m, n, k, JAM_Q5_0_BYTES, jam_q5_0_repack_band_avxvnni)) return JAM_OK;
 #endif
 #ifdef JAM_HAVE_AVX2
-            if (ctx->active == JAM_ISA_AVX2 &&
-                try_band8_avx2(ctx, w, (int64_t)(ldw / JAM_QK) * JAM_Q5_0_BYTES,
+            if (try_band8_avx2(ctx, w, (int64_t)(ldw / JAM_QK) * JAM_Q5_0_BYTES,
                                a, lda, c, ldc, m, n, k, jam_q5_0_band8_avx2)) return JAM_OK;
 #endif
             if (try_band4_neon(ctx, &q, wt)) return JAM_OK;
@@ -1074,8 +1077,7 @@ static jam_status jam_mm_run(jam_context* ctx,
                 try_vnni_band_256(ctx, w, ldw, a, lda, c, ldc, m, n, k, JAM_Q4_0_BYTES, jam_q4_0_repack_band_avxvnni)) return JAM_OK;
 #endif
 #ifdef JAM_HAVE_AVX2
-            if (ctx->active == JAM_ISA_AVX2 &&
-                try_band8_avx2(ctx, w, (int64_t)(ldw / JAM_QK) * JAM_Q4_0_BYTES,
+            if (try_band8_avx2(ctx, w, (int64_t)(ldw / JAM_QK) * JAM_Q4_0_BYTES,
                                a, lda, c, ldc, m, n, k, jam_q4_0_band8_avx2)) return JAM_OK;
 #endif
             if (try_band4_neon(ctx, &q, wt)) return JAM_OK;

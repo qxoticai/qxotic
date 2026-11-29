@@ -25,7 +25,7 @@ import java.util.Random;
  *   com.qxotic.jam.vector.KernelBench [dtypeFilter] [m] [k] [n,...] [warmup] [reps]
  * </pre>
  *
- * Runs on the calling thread (the provider's inline Parallel), tile via -Djam.vector.tile=...
+ * Runs on the calling thread (the provider's inline Parallel), band shape via -Djam.vector.band=...
  */
 final class KernelBench {
 
@@ -104,10 +104,8 @@ final class KernelBench {
         int reps = args.length > 5 ? Integer.parseInt(args[5]) : 8;
 
         System.out.printf(
-                "vector=%dbit tile=%s(%d) band=%s wide=%s graalJit=%s threads=%d jit=%s%n",
+                "vector=%dbit band=%s wide=%s graalJit=%s threads=%d jit=%s%n",
                 VectorSupport.F_SPECIES.vectorBitSize(),
-                VectorSupport.TILE,
-                VectorSupport.TILE_CODE,
                 BandGemm.BAND,
                 VectorSupport.WIDE_TILE,
                 VectorSupport.GRAAL_JIT,

@@ -406,7 +406,13 @@ static void suite_layout(int dtype, const char* name, int m, int n, int k) {
     int pad = be;                                  /* one extra (garbage) block per row -> ldw = k+pad */
     void* WS = stride_weight(WQ, m, k, pad, be, bb);
     int ldc2 = m + 3;                              /* padded output: 3 gap columns per token */
+    int lda2 = k + 7;                              /* strided activations: 7 poisoned gap floats per token */
     float* B  = malloc(4llu*(size_t)n*k); jam_ref_fill(B,(size_t)n*k,9);
+    float* BS = malloc(4llu*(size_t)n*lda2);
+    for (int t=0;t<n;t++) {
+        memcpy(BS+(size_t)t*lda2, B+(size_t)t*k, 4llu*(size_t)k);
+        for (int g=k;g<lda2;g++) BS[(size_t)t*lda2+g] = NAN;
+    }
     float* Cc = malloc(4llu*(size_t)m*n);          /* tight reference (per context) */
     float* Cs = malloc(4llu*(size_t)m*n);
     float* Cp = malloc(4llu*(size_t)ldc2*n);
@@ -437,8 +443,14 @@ static void suite_layout(int dtype, const char* name, int m, int n, int k) {
         int st3 = jam_mm(CTX[c].c, WQ, dtype, k, B, JAM_F32, k, Cs, JAM_F32, m, m, n, k);
         int bad3=0; for (size_t i=0;i<(size_t)m*n;i++) if (Cc[i]!=Cs[i]) ++bad3;
         if (st3||bad3){ printf("  [FAIL] %-5s re-run %-15s %dx%dx%d bad=%d st=%d\n",name,CTX[c].lbl,m,n,k,bad3,st3); ++g_fail; }
+
+        /* (4) strided activations (lda>k): poisoned NaN gap [k,lda) must be ignored */
+        ++g_checks; memset(Cs,0,4llu*(size_t)m*n);
+        int st4 = jam_mm(CTX[c].c, WQ, dtype, k, BS, JAM_F32, lda2, Cs, JAM_F32, m, m, n, k);
+        int bad4=0; for (size_t i=0;i<(size_t)m*n;i++) if (Cc[i]!=Cs[i]) ++bad4;
+        if (st4||bad4){ printf("  [FAIL] %-5s lda>k  %-15s %dx%dx%d bad=%d st=%d\n",name,CTX[c].lbl,m,n,k,bad4,st4); ++g_fail; }
     }
-    free(WQ); free(WS); free(B); free(Cc); free(Cs); free(Cp);
+    free(WQ); free(WS); free(B); free(BS); free(Cc); free(Cs); free(Cp);
 }
 
 /* Packed twin of suite_layout. Packed rows are always dense (the layout contract fixes ldw == k),
@@ -1092,6 +1104,7 @@ int main(void) {
      * incl. the metal route, n=1 the packed gemvs). */
     for (int ni=0; ni<2; ni++) { int nn = ni ? 1 : 16;
         suite_layout_packed(JAM_Q4_0, "Q4_0p", 36, nn, 64);
+        suite_layout_packed(JAM_MXFP4, "MXFP4p", 36, nn, 64);
         suite_layout_packed(JAM_Q4_K, "Q4_Kp", 36, nn, 256);
         suite_layout_packed(JAM_Q5_K, "Q5_Kp", 36, nn, 256);
         suite_layout_packed(JAM_Q6_K, "Q6_Kp", 36, nn, 256);
@@ -1109,7 +1122,7 @@ int main(void) {
      * rows drive the zero-activation column through the packed GEMV divide guard. */
     suite_adversarial(JAM_Q8_0,"Q8_0",37,8,64);  suite_adversarial(JAM_Q4_0,"Q4_0",36,8,64);
     suite_adversarial(JAM_Q5_0,"Q5_0",37,8,64);  suite_adversarial(JAM_Q5_0,"Q5_0",37,1,64);
-    suite_adversarial(JAM_MXFP4,"MXFP4",37,8,64); suite_adversarial(JAM_NVFP4,"NVFP4",37,8,128);
+    suite_adversarial(JAM_MXFP4,"MXFP4",36,8,64); suite_adversarial(JAM_NVFP4,"NVFP4",37,8,128);
     suite_adversarial(JAM_Q4_K,"Q4_K",36,8,256);  suite_adversarial(JAM_Q5_K,"Q5_K",36,8,256);
     suite_adversarial(JAM_Q6_K,"Q6_K",36,8,256);  suite_adversarial(JAM_F16,"F16",37,8,80);
     suite_adversarial(JAM_BF16,"BF16",37,8,80);   suite_adversarial(JAM_F32,"F32",37,8,80);
@@ -1127,6 +1140,38 @@ int main(void) {
     suite_pack_api();   /* jam_pack_size/jam_pack_abi: the policy oracle the Java packer trusts */
     suite_share();      /* jam_share: a hint - shared and plain calls must match bit for bit */
 
+    /* Tiny-normal & subnormal activation requantizer guard + NVFP4 0xFF / MXFP4 e=255 edge scales. */
+    {
+        float tiny_a[4 * 64];
+        for (int i = 0; i < 4 * 64; ++i) tiny_a[i] = (i & 1) ? FLT_MIN : (FLT_MIN * 0.5f);
+        uint8_t q8_w[4 * 2 * 34]; memset(q8_w, 0, sizeof q8_w);
+        for (int r = 0; r < 4; ++r) for (int b = 0; b < 2; ++b) {
+            uint8_t* p = q8_w + (r * 2 + b) * 34;
+            uint16_t one = jam_ref_f2h(1.0f); memcpy(p, &one, 2);
+            memset(p + 2, 1, 32);
+        }
+        float out[4 * 4];
+        for (int ci = 0; ci < NCTX; ++ci) {
+            for (int i = 0; i < 16; ++i) out[i] = 999.0f;
+            int st = jam_mm(CTX[ci].c, q8_w, JAM_Q8_0, 64, tiny_a, JAM_F32, 64, out, JAM_F32, 4, 4, 4, 64);
+            int ok = (st == JAM_OK);
+            for (int i = 0; i < 16; ++i) if (!isfinite(out[i]) || fabsf(out[i]) > 1e-30f) ok = 0;
+            ++g_checks; if (!ok) { ++g_fail; printf("FAIL tiny-normal requant on ctx %s\n", CTX[ci].lbl); }
+        }
+        /* NVFP4 scale 0xFF (bit 7 ignored -> 0x7F -> 0.0f) and MXFP4 scale e=255 -> 2^127 */
+        uint8_t nv_w[36]; memset(nv_w, 0, sizeof nv_w); nv_w[0] = 0xFF; nv_w[4] = 0x11;
+        uint8_t mx_w[17]; memset(mx_w, 0, sizeof mx_w); mx_w[0] = 255;  mx_w[1] = 0x01;
+        float ones64[64]; for (int i = 0; i < 64; ++i) ones64[i] = 1.0f;
+        float r1 = 99.0f;
+        for (int ci = 0; ci < NCTX; ++ci) {
+            r1 = 99.0f;
+            int st1 = jam_mm(CTX[ci].c, nv_w, JAM_NVFP4, 64, ones64, JAM_F32, 64, &r1, JAM_F32, 1, 1, 1, 64);
+            ++g_checks; if (st1 != JAM_OK || r1 != 0.0f) { ++g_fail; printf("FAIL NVFP4 0xFF on ctx %s: st=%d r=%.6g\n", CTX[ci].lbl, st1, r1); }
+            r1 = 0.0f;
+            int st2 = jam_mm(CTX[ci].c, mx_w, JAM_MXFP4, 32, ones64, JAM_F32, 32, &r1, JAM_F32, 1, 1, 1, 32);
+            ++g_checks; if (st2 != JAM_OK || !isfinite(r1)) { ++g_fail; printf("FAIL MXFP4 e=255 on ctx %s: st=%d r=%.6g\n", CTX[ci].lbl, st2, r1); }
+        }
+    }
     for (int c=0;c<NCTX;c++) if (CTX[c].c) jam_context_free(CTX[c].c);
 
     /* Precision REGRESSION gate: the per-element pass/fail above is a loose floor (gross-error catch); these
@@ -1145,6 +1190,7 @@ int main(void) {
         {"Q4_K",4e-3,1.5e-3}, {"Q5_K",5e-3,2e-3}, {"Q6_K",6e-3,1.5e-3}, {"Q4_0",5e-4,5e-5}, {"Q5_0",5e-4,5e-5},
         /* packed layouts: identical values, identical numeric tier */
         {"Q4_Kp",4e-3,1.5e-3}, {"Q5_Kp",5e-3,2e-3}, {"Q6_Kp",6e-3,1.5e-3}, {"Q4_0p",5e-4,5e-5},
+        {"MXFP4p",5e-4,5e-5},
         {"F16",1e-3,1e-4},
         /* BF16: the vdpbf16ps path (Zen4+/CPX) rounds the ACTIVATIONS to bf16 too (llama.cpp's
          * tinyBLAS contract) - ~8 mantissa bits on both operands, so ~1e-2 relative on a dot is the
@@ -1153,11 +1199,13 @@ int main(void) {
     };
     printf("\nprecision - worst error vs nearest reference (max over all contexts + sizes; bound = ~10x observed):\n");
     for (int i=0;i<g_prec_n;i++) {
-        double ab=1e9, rb=1e9;
-        for (unsigned p=0;p<sizeof PREC_MAX/sizeof*PREC_MAX;p++) if (!strcmp(PREC_MAX[p].nm,g_prec[i].nm)) { ab=PREC_MAX[p].abs; rb=PREC_MAX[p].rel; }
-        int over = g_prec[i].maxabs>ab || g_prec[i].maxrel>rb;
+        int found = 0;
+        double ab=0.0, rb=0.0;
+        for (unsigned p=0;p<sizeof PREC_MAX/sizeof*PREC_MAX;p++) if (!strcmp(PREC_MAX[p].nm,g_prec[i].nm)) { ab=PREC_MAX[p].abs; rb=PREC_MAX[p].rel; found=1; }
+        int over = !found || g_prec[i].maxabs>ab || g_prec[i].maxrel>rb;
         printf("   %-6s  abs=%.2e (<%.0e)  rel=%.2e (<%.0e)%s\n",
-               g_prec[i].nm, g_prec[i].maxabs, ab, g_prec[i].maxrel, rb, over?"   [FAIL: precision regression]":"");
+               g_prec[i].nm, g_prec[i].maxabs, ab, g_prec[i].maxrel, rb,
+               !found ? "   [FAIL: missing PREC_MAX entry]" : (over ? "   [FAIL: precision regression]" : ""));
         if (over) { ++g_checks; ++g_fail; }
     }
     printf("\n%d/%d checks passed across %d kernel contexts\n", g_checks-g_fail, g_checks, NCTX);

@@ -20,10 +20,9 @@ import jdk.incubator.vector.VectorShape;
 import jdk.incubator.vector.VectorSpecies;
 
 /**
- * Shared Vector API support for jam-vector's relocated kernels: the float species, fp16/int8
- * decode, the register-tiling knobs ({@code -Djam.vector.*}), a prefill {@code parallelFor}, and
- * the JVM/CPU-aware tile-shape selection ({@link #TILE_CODE}) that the Q8_0 multi-tile kernel
- * dispatches on.
+ * Shared Vector API support for jam-vector's kernels: the float species, fp16/int8 decode, the
+ * tuning knobs ({@code -Djam.vector.*}), a prefill {@code parallelFor}, and the JVM/CPU-aware wide
+ * band-tile gate ({@link #WIDE_TILE}).
  */
 final class VectorSupport {
 
@@ -156,54 +155,12 @@ final class VectorSupport {
         return version.contains("jvmci") || vendor.contains("GraalVM");
     }
 
-    /** Register-tiling knobs (same defaults as jinfer's GEMM_* tunables). */
-    static final int SEQ_TILE = jamPropInt("jam.vector.seqTile", 32);
-
-    static final int ROW_TILE = jamPropInt("jam.vector.rowTile", 128);
-
-    // ---- Register-tile selection, resolved once from -Djam.vector.tile + CPU width + JIT.
-    // The Q8_0 kernel reads TILE_CODE; wide tiles need spill-free zmm16-zmm31. ----
-    static final String TILE = jamProp("jam.vector.tile", "auto");
-
     /**
-     * Constant-foldable codes:
-     * 0=3x2,1=3x4,2=4x4,3=2x8,4=8x2,5=1x1,6..9=avx256,10/11=neon,12=scalar.
-     */
-    static final int TILE_CODE = tileCode(TILE);
-
-    static int tileCode(String tile) {
-        return switch (tile) {
-            case "auto" -> autoTileCode();
-            case "3x2" -> 0;
-            case "3x4" -> 1;
-            case "4x4" -> 2;
-            case "2x8" -> 3;
-            case "8x2" -> 4;
-            case "1x1" -> 5;
-            case "avx256", "avx256-2x4" -> 6;
-            case "avx256-2x3" -> 7;
-            case "avx256-3x4" -> 8;
-            case "avx256-4x3" -> 9;
-            case "neon", "neon-4x4" -> 10;
-            case "neon-2x4" -> 11;
-            case "scalar", "java" -> 12;
-            default ->
-                    throw new IllegalArgumentException(
-                            "jam.vector.tile="
-                                    + tile
-                                    + " is not one of: auto, 3x2, 3x4, 4x4, 2x8, 8x2, 1x1,"
-                                    + " avx256, avx256-2x4, avx256-2x3, avx256-3x4,"
-                                    + " avx256-4x3, neon, neon-4x4, neon-2x4, scalar, java");
-        };
-    }
-
-    /**
-     * MEASURED gate for the {@link BandGemm} 4x4 default (its only consumer; the Q8_0 register tile
-     * has its own JIT-aware default, see {@link #autoTileCode}). The 4x4 band holds 16 accumulators
-     * and needs all 32 zmm registers: GraalVM 25.4, CE and Oracle, is the first Graal JIT to
-     * allocate zmm16-31, and there 4x4 beats 3x3 on every band dtype (9-36% kernel, 16-23% pp512 on
-     * Gemma 4 E2B, Qwen3.5-4B and LFM2.5-2.6B Q8_0, Zen 5 16T; Oracle 25.4.4 +15 to +30% kernel);
-     * older Graal JITs spill it (Oracle 25.2.4: -58%). OpenJDK 27 C2 loses 14-24% with 4x4 on every
+     * MEASURED gate for the {@link BandGemm} 4x4 default. The 4x4 band holds 16 accumulators and
+     * needs all 32 zmm registers: GraalVM 25.4, CE and Oracle, is the first Graal JIT to allocate
+     * zmm16-31, and there 4x4 beats 3x3 on every band dtype (9-36% kernel, 16-23% pp512 on Gemma 4
+     * E2B, Qwen3.5-4B and LFM2.5-2.6B Q8_0, Zen 5 16T; Oracle 25.4.4 +15 to +30% kernel); older
+     * Graal JITs spill it (Oracle 25.2.4: -58%). OpenJDK 27 C2 loses 14-24% with 4x4 on every
      * dtype, so C2 takes 3x3. Native-image keeps the wide-tile compilability opt-in.
      */
     static final boolean WIDE_TILE = bandWideDefault();
@@ -223,36 +180,9 @@ final class VectorSupport {
         return major > 25 || (major == 25 && minor >= 4);
     }
 
-    private static int autoTileCode() {
-        String arch = System.getProperty("os.arch", "").toLowerCase();
-        if (arch.contains("aarch64") || arch.startsWith("arm")) return 10; // ARM NEON 4x4
-        int width = F_SPECIES.vectorBitSize();
-        if (width >= 512) {
-            if (IN_NATIVE_IMAGE) {
-                // stock AOT: 3x2 (fastest compilable shape; 3x4 spills, 207 vs 289 pp; wide tiles
-                // fail
-                // VEX encoding at xmm16+). A 32-ZMM Graal (jam.vector.wideTiles=true) takes 4x4.
-                return WIDE_TILES_COMPILABLE ? 2 : 0;
-            }
-            // C2 (OpenJDK HotSpot) allocates zmm16-31: 4x4 is spill-free and wins big (measured
-            // 214 vs 141 GF/s for 3x2, Zen 5). A jvmci JIT (any Graal) allocates only zmm0-15:
-            // 3x2 fits entirely in zmm0-15, so it is spill-free there; 4x4 needs 32 ZMM, which
-            // today only a patched Graal provides: stock GraalVM JIT spills (disassembly: 519
-            // zmm<->stack moves vs 23 for 3x2; 632 vs 706 t/s on Oracle EE Q8_0 prefill; 68 vs
-            // 126 GF/s on Zen 5). Force 4x4 with -Djam.vector.tile=4x4 on a 32-ZMM build.
-            if (GRAAL_JIT) return 0; // Graal JIT: 3x2
-            String name = System.getProperty("java.vm.name", "");
-            if (name.contains("HotSpot") || name.contains("OpenJDK")) return 2; // C2: 4x4
-            return 0; // unknown JIT: spill-safe 3x2
-        }
-        if (width >= 256) return 6; // AVX2 2x4
-        return 12; // scalar
-    }
-
     /**
-     * Absolute-address scalar store, for kernels that address the output by raw byte address (the
-     * Q8_0 tiles). Mirrors jinfer's {@code FloatTensor.putFloat}: one exact segment type so the
-     * access folds.
+     * All-of-memory segment for absolute addressing: one exact segment type so vector accesses fold
+     * bounds and liveness checks and compile cleanly under Graal Native Image.
      */
     static final MemorySegment GLOBAL = makeGlobalSegment();
 

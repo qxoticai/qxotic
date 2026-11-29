@@ -2,6 +2,7 @@
 #ifndef JAM_REF_H
 #define JAM_REF_H
 
+#include <float.h>
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -58,6 +59,7 @@ static inline jam_ref_blk* jam_ref_quant_q8_0(const float* X, int rows, int k) {
     for (int i = 0; i < rows; ++i) for (int b = 0; b < nb; ++b) {
         const float* x = X + (size_t) i * k + b * 32;
         float amax = 0; for (int e = 0; e < 32; ++e) { float a = fabsf(x[e]); if (a > amax) amax = a; }
+        if (amax < (128.0f / FLT_MAX)) amax = 0.0f;
         float d = amax / 127.0f, id = d > 0 ? 1.0f / d : 0.0f;
         jam_ref_blk* p = &o[(size_t) i * nb + b]; p->d = jam_ref_f2h(d);
         for (int e = 0; e < 32; ++e) { int v = (int) lrintf(x[e] * id); if (v > 127) v = 127; else if (v < -128) v = -128; p->qs[e] = (int8_t) v; }
@@ -76,8 +78,8 @@ typedef struct { uint8_t e; uint8_t qs[16]; } jam_ref_mxfp4_blk;
 static const float jam_ref_mxfp4_mag[8] = { 0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f };
 
 static inline float jam_ref_mxfp4_dhalf(uint8_t e) {   /* matches jam_mxfp4_dhalf: 0.5·2^(e-127) */
-    uint32_t bits = (e == 0) ? 0x00400000u : ((uint32_t) e << 23);
-    float s; memcpy(&s, &bits, 4); return 0.5f * s;
+    uint32_t bits = e < 2 ? (0x00200000u << e) : ((uint32_t)(e - 1) << 23);
+    float s; memcpy(&s, &bits, 4); return s;
 }
 static inline float jam_ref_mxfp4_decode(uint8_t nib, float dhalf) {   /* code -> value×2 -> ×dhalf */
     static const int8_t kv[16] = { 0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12 };
@@ -204,6 +206,7 @@ static inline void jam_ref_ptq1_0_codes(const uint8_t* blk, int* out) {
  * 64 elements. value = kvalues_mxfp4[nibble] · ue4m3(d[s]); no global scale. Mirrors ggml's quant/dequant. */
 typedef struct { uint8_t d[4]; uint8_t qs[32]; } jam_ref_nvfp4_blk;
 static inline float jam_ref_ue4m3_to_float(uint8_t x) {   /* matches ggml_ue4m3_to_fp32 (bit 7 ignored) */
+    x &= 0x7F;
     if (x == 0 || x == 0x7F) return 0.0f;
     int e = (x >> 3) & 0xF, m = x & 0x7;
     return 0.5f * (e ? ldexpf(1.0f + (float) m / 8.0f, e - 7) : ldexpf((float) m, -9));
@@ -297,7 +300,7 @@ static inline uint8_t* jam_ref_make_q6k(int rows, int k, unsigned seed, float* w
             uint8_t* ql = w; uint8_t* qh = w + 128; int8_t* sc = (int8_t*)(w + 192);
             for (int t = 0; t < 128; t++) ql[t] = (uint8_t) JAM_RND();
             for (int t = 0; t < 64;  t++) qh[t] = (uint8_t) JAM_RND();
-            for (int t = 0; t < 16;  t++) sc[t] = (int8_t)(JAM_RND() % 64);   /* 0..63 */
+            for (int t = 0; t < 16;  t++) sc[t] = (int8_t)((int)(JAM_RND() % 127) - 63);   /* signed -63..63 */
             float d = 0.01f + (JAM_RND() % 100) / 2000.0f;
             *(uint16_t*)(w + 208) = jam_ref_f2h(d); d = jam_ref_h2f(jam_ref_f2h(d));
             for (int h = 0; h < 2; h++) {

@@ -11,7 +11,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * Java Vector API {@link JAM} backend - jam-vector's self-contained matmul, peer to the scalar and
  * native backends. Each tileable weight dtype is dispatched straight to its kernel on the raw
  * operand segments - no tensor reconstruction: the dequant-to-scratch band gemm, every dtype's
- * route (Q8_0's register tiles stay behind {@code -Djam.vector.q8=tile}).
+ * route.
  *
  * <p>PREFILL only ({@code n > 1}) with F32 activations + result. Decode ({@code n == 1},
  * bandwidth-bound), non-tileable dtypes, strided weights, and the absence of a usable SIMD width
@@ -19,9 +19,10 @@ import java.util.concurrent.locks.ReentrantLock;
  * through {@link VectorSupport#GLOBAL} at absolute addresses (one segment type, so the access
  * folds), exactly as the kernels' own tests drive them.
  *
- * <p>The register-tile shape and vector width are resolved once in {@link VectorSupport} - auto by
- * default, overridable with {@code -Djam.vector.tile} / {@code -Djam.vector.width}; the k-quant/FP4
- * decoders run at 128/256/512-bit, so this backend is no longer pinned to AVX-512.
+ * <p>The band-tile shape and vector width are resolved once in {@link BandGemm} and {@link
+ * VectorSupport} - auto by default, overridable with {@code -Djam.vector.band} / {@code
+ * -Djam.vector.width}; the k-quant/FP4 decoders run at 128/256/512-bit, so this backend is no
+ * longer pinned to AVX-512.
  */
 public final class VectorJAM implements JAM {
 

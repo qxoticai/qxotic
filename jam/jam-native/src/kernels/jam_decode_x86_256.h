@@ -147,7 +147,7 @@ static inline float jam_quant32_256(const float* x, int8_t* xq, __m256 a[4], __m
     __m128 h = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
     h = _mm_max_ps(h, _mm_movehl_ps(h, h));
     float amax = _mm_cvtss_f32(_mm_max_ss(h, _mm_movehdup_ps(h)));
-    if (amax < FLT_MIN) amax = 0.0f;
+    if (amax < JAM_Q8_AMAX_MIN) amax = 0.0f;
     const __m256 v = _mm256_set1_ps(amax > 0.0f ? 127.0f / amax : 0.0f);
     for (int i = 0; i < 4; i++) q[i] = _mm256_cvtps_epi32(_mm256_mul_ps(a[i], v));
     /* packs are 128-lane-local; the {0,4,1,5,2,6,3,7} permute restores element order */

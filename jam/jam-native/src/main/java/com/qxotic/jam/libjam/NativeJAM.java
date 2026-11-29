@@ -422,6 +422,7 @@ public final class NativeJAM implements JAM, AutoCloseable {
      * stub (it would end the VM), so it is parked for {@link #mm} to rethrow once jam returns.
      */
     private static void pfUpcall(int count, long task, long taskUser, long user) {
+        if (UPCALL_FAILURE.get() != null) return;
         try {
             JAM.Parallel host = INSTANCES.get((int) user).parallel;
             int t = host.width();
