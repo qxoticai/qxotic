@@ -11,9 +11,7 @@ final class LagunaCheckpointCodec extends CheckpointCodec<Laguna.State> {
 
     LagunaCheckpointCodec(Laguna.Configuration config) {
         this.config = config;
-        bytesPerPosition =
-                Math.multiplyExact(
-                        2L * Short.BYTES * config.numberOfLayers(), (long) config.kvDim());
+        bytesPerPosition = KvTransfer.kvRowBytes(config.numberOfLayers(), config.kvDim());
     }
 
     @Override
@@ -24,50 +22,17 @@ final class LagunaCheckpointCodec extends CheckpointCodec<Laguna.State> {
     @Override
     protected void transfer(
             Laguna.State state, int from, int to, MemorySegment blob, boolean capture) {
-        long offset = 0;
-        int kvDim = config.kvDim();
-        for (int layer = 0; layer < config.numberOfLayers(); layer++) {
-            if (config.isSwa()[layer]) {
-                offset +=
-                        KvTransfer.ringSpan(
-                                state.keyCache[layer],
-                                from,
-                                to,
-                                config.slidingWindow(),
-                                kvDim,
-                                blob,
-                                offset,
-                                capture);
-                offset +=
-                        KvTransfer.ringSpan(
-                                state.valueCache[layer],
-                                from,
-                                to,
-                                config.slidingWindow(),
-                                kvDim,
-                                blob,
-                                offset,
-                                capture);
-            } else {
-                long elements = Math.multiplyExact((long) (to - from), kvDim);
-                long elementOffset = Math.multiplyExact((long) from, kvDim);
-                offset +=
-                        KvTransfer.transfer(
-                                state.keyCache[layer],
-                                elementOffset,
-                                blob,
-                                offset,
-                                elements,
-                                capture);
-                offset +=
-                        KvTransfer.transfer(
-                                state.valueCache[layer],
-                                elementOffset,
-                                blob,
-                                offset,
-                                elements,
-                                capture);
-            }
-        }
+        KvTransfer.transferSwaLayers(
+                state.keyCache,
+                state.valueCache,
+                config.numberOfLayers(),
+                layer -> config.isSwa()[layer],
+                config.slidingWindow(),
+                from,
+                to,
+                config.kvDim(),
+                blob,
+                0L,
+                capture);
     }
 }

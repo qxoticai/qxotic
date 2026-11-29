@@ -4,6 +4,8 @@ import com.qxotic.jinfer.Views;
 import com.qxotic.jota.DataType;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
+import java.util.function.IntPredicate;
+import java.util.function.IntUnaryOperator;
 
 /**
  * Direction-flagged bulk copies between resume-state storage and a cache blob. State-side access is
@@ -108,5 +110,124 @@ public final class KvTransfer {
             MemorySegment.copy(blob, byteOff, heap, 0, bytes);
         }
         return bytes;
+    }
+
+    /** Bytes per position across {@code layers} FP16 K/V caches with per-layer width. */
+    public static long kvRowBytes(int layers, IntUnaryOperator kvDimOfLayer) {
+        long rowBytes = 0;
+        for (int layer = 0; layer < layers; layer++) {
+            rowBytes =
+                    Math.addExact(
+                            rowBytes,
+                            Math.multiplyExact(2L * Short.BYTES, kvDimOfLayer.applyAsInt(layer)));
+        }
+        return rowBytes;
+    }
+
+    /** Bytes per position across {@code layers} uniform-width FP16 K/V caches. */
+    public static long kvRowBytes(int layers, int kvDim) {
+        return Math.multiplyExact(2L * Short.BYTES * layers, (long) kvDim);
+    }
+
+    /**
+     * Transfers {@code [from, to)} across {@code layers} full-attention FP16 K/V caches in exact
+     * {@code [layer 0 K, layer 0 V, layer 1 K, layer 1 V, ...]} order; returns the updated blob
+     * byte offset.
+     */
+    public static long transferFullLayers(
+            MemoryView<MemorySegment>[] keyCache,
+            MemoryView<MemorySegment>[] valueCache,
+            int layers,
+            int from,
+            int to,
+            int kvDim,
+            MemorySegment blob,
+            long offset,
+            boolean capture) {
+        long elements = Math.multiplyExact((long) (to - from), kvDim);
+        long elementOffset = Math.multiplyExact((long) from, kvDim);
+        for (int layer = 0; layer < layers; layer++) {
+            offset += transfer(keyCache[layer], elementOffset, blob, offset, elements, capture);
+            offset += transfer(valueCache[layer], elementOffset, blob, offset, elements, capture);
+        }
+        return offset;
+    }
+
+    /**
+     * Transfers {@code [from, to)} across {@code layers} mixed full-attention / sliding-window ring
+     * FP16 K/V caches with per-layer {@code kvDim}; preserves exact {@code [layer 0 K, layer 0 V,
+     * ...]} layout and returns the updated blob byte offset.
+     */
+    public static long transferSwaLayers(
+            MemoryView<MemorySegment>[] keyCache,
+            MemoryView<MemorySegment>[] valueCache,
+            int layers,
+            IntPredicate isSwa,
+            int slidingWindow,
+            int from,
+            int to,
+            IntUnaryOperator kvDimOfLayer,
+            MemorySegment blob,
+            long offset,
+            boolean capture) {
+        for (int layer = 0; layer < layers; layer++) {
+            int kvDim = kvDimOfLayer.applyAsInt(layer);
+            if (isSwa.test(layer)) {
+                offset +=
+                        ringSpan(
+                                keyCache[layer],
+                                from,
+                                to,
+                                slidingWindow,
+                                kvDim,
+                                blob,
+                                offset,
+                                capture);
+                offset +=
+                        ringSpan(
+                                valueCache[layer],
+                                from,
+                                to,
+                                slidingWindow,
+                                kvDim,
+                                blob,
+                                offset,
+                                capture);
+            } else {
+                long elements = Math.multiplyExact((long) (to - from), kvDim);
+                long elementOffset = Math.multiplyExact((long) from, kvDim);
+                offset += transfer(keyCache[layer], elementOffset, blob, offset, elements, capture);
+                offset +=
+                        transfer(valueCache[layer], elementOffset, blob, offset, elements, capture);
+            }
+        }
+        return offset;
+    }
+
+    /** Uniform-{@code kvDim} overload of {@link #transferSwaLayers}. */
+    public static long transferSwaLayers(
+            MemoryView<MemorySegment>[] keyCache,
+            MemoryView<MemorySegment>[] valueCache,
+            int layers,
+            IntPredicate isSwa,
+            int slidingWindow,
+            int from,
+            int to,
+            int kvDim,
+            MemorySegment blob,
+            long offset,
+            boolean capture) {
+        return transferSwaLayers(
+                keyCache,
+                valueCache,
+                layers,
+                isSwa,
+                slidingWindow,
+                from,
+                to,
+                ignored -> kvDim,
+                blob,
+                offset,
+                capture);
     }
 }

@@ -4,6 +4,7 @@ import com.qxotic.jota.memory.MemoryAllocators;
 import com.qxotic.jota.memory.MemoryArena;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.util.function.Function;
 
 /**
  * <b>Confined arenas are refused for jinfer weights and state.</b> Jinfer is multi-threaded by
@@ -98,6 +99,20 @@ public final class Arenas {
      */
     public static MemoryArena<MemorySegment> newCrossThreadMemoryArena() {
         return MemoryAllocators.adoptArena(newCrossThread());
+    }
+
+    /**
+     * Allocates an owned cross-thread {@link MemoryArena} and hands it to {@code factory}, closing
+     * the arena if construction throws so no native memory leaks on partial failure.
+     */
+    public static <T> T createOwned(Function<MemoryArena<MemorySegment>, T> factory) {
+        MemoryArena<MemorySegment> arena = newCrossThreadMemoryArena();
+        try {
+            return factory.apply(arena);
+        } catch (RuntimeException | Error failure) {
+            close(arena);
+            throw failure;
+        }
     }
 
     /** Closes a runtime-selected arena when its implementation supports eager release. */

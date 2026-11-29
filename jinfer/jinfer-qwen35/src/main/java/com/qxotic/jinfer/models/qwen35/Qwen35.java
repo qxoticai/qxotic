@@ -150,14 +150,15 @@ public final class Qwen35
 
     @Override
     public State newState(int contextCapacity, int batchCapacity) {
-        MemoryArena<MemorySegment> arena = Arenas.newCrossThreadMemoryArena();
-        try {
-            return new State(
-                    configuration, contextCapacity, batchCapacity, arena, true, hadamard != null);
-        } catch (RuntimeException | Error failure) {
-            Arenas.close(arena);
-            throw failure;
-        }
+        return Arenas.createOwned(
+                arena ->
+                        new State(
+                                configuration,
+                                contextCapacity,
+                                batchCapacity,
+                                arena,
+                                true,
+                                hadamard != null));
     }
 
     @Override

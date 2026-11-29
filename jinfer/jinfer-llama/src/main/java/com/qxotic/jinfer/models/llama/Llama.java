@@ -82,13 +82,8 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
 
     @Override
     public State newState(int contextCapacity, int batchCapacity) {
-        MemoryArena<MemorySegment> arena = Arenas.newCrossThreadMemoryArena();
-        try {
-            return new State(configuration, contextCapacity, batchCapacity, arena, true);
-        } catch (RuntimeException | Error failure) {
-            Arenas.close(arena);
-            throw failure;
-        }
+        return Arenas.createOwned(
+                arena -> new State(configuration, contextCapacity, batchCapacity, arena, true));
     }
 
     @Override

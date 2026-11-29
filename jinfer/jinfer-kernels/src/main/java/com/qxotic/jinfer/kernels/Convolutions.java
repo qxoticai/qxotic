@@ -11,6 +11,7 @@ import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import jdk.incubator.vector.FloatVector;
@@ -20,6 +21,23 @@ public final class Convolutions {
     private Convolutions() {}
 
     private static final ByteOrder LE = ByteOrder.LITTLE_ENDIAN;
+
+    /**
+     * Per-participant tap transpose scratch, sized by the running host's thread count at runtime
+     * (registered under {@code --initialize-at-run-time} in {@code native-image.properties} so
+     * {@link Convolutions} itself stays build-time initialized).
+     */
+    private static final class SlotScratch {
+        static final float[][] TAPS = new float[Parallel.threads()][];
+
+        static float[] taps(int slot, int needed) {
+            float[] buf = TAPS[slot];
+            if (buf == null || buf.length < needed) {
+                TAPS[slot] = buf = new float[needed];
+            }
+            return buf;
+        }
+    }
 
     /**
      * Time samples per unit of work. Only parallel granularity now that a unit writes its output
@@ -211,7 +229,8 @@ public final class Convolutions {
                                         channels,
                                         kernel,
                                         bandEdge(channels, bands, lanes, band),
-                                        bandEdge(channels, bands, lanes, band + 1)));
+                                        bandEdge(channels, bands, lanes, band + 1),
+                                        slot));
             }
         } finally {
             Reference.reachabilityFence(input);
@@ -284,14 +303,18 @@ public final class Convolutions {
             int channels,
             int kernel,
             int c0,
-            int c1) {
+            int c1,
+            int slot) {
         int hist = kernel - 1, width = c1 - c0, biasRow = kernel * width;
         // The taps transposed to [k][channel], the bias as one more row (zeros without one): one
         // vector load each and no branch in the loops. Everything the loops could decide is decided
         // here, once: Oracle GraalVM unswitches a loop-invariant `b == null` out of a Vector API
         // loop nest and the duplicated loops lose their intrinsics (the Java fallback, 7x slower,
         // half of a Qwen3.5 prefill).
-        float[] taps = new float[biasRow + width];
+        float[] taps = SlotScratch.taps(slot, biasRow + width);
+        if (b == null) {
+            Arrays.fill(taps, biasRow, biasRow + width, 0f);
+        }
         for (int c = c0; c < c1; c++) {
             for (int k = 0; k < kernel; k++)
                 taps[k * width + c - c0] =
@@ -1047,7 +1070,8 @@ public final class Convolutions {
                                     dConv,
                                     parts,
                                     (int) ((long) dim * band / bands),
-                                    (int) ((long) dim * (band + 1) / bands)));
+                                    (int) ((long) dim * (band + 1) / bands),
+                                    slot));
         } finally {
             Reference.reachabilityFence(kernel);
             Reference.reachabilityFence(convState);
@@ -1070,13 +1094,14 @@ public final class Convolutions {
             int dConv,
             int parts,
             int c0,
-            int c1) {
+            int c1,
+            int slot) {
         if (USE_VECTOR_API && dConv == 3 && seqLen > 1) {
             // one channel vector at a time, positions inner: the two state rows live in registers
             // across the scan and reach memory once; the scalar products are formed and added in
             // the scalar loop's order, so the two paths agree bit for bit
             int lanes = F_SPECIES.length();
-            float[] taps = new float[3 * lanes];
+            float[] taps = SlotScratch.taps(slot, 3 * lanes);
             for (; c0 + lanes <= c1; c0 += lanes) {
                 for (int i = 0; i < lanes; i++)
                     for (int t = 0; t < 3; t++)

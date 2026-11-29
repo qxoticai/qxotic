@@ -736,13 +736,7 @@ public final class Inflect2 {
 
     /** A state that owns its scratch: an internal shared arena freed by {@code close()}. */
     public State newState() {
-        MemoryArena<MemorySegment> arena = Arenas.newCrossThreadMemoryArena();
-        try {
-            return new State(arena, arena);
-        } catch (RuntimeException | Error e) {
-            Arenas.close(arena);
-            throw e;
-        }
+        return Arenas.createOwned(arena -> new State(arena, arena));
     }
 
     /**

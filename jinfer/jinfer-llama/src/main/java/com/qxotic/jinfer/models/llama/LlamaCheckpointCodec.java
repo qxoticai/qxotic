@@ -8,36 +8,23 @@ final class LlamaCheckpointCodec extends CheckpointCodec<Llama.State> {
 
     private final int layers;
     private final int kvDim;
+    private final long bytesPerPosition;
 
     LlamaCheckpointCodec(Llama.Configuration config) {
         layers = config.numberOfLayers();
         kvDim = config.kvDim();
+        bytesPerPosition = KvTransfer.kvRowBytes(layers, kvDim);
     }
 
     @Override
     protected long sizeOf(int positions) {
-        return Math.multiplyExact(
-                positions, Math.multiplyExact(4L, Math.multiplyExact(layers, kvDim)));
+        return Math.multiplyExact((long) positions, bytesPerPosition);
     }
 
     @Override
     protected void transfer(
             Llama.State state, int from, int to, MemorySegment blob, boolean capture) {
-        long offset = 0;
-        long elements = Math.multiplyExact((long) (to - from), kvDim);
-        long elementOffset = Math.multiplyExact((long) from, kvDim);
-        for (int layer = 0; layer < layers; layer++) {
-            offset +=
-                    KvTransfer.transfer(
-                            state.keyCache[layer], elementOffset, blob, offset, elements, capture);
-            offset +=
-                    KvTransfer.transfer(
-                            state.valueCache[layer],
-                            elementOffset,
-                            blob,
-                            offset,
-                            elements,
-                            capture);
-        }
+        KvTransfer.transferFullLayers(
+                state.keyCache, state.valueCache, layers, from, to, kvDim, blob, 0L, capture);
     }
 }

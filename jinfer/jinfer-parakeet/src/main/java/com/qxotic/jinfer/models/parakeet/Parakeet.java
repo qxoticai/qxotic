@@ -141,13 +141,7 @@ public final class Parakeet
 
     @Override
     public State newState() {
-        MemoryArena<MemorySegment> arena = Arenas.newCrossThreadMemoryArena();
-        try {
-            return new State(arena, arena);
-        } catch (RuntimeException | Error e) {
-            Arenas.close(arena);
-            throw e;
-        }
+        return Arenas.createOwned(arena -> new State(arena, arena));
     }
 
     @Override

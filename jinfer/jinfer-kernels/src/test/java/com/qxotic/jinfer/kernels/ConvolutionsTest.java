@@ -271,6 +271,49 @@ class ConvolutionsTest {
                 state.toArray(ValueLayout.JAVA_FLOAT));
     }
 
+    @Test
+    void unbiasedCausalDepthwiseSiluDoesNotLeakBiasFromPriorBiasedCall() {
+        int rows = 4, channels = 64, kernel = 4, hist = kernel - 1;
+        float[] input = new float[rows * channels];
+        float[] taps = new float[channels * kernel];
+        float[] bias = new float[channels];
+        Arrays.fill(input, 0.25f);
+        Arrays.fill(taps, 0.5f);
+        Arrays.fill(bias, 50f);
+        try (Arena arena = Arena.ofShared()) {
+            var mem = MemoryAllocators.ofArena(arena);
+            MemoryView<MemorySegment> inV = Views.allocateF32(mem, rows, channels);
+            MemoryView<MemorySegment> wV = Views.allocateF32(mem, channels, kernel);
+            MemoryView<MemorySegment> bV = Views.allocateF32(mem, channels);
+            MemoryView<MemorySegment> st1 = Views.allocateF32(mem, hist, channels);
+            MemoryView<MemorySegment> st2 = Views.allocateF32(mem, hist, channels);
+            MemoryView<MemorySegment> outBiased = Views.allocateF32(mem, rows, channels);
+            MemoryView<MemorySegment> outUnbiased = Views.allocateF32(mem, rows, channels);
+            Views.copyFromArray(inV, 0, input, 0, input.length, "in");
+            Views.copyFromArray(wV, 0, taps, 0, taps.length, "w");
+            Views.copyFromArray(bV, 0, bias, 0, bias.length, "b");
+
+            // Prime SlotScratch with large bias values on all worker slots.
+            Convolutions.causalDepthwiseSilu(inV, wV, bV, st1, outBiased, rows, channels, kernel);
+            // Follow immediately with bias == null: reused SlotScratch must zero the bias row.
+            Convolutions.causalDepthwiseSilu(
+                    inV, wV, null, st2, outUnbiased, rows, channels, kernel);
+
+            float[] got = Views.toFloatArray(outUnbiased, "outUnbiased");
+            for (int row = 0; row < rows; row++) {
+                float expectedSum = Math.min(row + 1, kernel) * 0.25f * 0.5f;
+                float expected = Activations.silu(expectedSum);
+                for (int c = 0; c < channels; c++) {
+                    assertEquals(
+                            expected,
+                            got[row * channels + c],
+                            1e-4f,
+                            "stale bias leaked at row=" + row + " ch=" + c);
+                }
+            }
+        }
+    }
+
     /**
      * The banded scan (one band per participant) equals a plain per-position scan, state included.
      */
