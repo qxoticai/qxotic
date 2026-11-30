@@ -36,6 +36,7 @@
     <module>jinfer-mellum</module>
     <module>jinfer-gemma4</module>
     <module>jinfer-gemma-embedding2</module>
+    <module>jinfer-clipstral</module>
     <module>jinfer-gptoss</module>
     <module>jinfer-nemotronh</module>
     <module>jinfer-parakeet</module>
@@ -200,6 +201,11 @@
       <dependency>
         <groupId>com.qxotic</groupId>
         <artifactId>jinfer-gemma-embedding2</artifactId>
+        <version>${jinfer.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.qxotic</groupId>
+        <artifactId>jinfer-clipstral</artifactId>
         <version>${jinfer.version}</version>
       </dependency>
       <dependency>

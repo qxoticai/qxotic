@@ -84,6 +84,10 @@ public final class Models {
                             "com.qxotic:jinfer-gemma-embedding2",
                             List.of("gemma-embedding2")),
                     new Port(
+                            "com.qxotic.jinfer.models.clipstral.ClipstralProvider",
+                            "com.qxotic:jinfer-clipstral",
+                            List.of("clipstral", "mistral_contrastive")),
+                    new Port(
                             "com.qxotic.jinfer.models.lfm2.Lfm2Provider",
                             "com.qxotic:jinfer-lfm2",
                             List.of("lfm")),

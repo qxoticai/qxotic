@@ -108,7 +108,7 @@ GGUF support: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q8_0, MX
 | Capability | Artifact | Notes |
 |------------|----------|-------|
 | chat / instruct | `jinfer-<model>` | per-architecture port |
-| embeddings | `jinfer-lfm2`, `jinfer-qwen3`, `jinfer-gemma-embedding2` | `EmbeddingModel`; server `/v1/embeddings` |
+| embeddings | `jinfer-lfm2`, `jinfer-qwen3`, `jinfer-gemma-embedding2`, `jinfer-clipstral` | `EmbeddingModel`; server `/v1/embeddings` |
 | reranking | `jinfer-lfm2` (ColBERT), `jinfer-qwen3` | `Reranker`; server `/v1/rerank` |
 | vision | `jinfer-gemma4`, `jinfer-lfm2`, `jinfer-lfm3`, `jinfer-qwen35` | `--with media=<clip.gguf>` |
 | audio input | `jinfer-gemma4`, `jinfer-lfm3` | E2B conformer; LFM3-Omni, 16 kHz |

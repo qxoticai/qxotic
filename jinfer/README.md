@@ -39,6 +39,7 @@ AI on the JVM, just a Maven dependency away.
 | [Meta Llama 3+](https://github.com/meta-llama/llama-models) | chat | `jinfer-llama` |
 | [IBM Granite 4.1+](https://www.ibm.com/granite) | chat | `jinfer-llama` |
 | [Mistral AI Ministral 3](https://mistral.ai/news/mistral-3) | chat | `jinfer-llama` |
+| [Mistral AI Multimodal Embed](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B) | embeddings of text, images and video | [`jinfer-clipstral`](jinfer-clipstral/README.md) |
 | [Hugging Face SmolLM3](https://huggingface.co/blog/smollm3) | chat | `jinfer-llama` |
 | [inclusionAI Ling 3](https://github.com/inclusionAI/Ling) | chat | `jinfer-bailingmoe3` |
 | [OpenBMB MiniCPM5](https://github.com/OpenBMB/MiniCPM) | chat | `jinfer-llama` |
