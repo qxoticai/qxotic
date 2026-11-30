@@ -1058,8 +1058,10 @@ int main(void) {
                    /* band shapes: k=5120 (Bonsai), n=16/64/512, m tails 1..15 (scalar-tail + partial bands) */
     for (unsigned s=0;s<sizeof Q1/sizeof*Q1;++s) suite_q1_0(Q1[s][0],Q1[s][1],Q1[s][2]);   /* Q1_0 GGML (k%128) */
     int Q2[][3] = {{1,1,64},{4,4,128},{7,5,64},{5,7,192},{13,9,256},{64,64,256},{100,99,128},{257,33,64},{129,127,512},
-                   {512,512,512},{7,16,2560},{16,512,2560},{33,64,9216},{49,512,64},{31,8,1280},{104,7,512}};
-                   /* band shapes: k=2560/9216 (Bonsai 2 4B), n=16/64/512, m tails, a ragged last 256-stretch */
+                   {512,512,512},{7,16,2560},{16,512,2560},{33,64,9216},{49,512,64},{31,8,1280},{104,7,512},
+                   {101,1,2560},{257,1,9216}};
+                   /* band shapes: k=2560/9216 (Bonsai 2 4B), n=16/64/512, m tails, a ragged last 256-stretch;
+                    * n=1 at the same widths for the decode GEMVs */
     for (unsigned s=0;s<sizeof Q2/sizeof*Q2;++s) {
         suite_lowbit(JAM_Q2_0, "Q2_0", Q2[s][0],Q2[s][1],Q2[s][2]);                    /* k%64 */
         if (Q2[s][2] % 128) continue;                                                  /* k%128 */
