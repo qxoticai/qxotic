@@ -1,7 +1,8 @@
 /* jam_metal.mm - Apple GPU backend (chosen by JAM_ISA_AUTO on Apple silicon). A different executor from the CPU
  * row-range kernels: jam_mm routes dense weights and n >= 16 quant prefill here before the pool
  * (small-n quant decode stays on the CPU GEMVs - see jam.c). Two kernel families:
- *  - block-quant weights (Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, and the JAM_PACKED forms of all but Q8_0):
+ *  - block-quant weights (Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, the JAM_PACKED forms of all but Q8_0, and
+ *    the low-bit Q2_0, PQ2_0, PTQ1_0):
  *    one simdgroup-MMA template, llama.cpp's kernel_mul_mm structure (ggml-metal, MIT). A format
  *    only contributes a loader that decodes 16 weights to half; accumulation is float.
  *  - dense weights and MXFP4: a scalar tiled kernel on the exact F32 activations (each thread
@@ -220,6 +221,48 @@ struct q6_k_rows {
     }
 };
 
+/* The low-bit codes formats (jam_lowbit.h). Q2_0 (QK 64) and PQ2_0 (QK 128) = { half d; uchar
+ * qs[QK/4] }: element e is (qs[e/4] >> 2(e%4)) & 3, value d·(code-1). A loader's 16 values are
+ * 4 whole bytes. */
+template <int QK>
+struct q2_rows {
+    device const uchar* row;
+    q2_rows(device const uchar* A, constant mm_params& p, int r) : row(A+(size_t)r*(p.ldw/QK)*(2+QK/4)) {}
+    void load(int b, int ah, thread half4* aq) const {
+        device const uchar* blk=row+(size_t)(b/(QK/32))*(2+QK/4);
+        float d=float(*(device const half*)blk);
+        device const uchar* q=blk+2+((b%(QK/32))*32+ah)/4;
+        for (int t=0;t<4;++t) {
+            uint c=q[t];
+            aq[t]=half4((float4(c&3u,(c>>2)&3u,(c>>4)&3u,c>>6)-1.0f)*d);
+        }
+    }
+};
+
+/* PTQ1_0 = { uchar qs[24]; uchar qh[2]; half d } = 28 B, base-3 trits as in the fork's
+ * dequantize_row_ptq1_0: element m + c·n of a stage of c bytes (16 at qs, 8 at qs+16, 2 at qh) is
+ * trit n of byte m, ((byte·3^n) & 255)·3 >> 8, value d·(trit-1). Four consecutive elements share
+ * a stage and a trit (4 contiguous bytes), except in qh, where they are qh0 qh1 qh0 qh1 at trits
+ * n, n, n+1, n+1. */
+constant uint POW3[5] = { 1, 3, 9, 27, 81 };
+struct ptq1_0_rows {
+    device const uchar* row;
+    ptq1_0_rows(device const uchar* A, constant mm_params& p, int r) : row(A+(size_t)r*(p.ldw/128)*28) {}
+    void load(int b, int ah, thread half4* aq) const {
+        device const uchar* blk=row+(size_t)(b>>2)*28;
+        float d=float(*(device const half*)(blk+26));
+        for (int t=0;t<4;++t) {
+            int e=(b&3)*32+ah+4*t;
+            uint4 v, pw;
+            if (e<80)       { v=uint4(*(device const packed_uchar4*)(blk+e%16));      pw=uint4(POW3[e/16]); }
+            else if (e<120) { v=uint4(*(device const packed_uchar4*)(blk+16+(e-80)%8)); pw=uint4(POW3[(e-80)/8]); }
+            else { int n=(e-120)/2; v=uint4(blk[24],blk[25],blk[24],blk[25]);
+                   pw=uint4(POW3[n],POW3[n],POW3[n+1],POW3[n+1]); }
+            aq[t]=half4((float4((((v*pw)&255u)*3u)>>8)-1.0f)*d);
+        }
+    }
+};
+
 /* Packed layouts (jam.h JAM_PACK_ABI 1): caller-packed 4-row groups, the same single copy the CPU
  * decode GEMVs read. A loader holds its row's group and lane (row % 4). The expanded int8 layouts
  * make these cheaper than the canonical k-quant loaders: no bit surgery, flat f32 scales. */
@@ -312,8 +355,8 @@ kernel void mma(device const uchar* A [[buffer(0)]], device const float* B [[buf
         #pragma clang loop unroll(full)
         for (short i=0;i<16;++i)
             sa[64*(8*((ah+i)/8)+row/8)+8*(i%8)+row%8]=aq[i/4][i%4];
-        yb[0]=half4(*(device const float4*)y);
-        yb[1]=half4(*(device const float4*)(y+4));
+        yb[0]=half4(float4(*(device const packed_float4*)y));   /* packed: any ldb, 4-byte aligned */
+        yb[1]=half4(float4(*(device const packed_float4*)(y+4)));
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         threadgroup const half* la=sa+4*64*(sg%2);
@@ -358,6 +401,9 @@ template [[host_name("q4_0p_mma")]] kernel mma_t mma<q4_0_packed>;
 template [[host_name("q4kp_mma")]]  kernel mma_t mma<q4_k_packed>;
 template [[host_name("q5kp_mma")]]  kernel mma_t mma<q5_k_packed>;
 template [[host_name("q6kp_mma")]]  kernel mma_t mma<q6_k_packed>;
+template [[host_name("q2_0_mma")]]  kernel mma_t mma<q2_rows<64>>;
+template [[host_name("pq2_0_mma")]] kernel mma_t mma<q2_rows<128>>;
+template [[host_name("ptq1_0_mma")]] kernel mma_t mma<ptq1_0_rows>;
 )MSL";
 
 /* Per weight dtype: its tiled kernel (dense, MXFP4), MMA kernel (block quants), packed-layout MMA
@@ -381,6 +427,9 @@ static const jam_metal_kind JAM_METAL_KINDS[] = {
     {JAM_Q4_K,  NULL,       "q4k_mma",  "q4kp_mma",  256, 144, 2},
     {JAM_Q5_K,  NULL,       "q5k_mma",  "q5kp_mma",  256, 176, 2},
     {JAM_Q6_K,  NULL,       "q6k_mma",  "q6kp_mma",  256, 210, 2},
+    {JAM_Q2_0,  NULL,       "q2_0_mma", NULL,        64,  18,  2},
+    {JAM_PQ2_0, NULL,       "pq2_0_mma", NULL,       128, 34,  2},
+    {JAM_PTQ1_0, NULL,      "ptq1_0_mma", NULL,      128, 28,  2},
 };
 #define JAM_METAL_NKINDS ((int)(sizeof JAM_METAL_KINDS / sizeof *JAM_METAL_KINDS))
 #define JAM_MMA_SHMEM 8192   /* the mma kernel's threadgroup memory, see the MSL */
@@ -727,12 +776,11 @@ static jam_status jam_metal_prepare_mm(jam_metal* m, jam_metal_resources* resour
     }
     /* no kernel for the layout (packed MXFP4), or this GPU cannot run it: the CPU kernels */
     if (!plan->pipeline) return JAM_EUNSUPPORTED;
-    /* A misaligned device load is undefined in MSL, and the CPU takes any alignment. The MMA kernel
-     * reads activations as float4 (16-byte rows: b aligned, ldb % 4 == 0), the tiled ones as float;
-     * results are float stores. A buffer offset is the address minus a page-aligned base, so it
-     * inherits the address's alignment. */
-    const uintptr_t balign = plan->mma ? 16 : 4;
-    if ((uintptr_t)a % walign || (uintptr_t)b % balign || (plan->mma && ldb % 4) || (uintptr_t)c % 4) {
+    /* A misaligned device load is undefined in MSL, and the CPU takes any alignment. Both families
+     * read activations as floats (the MMA kernel as packed_float4, so any ldb) and store floats.
+     * A buffer offset is the address minus a page-aligned base, so it inherits the address's
+     * alignment. Declining here splits one context across two backends (jam_test suite_layout). */
+    if ((uintptr_t)a % walign || (uintptr_t)b % 4 || (uintptr_t)c % 4) {
         if (jam_debug)
             fprintf(stderr, "[jam] metal: operands misaligned for the GPU kernel, the CPU takes the call"
                             " (w=%p a=%p lda=%d r=%p)\n", a, b, ldb, c);

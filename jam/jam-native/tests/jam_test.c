@@ -81,7 +81,10 @@ static void check_all_ctxs(const void* W, int dtype, const char* name,
                                   : metal_mma && bdt == JAM_Q4_0 ? "Q4_0h"
                                   : metal_mma && bdt == JAM_Q4_K ? "Q4_Kh"
                                   : metal_mma && bdt == JAM_Q5_K ? "Q5_Kh"
-                                  : metal_mma && bdt == JAM_Q6_K ? "Q6_Kh" : name;
+                                  : metal_mma && bdt == JAM_Q6_K ? "Q6_Kh"
+                                  : metal_mma && bdt == JAM_Q2_0 ? "Q2_0h"
+                                  : metal_mma && bdt == JAM_PQ2_0 ? "PQ2_0h"
+                                  : metal_mma && bdt == JAM_PTQ1_0 ? "PTQ1_0h" : name;
             track_prec(prec_name, best, ref);
             if (best > at + rt*fabs(ref)) ++bad;
         }
@@ -242,6 +245,7 @@ static void suite_lowbit(int dt, const char* name, int m, int n, int k) {
     const int qk = dt == JAM_Q2_0 ? 64 : 128, bytes = dt == JAM_Q2_0 ? 18 : dt == JAM_PQ2_0 ? 34 : 28, nblk = k/qk;
     float* W = malloc(4*(size_t)m*k); float* A = malloc(4*(size_t)n*k); float* C = malloc(4*(size_t)m*n);
     double* RE = malloc(8*(size_t)m*n); double* RR = malloc(8*(size_t)m*n);
+    double* RH = malloc(8*(size_t)m*n);   /* half-staged (Metal MMA): w and a rounded RTN to f16 */
     jam_ref_fill(W,(size_t)m*k,13); jam_ref_fill(A,(size_t)n*k,14);
     uint8_t* WQ = lowbit_quant(dt, W, m, k);
     int* code = malloc(sizeof(int)*(size_t)m*k); float* d = malloc(4*(size_t)m*nblk);
@@ -254,7 +258,7 @@ static void suite_lowbit(int dt, const char* name, int m, int n, int k) {
     }
     /* RE - exact float; RR - the int8 path (per-32 int8 acts), which the VNNI band computes exactly too */
     for (int i=0;i<m;i++) for (int j=0;j<n;j++) {
-        double se=0, sr=0;
+        double se=0, sr=0, sh=0;
         for (int blk32=0; blk32<k/32; blk32++) {
             const float* aa = A + (size_t)j*k + (size_t)blk32*32;
             float amax=0; for (int e=0;e<32;e++){ float v=fabsf(aa[e]); if(v>amax)amax=v; }
@@ -264,13 +268,16 @@ static void suite_lowbit(int dt, const char* name, int m, int n, int k) {
                 se += (double)wv*aa[e];
                 int q=(int)lrintf(aa[e]*id); if(q>127)q=127; else if(q<-128)q=-128;
                 sr += (double)wv*((float)q*dA);
+                sh += (double)jam_ref_h2f(jam_ref_f2h_rtn(wv)) * (double)jam_ref_h2f(jam_ref_f2h_rtn(aa[e]));
             }
         }
-        RE[(size_t)i*n+j]=se; RR[(size_t)i*n+j]=sr;
+        RE[(size_t)i*n+j]=se; RR[(size_t)i*n+j]=sr; RH[(size_t)i*n+j]=sh;
     }
     const double* refs[] = { RE, RR };
+    g_metal_half_ref = RH;
     check_all_ctxs(WQ, dt, name, A, C, m, n, k, refs, 2, 1e-2, 1e-3);
-    free(W);free(A);free(C);free(RE);free(RR);free(WQ);free(code);free(d);
+    g_metal_half_ref = NULL;
+    free(W);free(A);free(C);free(RE);free(RR);free(RH);free(WQ);free(code);free(d);
 }
 
 typedef uint8_t* (*kq_build)(int, int, unsigned, float*, float*);
@@ -1186,6 +1193,8 @@ int main(void) {
         /* K-quant Metal MMA: same half tier; the error is judged vs the half-staged reference
          * (g_metal_half_ref), so these bound only the accumulation-order noise on top of it. */
         {"Q4_Kh",2e-2,1e-2}, {"Q5_Kh",2e-2,1e-2}, {"Q6_Kh",2e-2,1e-2},
+        /* low-bit codes are exact in half: only accumulation noise (~9e-6 rel on M3 Pro) remains */
+        {"Q2_0h",2e-2,1e-4}, {"PQ2_0h",2e-2,1e-4}, {"PTQ1_0h",2e-2,1e-4},
         {"MXFP4",5e-4,5e-5}, {"NVFP4",5e-4,5e-5}, {"Q1_0",5e-3,5e-5}, {"Q2_0",5e-3,5e-5}, {"PQ2_0",5e-3,5e-5}, {"PTQ1_0",5e-3,5e-5},
         {"Q4_K",4e-3,1.5e-3}, {"Q5_K",5e-3,2e-3}, {"Q6_K",6e-3,1.5e-3}, {"Q4_0",5e-4,5e-5}, {"Q5_0",5e-4,5e-5},
         /* packed layouts: identical values, identical numeric tier */
