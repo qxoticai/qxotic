@@ -2028,49 +2028,65 @@ public final class MatMul {
     }
 
     // ------------------------------------------------------------------
-    // PTQ1_0·F32 dot - two in-bounds 16-byte loads per block: bytes 0..15 (the 16-byte stage) and
-    // bytes 12..27 (lanes 4..11: the 8-byte stage, the rest zeroed by STAGE8). Each widens to int
-    // lanes a vector at a time; trit n is ((b * 3^n) & 255) * 3 >>> 8, all in int lanes (x86 has no
-    // byte multiply, and byte-lane compares fall off the intrinsics). qh's 8 elements stay scalar.
+    // PTQ1_0·F32 dot. A 128-element block is 8 groups of 16 elements: 16 source bytes, each with a
+    // power of 3, and trit n of byte b is ((b * 3^n) & 255) * 3 >>> 8, as in the fork's decoder.
+    //   groups 0..4   qs[0..15]                   at 1, 3, 9, 27, 81
+    //   group  5      qs[16..23], qs[16..23]      at 1 (x8), 3 (x8)
+    //   group  6      qs[16..23], qs[16..23]      at 9 (x8), 27 (x8)
+    //   group  7      qs[16..23], (qh0 qh1) x4    at 81 (x8), 1 1 3 3 9 9 27 27
+    // Element 120 + 2n + h is trit n of qh[h]. Groups 5..7 are shuffles of one in-bounds load of
+    // block bytes 12..27 (qs[16..23] at lanes 4..11, qh at 12..13), so every lane is a weight: no
+    // masked lanes and no scalar qh tail. The trits are computed in int lanes (x86 has no byte
+    // multiply); the bytes widen signed, which the & 255 makes harmless.
     // ------------------------------------------------------------------
 
-    private static final float[] STAGE8 = {0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0};
+    /** The source lanes of groups 5 and 6, and of group 7, in the load of block bytes 12..27. */
+    private static final byte[] PTQ1_0_GROUPS_5_6 = {
+        4, 5, 6, 7, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11
+    };
+
+    private static final byte[] PTQ1_0_GROUP_7 = {
+        4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 12, 13, 12, 13, 12, 13
+    };
+
+    /** The per-lane powers of 3 of groups 5, 6 and 7. */
+    private static final int[] PTQ1_0_POW = {
+        1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, //
+        9, 9, 9, 9, 9, 9, 9, 9, 27, 27, 27, 27, 27, 27, 27, 27, //
+        81, 81, 81, 81, 81, 81, 81, 81, 1, 1, 3, 3, 9, 9, 27, 27
+    };
 
     private static float dotPtq1_0(
             MemorySegment w, long wByte, MemorySegment x, long xByte, int k) {
         if (!USE_VECTOR_API) return scalarDotLegacy(w, wByte, x, xByte, k, DataType.PTQ1_0);
         final int lanes = F_SPECIES.length();
+        ByteVector order56 = ByteVector.fromArray(ByteVector.SPECIES_128, PTQ1_0_GROUPS_5_6, 0);
+        ByteVector order7 = ByteVector.fromArray(ByteVector.SPECIES_128, PTQ1_0_GROUP_7, 0);
         FloatVector acc = FloatVector.zero(F_SPECIES);
-        float tail = 0f;
         int upperBound = k - (k % PTQ1_0_BLOCK);
         int i = 0;
         for (; i < upperBound; i += PTQ1_0_BLOCK) {
             long bo = wByte + (long) i / PTQ1_0_BLOCK * PTQ1_0_BYTES, xb = xByte + 4L * i;
+            // two in-bounds loads of the 28-byte block: bytes 0..15 and 12..27
             ByteVector lo =
                     ByteVector.fromMemorySegment(
                             ByteVector.SPECIES_128, w, bo, ByteOrder.LITTLE_ENDIAN);
             ByteVector hi =
                     ByteVector.fromMemorySegment(
                             ByteVector.SPECIES_128, w, bo + 12, ByteOrder.LITTLE_ENDIAN);
-            FloatVector sum = tritsPart(lo, hi, 0, x, xb, FloatVector.zero(F_SPECIES));
-            if (lanes < 16) sum = tritsPart(lo, hi, 1, x, xb, sum);
+            ByteVector g56 = hi.rearrange(order56.toShuffle());
+            ByteVector g7 = hi.rearrange(order7.toShuffle());
+            FloatVector sum = ptq1_0Part(lo, g56, g7, 0, x, xb, FloatVector.zero(F_SPECIES));
+            if (lanes < 16) sum = ptq1_0Part(lo, g56, g7, 1, x, xb, sum);
             if (lanes < 8) {
-                sum = tritsPart(lo, hi, 2, x, xb, sum);
-                sum = tritsPart(lo, hi, 3, x, xb, sum);
+                sum = ptq1_0Part(lo, g56, g7, 2, x, xb, sum);
+                sum = ptq1_0Part(lo, g56, g7, 3, x, xb, sum);
             }
-            float d = readFloat16(w, bo + PTQ1_0_D), qh = 0f;
-            for (int h = 0; h < 2; h++) {
-                int b = Byte.toUnsignedInt(readByte(w, bo + PTQ1_0_QH + h));
-                for (int n = 0, pow = 1; n < 4; n++, pow *= 3)
-                    qh +=
-                            ((((b * pow & 0xff) * 3) >>> 8) - 1)
-                                    * readFloat(x, xb + 4L * (120 + n * 2 + h));
-            }
-            acc = sum.fma(FloatVector.broadcast(F_SPECIES, d), acc);
-            tail += qh * d;
+            acc = sum.fma(FloatVector.broadcast(F_SPECIES, readFloat16(w, bo + PTQ1_0_D)), acc);
         }
+        float result = acc.reduceLanes(VectorOperators.ADD);
         if (i < k) {
-            tail +=
+            result +=
                     scalarDotLegacy(
                             w,
                             wByte + (long) i / PTQ1_0_BLOCK * PTQ1_0_BYTES,
@@ -2079,30 +2095,43 @@ public final class MatMul {
                             k - i,
                             DataType.PTQ1_0);
         }
-        return acc.reduceLanes(VectorOperators.ADD) + tail;
+        return result;
     }
 
-    /** One lane-width part of both loads, all 5 trits: sum += codes · x. */
+    /** One lane-width part of all 8 groups: sum += (trits - 1) · x. */
     @AlwaysInline("hot Vector API leaf: an escaping FloatVector is materialized per call")
-    private static FloatVector tritsPart(
-            ByteVector lo, ByteVector hi, int part, MemorySegment x, long xb, FloatVector sum) {
+    private static FloatVector ptq1_0Part(
+            ByteVector lo,
+            ByteVector g56,
+            ByteVector g7,
+            int part,
+            MemorySegment x,
+            long xb,
+            FloatVector sum) {
         int at = part * F_SPECIES.length();
-        IntVector bl = ((IntVector) lo.castShape(I_SPECIES, part)).and(0xff);
-        IntVector bh = ((IntVector) hi.castShape(I_SPECIES, part)).and(0xff);
-        FloatVector stage8 = FloatVector.fromArray(F_SPECIES, STAGE8, at);
-        for (int n = 0, pow = 1; n < 5; n++, pow *= 3) {
-            sum = trit(bl, pow).fma(floatsAt(x, xb + 4L * (n * 16 + at)), sum);
-            sum = trit(bh, pow).mul(stage8).fma(floatsAt(x, xb + 4L * (76 + n * 8 + at)), sum);
-        }
-        return sum;
+        IntVector bl = (IntVector) lo.castShape(I_SPECIES, part);
+        IntVector b56 = (IntVector) g56.castShape(I_SPECIES, part);
+        IntVector b7 = (IntVector) g7.castShape(I_SPECIES, part);
+        sum = trit(bl).fma(floatsAt(x, xb + 4L * at), sum);
+        sum = trit(bl.mul(3)).fma(floatsAt(x, xb + 4L * (16 + at)), sum);
+        sum = trit(bl.mul(9)).fma(floatsAt(x, xb + 4L * (32 + at)), sum);
+        sum = trit(bl.mul(27)).fma(floatsAt(x, xb + 4L * (48 + at)), sum);
+        sum = trit(bl.mul(81)).fma(floatsAt(x, xb + 4L * (64 + at)), sum);
+        sum =
+                trit(b56.mul(IntVector.fromArray(I_SPECIES, PTQ1_0_POW, at)))
+                        .fma(floatsAt(x, xb + 4L * (80 + at)), sum);
+        sum =
+                trit(b56.mul(IntVector.fromArray(I_SPECIES, PTQ1_0_POW, 16 + at)))
+                        .fma(floatsAt(x, xb + 4L * (96 + at)), sum);
+        return trit(b7.mul(IntVector.fromArray(I_SPECIES, PTQ1_0_POW, 32 + at)))
+                .fma(floatsAt(x, xb + 4L * (112 + at)), sum);
     }
 
-    /** Trit n of every byte lane, as -1, 0 or +1, for {@code pow} = 3^n. */
+    /** Each lane's trit, less 1 (-1, 0 or +1), from its byte times its power of 3. */
     @AlwaysInline("hot Vector API leaf: an escaping FloatVector is materialized per call")
-    private static FloatVector trit(IntVector bytes, int pow) {
+    private static FloatVector trit(IntVector scaled) {
         return (FloatVector)
-                bytes.mul(pow)
-                        .and(0xff)
+                scaled.and(0xff)
                         .mul(3)
                         .lanewise(VectorOperators.LSHR, 8)
                         .sub(1)

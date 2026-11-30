@@ -8,6 +8,7 @@ import com.qxotic.jota.DataType;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.util.Random;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -46,6 +47,90 @@ class QuantFloorDotTest {
     @Test
     void ptq1_0() {
         check(GGMLType.PTQ1_0);
+    }
+
+    /**
+     * PTQ1_0 against blocks packed by a port of the fork's {@code quantize_row_ptq1_0_ref}, so the
+     * element and digit order are checked without MatMul's own per-element decoder: the dot must
+     * equal sum(trit * d * x) for the trits that went in. Rows 0 and 1 are all +1 and all -1 (the
+     * extreme bytes 255 and 0).
+     */
+    @Test
+    void ptq1_0MatchesTheForksEncoder() {
+        String width =
+                Segments.F_SPECIES == null ? "scalar" : Segments.F_SPECIES.vectorBitSize() + "-bit";
+        Random rng = new Random(29);
+        try (Arena arena = Arena.ofConfined()) {
+            for (int k : new int[] {128, 768}) {
+                int m = 8, blocks = k / 128;
+                int[][] trits = new int[m][k];
+                float[][] scales = new float[m][blocks];
+                MemorySegment w = arena.allocate((long) m * blocks * 28, 64);
+                for (int r = 0; r < m; r++) {
+                    for (int i = 0; i < k; i++)
+                        trits[r][i] = r == 0 ? 1 : r == 1 ? -1 : rng.nextInt(3) - 1;
+                    for (int b = 0; b < blocks; b++) {
+                        scales[r][b] = (float) Math.scalb(1.0, -rng.nextInt(7)); // exact in f16
+                        encodePtq1_0(trits[r], b * 128, scales[r][b], w, (r * blocks + b) * 28L);
+                    }
+                }
+                MemorySegment x = Oracles.f32(arena, k, 31);
+                MemorySegment out = arena.allocate(4L * m, 64);
+                MatMul.mmFloor(
+                        Oracles.blockQuantView(w, GGMLType.PTQ1_0, (long) m * k),
+                        0,
+                        k,
+                        Raw.f32(Oracles.f32View(x, k), "a"),
+                        0,
+                        k,
+                        Raw.f32(Oracles.f32View(out, m), "c"),
+                        0,
+                        m,
+                        m,
+                        1,
+                        k,
+                        DataType.PTQ1_0,
+                        false);
+                for (int r = 0; r < m; r++) {
+                    double expected = 0;
+                    for (int i = 0; i < k; i++)
+                        expected +=
+                                (double) trits[r][i]
+                                        * scales[r][i / 128]
+                                        * x.getAtIndex(ValueLayout.JAVA_FLOAT, i);
+                    assertEquals(
+                            expected,
+                            out.getAtIndex(ValueLayout.JAVA_FLOAT, r),
+                            1e-4 * (1 + Math.abs(expected)),
+                            "PTQ1_0 row " + r + " k=" + k + " at " + width);
+                }
+            }
+        }
+    }
+
+    /**
+     * One block, as the fork's quantize_row_ptq1_0_ref packs it: stages of 16 and 8 qs bytes hold
+     * elements m + n * c (5 trits, the first most significant), then 2 qh bytes hold elements 120 +
+     * h + 2n (4 trits, shifted up one digit); each byte is ceil(q * 256 / 243). The f16 scale is
+     * last.
+     */
+    private static void encodePtq1_0(int[] trits, int at, float d, MemorySegment w, long bo) {
+        int j = 0, e = at;
+        for (int c : new int[] {16, 8}) {
+            for (int m = 0; m < c; m++) {
+                int q = 0;
+                for (int n = 0; n < 5; n++) q = q * 3 + trits[e + m + n * c] + 1;
+                w.set(ValueLayout.JAVA_BYTE, bo + j + m, (byte) ((q * 256 + 242) / 243));
+            }
+            j += c;
+            e += 5 * c;
+        }
+        for (int h = 0; h < 2; h++) {
+            int q = 0;
+            for (int n = 0; n < 4; n++) q = q * 3 + trits[e + h + 2 * n] + 1;
+            w.set(ValueLayout.JAVA_BYTE, bo + 24 + h, (byte) ((q * 3 * 256 + 242) / 243));
+        }
+        w.set(ValueLayout.JAVA_SHORT_UNALIGNED, bo + 26, Float.floatToFloat16(d));
     }
 
     @Test
