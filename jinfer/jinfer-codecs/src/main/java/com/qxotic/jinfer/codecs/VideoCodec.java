@@ -42,7 +42,10 @@ public interface VideoCodec {
     /** Short backend name, for logging/diagnostics ("ffmpeg"). */
     String name();
 
-    /** The container's total duration. */
+    /**
+     * The video's duration: its stream's own where the container states one, else the container's
+     * (an audio track may outlast the last frame).
+     */
     Duration totalDuration(Path video) throws IOException;
 
     /**

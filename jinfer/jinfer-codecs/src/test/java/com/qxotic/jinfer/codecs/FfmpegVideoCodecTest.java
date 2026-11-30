@@ -59,6 +59,42 @@ class FfmpegVideoCodecTest {
         assertEquals(Duration.ofMillis(200), codec.framePeriod(video));
     }
 
+    /**
+     * A sound track longer than the picture: the last frame is the video stream's, not the file's.
+     */
+    @Test
+    void anAudioTrackOutlastingTheVideoDoesNotMoveTheLastFrame(@TempDir Path dir) throws Exception {
+        Assumptions.assumeTrue(onPath("ffmpeg") && onPath("ffprobe"), "needs ffmpeg and ffprobe");
+        Path video = dir.resolve("clip.mp4");
+        run(
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48:rate=10:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                video.toString());
+        FfmpegVideoCodec codec = new FfmpegVideoCodec();
+        assertEquals(Duration.ofSeconds(2), codec.totalDuration(video));
+        assertEquals(4, codec.span(video, 4).frames().size());
+    }
+
+    private static void run(String... command) throws Exception {
+        Process p = new ProcessBuilder(command).redirectErrorStream(true).start();
+        String output = new String(p.getInputStream().readAllBytes());
+        assertEquals(0, p.waitFor(), output);
+    }
+
     private static void clip(Path video, int seconds, int fps) throws Exception {
         Process p =
                 new ProcessBuilder(

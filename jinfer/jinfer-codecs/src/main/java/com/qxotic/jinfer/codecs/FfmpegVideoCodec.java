@@ -53,19 +53,27 @@ public final class FfmpegVideoCodec implements VideoCodec {
         Key key = new Key(video, Files.size(video), Files.getLastModifiedTime(video));
         Probe cached = last;
         if (cached != null && cached.key().equals(key)) return cached;
-        // one run, two lines: the video stream's r_frame_rate, then the container's duration
+        // one run, two lines: the video stream's r_frame_rate and duration, then the container's
         String[] out =
                 probe(
                                 video,
                                 "-select_streams",
                                 "v:0",
                                 "-show_entries",
-                                "format=duration:stream=r_frame_rate")
+                                "format=duration:stream=r_frame_rate,duration")
                         .split("\\R");
         if (out.length != 2)
             throw new IOException(
                     "unexpected ffprobe output for " + video + ": " + String.join(" | ", out));
-        Probe probe = new Probe(key, duration(video, out[1]), period(video, out[0]));
+        // the stream's own length where the container states it (Matroska does not): an audio
+        // track that outlasts the video would put the last frame before where span looks for it
+        String[] stream = out[0].split(",");
+        boolean stated = stream.length > 1 && !stream[1].equals("N/A");
+        Probe probe =
+                new Probe(
+                        key,
+                        duration(video, stated ? stream[1] : out[1]),
+                        period(video, stream[0]));
         last = probe;
         return probe;
     }
