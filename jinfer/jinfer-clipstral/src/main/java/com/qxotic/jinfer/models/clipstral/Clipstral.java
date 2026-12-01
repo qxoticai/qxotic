@@ -446,14 +446,18 @@ public final class Clipstral
     // === Configuration, weights, state ===
 
     /**
-     * {@code embeddingLength} is the shared space's width. The towers use rotary positions and the
-     * card names no context limit, so {@code maxContextLength} bounds nothing.
+     * {@code embeddingLength} is the shared space's width.
+     *
+     * <p>{@code maxContextLength} is NOT a limit of the original model, whose rotary positions and
+     * card name none: it is a practical one. The model was trained on captions, a text's vector
+     * mostly reflects its first few hundred tokens, and past some 10,000 tokens the vectors
+     * degrade.
      */
     public record Configuration(int vocabularySize, int embeddingLength)
             implements ContextConfiguration {
         @Override
         public int maxContextLength() {
-            return Integer.MAX_VALUE;
+            return 8192;
         }
     }
 
@@ -473,6 +477,13 @@ public final class Clipstral
                 MemoryArena<MemorySegment> arena,
                 boolean ownsArena) {
             super(contextCapacity, batchCapacity, arena, ownsArena);
+            int maximum = model.configuration.maxContextLength();
+            if (contextCapacity > maximum)
+                throw new IllegalArgumentException(
+                        "contextCapacity "
+                                + contextCapacity
+                                + " exceeds the model's maxContextLength "
+                                + maximum);
             scratch = model.text.scratch(memoryArena(), contextCapacity);
             pooled = Views.allocateF32(memoryArena(), 1, model.text.width);
             embedding = Views.allocateF32(memoryArena(), 1, model.configuration.embeddingLength);

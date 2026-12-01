@@ -253,6 +253,15 @@ final class ClipstralParityTest {
 
     /** Tokens staged over several ingests project the vector the text has through embed. */
     @Test
+    void aStateOpensAtTheMaximumContextAndNotBeyond() {
+        int maximum = model.configuration().maxContextLength(); // what -1 resolves to on every face
+        try (Clipstral.State state = model.newState(maximum, 512)) {
+            assertEquals(maximum, state.contextCapacity());
+        }
+        assertThrows(IllegalArgumentException.class, () -> model.newState(maximum + 1, 512));
+    }
+
+    @Test
     void stagedTokensProjectTheSameVector() throws IOException {
         Case c = cases.stream().filter(x -> x.name.equals("t-german")).findFirst().orElseThrow();
         int[] ids = ints(reference.resolve(c.name + ".ids"));

@@ -101,7 +101,12 @@ embedder.embedAll(state,
 - `span` spaces its frames evenly in time and the official example evenly by frame number, so the two can pick neighbouring frames: the vector then differs a little (cosine 0.97 on a 10-second clip), the ranking of texts against it does not.
 - For many texts, `embedder.embedAll(state, texts, consumer)` packs them into fewer passes than one `embed` each.
 - Texts of any lengths pack back to back, without padding, and each keeps the vector it has alone.
+- Texts and media sit apart in the space: two texts reach cosines of 0.4 to 0.9, a text and its image 0.1 to 0.2.
+- So rank a query against one kind of document at a time: in a list that mixes texts and images, an unrelated text outranks the right image.
+- This is the model, measured on the official code: it is trained to match a text with its image or video, never two texts, so unrelated sentences score 0.4 to 0.6 with each other. For text-to-text search, use a text embedding model.
 - The state's `contextCapacity` bounds a text's tokens; images and video take their memory per call.
+- A text is at most 8192 tokens. That limit is not the original model's, which names none: it is a practical one, set here.
+- The model was trained on captions, and a text's vector mostly reflects its first few hundred tokens: split a long document into passages and embed each.
 
 ## Precision
 

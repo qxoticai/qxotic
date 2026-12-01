@@ -107,7 +107,8 @@ def text_parameters(w, c, logit_scale):
     import gguf
     w.add_type(gguf.GGUFType.MODEL)
     w.add_block_count(c['text_num_hidden_layers'])
-    # rotary positions and no trained limit; llama.cpp wants a number, and this is its converter's
+    # NOT a limit of the original model (rotary positions, none named): a practical one, as in
+    # llama.cpp's converter. Vectors reflect a text's first few hundred tokens, and degrade past ~10k
     w.add_context_length(8192)
     w.add_embedding_length(c['text_dim'])
     w.add_feed_forward_length(c['text_intermediate_size'])
