@@ -54,6 +54,37 @@ public final class XlaConfig {
      */
     public static final String DISK_CACHE = "jota.xla.disk.cache";
 
+    /**
+     * Bound of the executable disk cache (all plugin builds together), in bytes with an optional
+     * {@code k} / {@code m} / {@code g} suffix ({@code 1g} by default); least recently used files
+     * are deleted beyond it.
+     */
+    public static final String DISK_CACHE_MAX = "jota.xla.disk.cache.max";
+
+    /**
+     * Whether every exported program is checked with the jota-stablehlo verifier before it is sent
+     * ({@code false} by default; the module's tests turn it on): an export bug then fails with the
+     * violated StableHLO constraint instead of a plugin error.
+     */
+    public static final String VERIFY = "jota.xla.verify";
+
+    /**
+     * Whether each execution is waited for before {@code execute} returns ({@code false} by
+     * default). By default executions are dispatched asynchronously: results stay on the device and
+     * feed later executions without a host wait, and the host waits only when it reads a result. An
+     * execution error then surfaces when a result depending on it is read; {@code true} reports it
+     * at the failing execution, for debugging (like {@code CUDA_LAUNCH_BLOCKING}).
+     */
+    public static final String SYNC = "jota.xla.sync";
+
+    /**
+     * Options for the plugin's client, {@code name=value} separated by {@code ;} (see {@link
+     * XlaClientOptions} for the types), e.g. {@code preallocate=false;memory_fraction=0.5} for a
+     * GPU plugin, which otherwise takes 75% of the device memory at start, or {@code
+     * cpu_device_count=1} for the CPU plugin. Unset: the plugin's defaults.
+     */
+    public static final String CLIENT_OPTIONS = "jota.xla.client.options";
+
     /** Where a value came from. */
     public enum Origin {
         SYSTEM_PROPERTY,

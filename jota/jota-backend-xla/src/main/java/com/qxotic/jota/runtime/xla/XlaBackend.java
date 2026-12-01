@@ -23,6 +23,8 @@ final class XlaBackend {
     private final StableHloVersion target;
     private final Path dumpDir;
     private final int cacheSize;
+    private final boolean verify;
+    private final boolean sync;
     private final XlaExecutableStore store;
 
     private XlaBackend(XlaConfig config) {
@@ -30,9 +32,11 @@ final class XlaBackend {
         this.format = XlaPrograms.Format.parse(config.get(XlaConfig.FORMAT, "portable"));
         this.dumpDir = config.get(XlaConfig.DUMP_DIR).map(Path::of).orElse(null);
         this.cacheSize = Integer.parseInt(config.get(XlaConfig.CACHE_SIZE, "256"));
+        this.verify = Boolean.parseBoolean(config.get(XlaConfig.VERIFY, "false"));
+        this.sync = Boolean.parseBoolean(config.get(XlaConfig.SYNC, "false"));
         this.api = XlaPlugin.load(config);
         this.target = XlaPrograms.target(api);
-        this.client = PjrtClient.create(api);
+        this.client = createClient(config, api);
         boolean disk = Boolean.parseBoolean(config.get(XlaConfig.DISK_CACHE, "true"));
         this.store =
                 disk && api.supports("PJRT_Executable_Serialize")
@@ -40,8 +44,33 @@ final class XlaBackend {
                                 KernelCachePaths.programRoot(XlaRuntimeProvider.XLA)
                                         .resolve("executables"),
                                 XlaExecutableStore.fingerprint(
-                                        api.library(), api.version(), client.platformVersion()))
+                                        api.library(), api.version(), client.platformVersion()),
+                                XlaExecutableStore.parseSize(
+                                        config.get(XlaConfig.DISK_CACHE_MAX, "1g")))
                         : XlaExecutableStore.disabled();
+        store.prune(null); // applies a lowered bound before anything new is stored
+    }
+
+    private static PjrtClient createClient(XlaConfig config, PjrtApi api) {
+        var spec = config.lookup(XlaConfig.CLIENT_OPTIONS);
+        if (spec.isEmpty()) {
+            return PjrtClient.create(api);
+        }
+        var options = XlaClientOptions.parse(spec.get().value());
+        try {
+            return PjrtClient.create(api, options);
+        } catch (RuntimeException e) {
+            throw new IllegalStateException(
+                    "PJRT plugin "
+                            + api.library()
+                            + " refused client options "
+                            + XlaClientOptions.describe(options)
+                            + " (from "
+                            + spec.get().describeOrigin()
+                            + "): "
+                            + e.getMessage(),
+                    e);
+        }
     }
 
     /**
@@ -90,6 +119,15 @@ final class XlaBackend {
 
     Optional<Path> dumpDir() {
         return Optional.ofNullable(dumpDir);
+    }
+
+    boolean verify() {
+        return verify;
+    }
+
+    /** {@link XlaConfig#SYNC}: wait for each execution instead of dispatching it. */
+    boolean sync() {
+        return sync;
     }
 
     int cacheSize() {

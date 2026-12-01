@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A loaded PJRT plugin: the {@code PJRT_Api} function table returned by its {@code GetPjrtApi}.
@@ -281,11 +282,18 @@ public final class PjrtApi {
         }
     }
 
+    /**
+     * Number of {@code PJRT_Event_Await} calls (host waits on the device), for tests and
+     * diagnostics.
+     */
+    public static final AtomicLong EVENT_AWAITS = new AtomicLong();
+
     /** Waits for {@code event} (NULL is a no-op), then destroys it; throws its error if any. */
     void awaitAndDestroy(String what, MemorySegment event) {
         if (event.equals(MemorySegment.NULL)) {
             return;
         }
+        EVENT_AWAITS.incrementAndGet();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment args = Structs.alloc(arena, 3);
             Structs.ptr(args, 2, event);

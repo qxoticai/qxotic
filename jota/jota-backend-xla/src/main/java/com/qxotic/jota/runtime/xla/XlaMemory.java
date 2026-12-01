@@ -16,8 +16,10 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <p>An execution result keeps its buffer as mirror and leaves the host segment unfilled; the next
  * execution that reads the whole memory passes the buffer on without any transfer. The host segment
- * is brought up to date the first time {@link #base()} is called; since the caller may then write
- * through it, the mirror is dropped at that point (a later execution uploads again).
+ * is brought up to date on the first host access. A read through {@link #hostForRead()} (used by
+ * the domain's element reads and copies out) keeps the mirror, so the elements stay usable on the
+ * device; {@link #base()} hands out a segment the caller may write, so it drops the mirror (a later
+ * execution uploads again).
  *
  * <p>{@link #LOCK} orders executions against mirror changes; unreachable memories release their
  * buffer through a {@link Cleaner}.
@@ -38,6 +40,35 @@ final class XlaMemory implements Memory<MemorySegment> {
     private final Device device;
     private final MemorySegment host;
     private final Mirror mirror = new Mirror();
+    private final Memory<MemorySegment> reader = new Reader();
+
+    /** Read-only face of this memory: {@link #base()} keeps the device mirror. */
+    private final class Reader implements Memory<MemorySegment> {
+        @Override
+        public long byteSize() {
+            return host.byteSize();
+        }
+
+        @Override
+        public boolean isReadOnly() {
+            return true;
+        }
+
+        @Override
+        public Device device() {
+            return device;
+        }
+
+        @Override
+        public MemorySegment base() {
+            return hostForRead();
+        }
+
+        @Override
+        public long memoryGranularity() {
+            return Byte.BYTES;
+        }
+    }
 
     /** The cleaner's state: must not reference the memory. */
     private static final class Mirror implements Runnable {
@@ -77,21 +108,46 @@ final class XlaMemory implements Memory<MemorySegment> {
         return device;
     }
 
-    /** The host segment, downloaded first if a device result has not been copied yet. */
+    /**
+     * The host segment, for reading and writing: downloaded first if a device result has not been
+     * copied yet, and no longer mirrored on the device.
+     */
     @Override
     public MemorySegment base() {
         LOCK.lock();
         try {
-            if (mirror.buffer != null) {
-                if (mirror.hostStale) {
-                    mirror.buffer.copyToHost(host);
-                    DOWNLOADS.incrementAndGet();
-                }
-                mirror.clear();
-            }
+            syncHost();
+            mirror.clear();
             return host;
         } finally {
             LOCK.unlock();
+        }
+    }
+
+    /**
+     * The host segment, for reading only: downloaded first if needed; the device mirror stays. The
+     * caller must not write through it.
+     */
+    MemorySegment hostForRead() {
+        LOCK.lock();
+        try {
+            syncHost();
+            return host;
+        } finally {
+            LOCK.unlock();
+        }
+    }
+
+    /** This memory seen through {@link #hostForRead()}, to pass to host read operations. */
+    Memory<MemorySegment> reader() {
+        return reader;
+    }
+
+    private void syncHost() {
+        if (mirror.buffer != null && mirror.hostStale) {
+            mirror.buffer.copyToHost(host);
+            mirror.hostStale = false;
+            DOWNLOADS.incrementAndGet();
         }
     }
 
@@ -128,6 +184,25 @@ final class XlaMemory implements Memory<MemorySegment> {
     }
 
     /**
+     * Keeps {@code buffer}, just uploaded from this memory's current host segment, as its mirror:
+     * the next execution reading this memory reuses it instead of uploading again; the host segment
+     * stays current. Takes ownership. Every host write goes through {@link #base()}, which drops
+     * the mirror, so it never goes stale.
+     */
+    void adoptUpload(PjrtBuffer buffer, long[] dims, int deviceId) {
+        LOCK.lock();
+        try {
+            mirror.clear();
+            mirror.buffer = buffer;
+            mirror.dims = dims.clone();
+            mirror.deviceId = deviceId;
+            mirror.hostStale = false;
+        } finally {
+            LOCK.unlock();
+        }
+    }
+
+    /**
      * The mirror when it holds exactly {@code dims} on {@code deviceId}, else null. The caller must
      * hold {@link #LOCK} for as long as it uses the buffer, and must not close it.
      */
@@ -141,6 +216,30 @@ final class XlaMemory implements Memory<MemorySegment> {
             return null;
         }
         return mirror.buffer;
+    }
+
+    /**
+     * The dims of the mirror when it is on {@code deviceId}, else null. Same locking rule as {@link
+     * #deviceBuffer}.
+     */
+    long[] mirrorDims(int deviceId) {
+        if (!LOCK.isHeldByCurrentThread()) {
+            throw new IllegalStateException("XlaMemory.LOCK not held");
+        }
+        if (mirror.buffer == null || mirror.deviceId != deviceId) {
+            return null;
+        }
+        return mirror.dims.clone();
+    }
+
+    /** True while the elements are held on the device (whether or not the host copy is current). */
+    boolean hasDeviceMirror() {
+        LOCK.lock();
+        try {
+            return mirror.buffer != null;
+        } finally {
+            LOCK.unlock();
+        }
     }
 
     /** True while a device result has not been copied to the host. */

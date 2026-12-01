@@ -20,6 +20,10 @@
     <!-- Optional: the PJRT plugin to test against, e.g.
          -Djota.xla.plugin=/path/to/xla_cpu_pjrt.so (see README.md for the other sources). -->
     <jota.xla.plugin />
+    <!-- device type ids that also run the testkit tests marked panama-only (set by -Pxla) -->
+    <jota.test.panama-only.devices />
+    <!-- optional: -Dstablehlo.repo=/path/to/openxla/stablehlo runs PjrtCorpusTest on its whole testdata -->
+    <stablehlo.repo />
   </properties>
 
   <dependencies>
@@ -45,6 +49,11 @@
         <configuration>
           <systemPropertyVariables>
             <jota.xla.plugin>${jota.xla.plugin}</jota.xla.plugin>
+            <!-- check every exported program with the jota-stablehlo verifier -->
+            <jota.xla.verify>true</jota.xla.verify>
+            <!-- optional: the openxla/stablehlo checkout whose testdata PjrtCorpusTest runs -->
+            <stablehlo.repo>${stablehlo.repo}</stablehlo.repo>
+            <jota.test.panama-only.devices>${jota.test.panama-only.devices}</jota.test.panama-only.devices>
           </systemPropertyVariables>
         </configuration>
       </plugin>
@@ -58,6 +67,8 @@
       <id>xla</id>
       <properties>
         <jota.test.device>xla</jota.test.device>
+        <!-- xla passes the testkit's "panama-only" tests (concat, repeat, iota, gather, strided matmul / shift) -->
+        <jota.test.panama-only.devices>xla</jota.test.panama-only.devices>
       </properties>
       <build>
         <plugins>
