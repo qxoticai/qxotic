@@ -239,6 +239,16 @@
       </dependency>
       <dependency>
         <groupId>com.qxotic</groupId>
+        <artifactId>jota-distributed-api</artifactId>
+        <version>${jota.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.qxotic</groupId>
+        <artifactId>jota-distributed</artifactId>
+        <version>${jota.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.qxotic</groupId>
         <artifactId>jota-tensor</artifactId>
         <version>${jota.version}</version>
       </dependency>

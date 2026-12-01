@@ -1,0 +1,3 @@
+com.qxotic.jota.distributed.topology.StaticTopologyProvider
+com.qxotic.jota.distributed.topology.EnvTopologyProvider
+com.qxotic.jota.distributed.topology.KubernetesTopologyProvider
