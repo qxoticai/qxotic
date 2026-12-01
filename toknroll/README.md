@@ -1,6 +1,6 @@
 # Tok'n'Roll
 
-**Token-perfect LLM tokenization**, against each model's own tokenizer. Pure Java. Zero dependencies.
+**Token-perfect LLM tokenization** Pure Java. Zero dependencies.
 
 [![Java](https://img.shields.io/badge/Java-11+-blue)](https://openjdk.org/projects/jdk/11/)
 [![GraalVM](https://img.shields.io/badge/GraalVM-Native_Image-F29111?labelColor=00758F)](https://www.graalvm.org/latest/reference-manual/native-image/)
