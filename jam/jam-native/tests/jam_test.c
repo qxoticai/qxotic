@@ -619,11 +619,12 @@ static void reentry_pfor(int32_t n, jam_task_fn task, void* task_user, void* use
 #endif
 
 #if defined(__aarch64__)
-/* The ARM prefill band (jam_band4_neon.inc) runs for every quantized format where it is bound, and
- * only from 8 columns up. The correctness suites cannot tell: a band that silently fell back to the
- * row kernels would pass them. The fan-out widths can, through the host executor: a band call fans
- * the requant over the n columns and then one unit per worker (the tiles are claimed inside), where
- * the row kernels fan the m rows in 4-row tiles. */
+/* The ARM prefill bands (jam_band8_neon.inc for Q8_0, jam_band4_neon.inc for the rest) run for every
+ * quantized format where they are bound, and only from 8 columns up. The correctness suites cannot
+ * tell: a band that silently fell back to the row kernels would pass them. The fan-out widths can,
+ * through the host executor: a band call fans the requant over the columns (the 8x4 band over groups
+ * of 4) and then one unit per worker (the tiles are claimed inside), where the row kernels fan the m
+ * rows in 4-row tiles. */
 static int g_fan[4], g_nfan;
 static void record_pfor(int32_t n, jam_task_fn task, void* task_user, void* user) {
     (void) user;
@@ -651,8 +652,10 @@ static void suite_band_path(void) {
         char lbl[128];
         g_nfan = 0;
         int st = jam_mm(c, F[i].w, F[i].dt, k, A, JAM_F32, k, C, JAM_F32, m, m, n, k);
-        snprintf(lbl, sizeof lbl, "%s at %d columns: the band (requant over n, then a unit per worker)", F[i].nm, n);
-        OK(lbl, st == JAM_OK && g_nfan == 2 && g_fan[0] == n && g_fan[1] == threads);
+        const int units = F[i].dt == JAM_Q8_0 ? (n + 3) / 4 : n;   /* the 8x4 band: 4 columns per unit */
+        snprintf(lbl, sizeof lbl, "%s at %d columns: the band (requant over %d column units, then a unit per worker)",
+                 F[i].nm, n, units);
+        OK(lbl, st == JAM_OK && g_nfan == 2 && g_fan[0] == units && g_fan[1] == threads);
         g_nfan = 0;
         st = jam_mm(c, F[i].w, F[i].dt, k, A, JAM_F32, k, C, JAM_F32, m, m, 4, k);
         snprintf(lbl, sizeof lbl, "%s at 4 columns: the row kernels (requant over n, then m in 4-row tiles)", F[i].nm);

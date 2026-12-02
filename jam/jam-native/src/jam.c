@@ -463,7 +463,7 @@ jam_context* jam_context_new_with(const jam_context_options* options, int metal_
         c->kq_decode[JAM_KQ_Q6K] = jam_gemv_q6k_dotprod_4x1;
         c->nvfp4_kernel = jam_mm_nvfp4_dotprod;
         c->q1_0_kernel = jam_mm_q1_0_dotprod; c->lowbit_kernel = jam_mm_lowbit_dotprod;
-        c->band4[JAM_Q8_0] = jam_q8_0_band4_dotprod;   c->band4[JAM_Q4_0] = jam_q4_0_band4_dotprod;
+        c->q8_0_band8 = jam_q8_0_band8_dotprod;        c->band4[JAM_Q4_0] = jam_q4_0_band4_dotprod;
         c->band4[JAM_Q5_0] = jam_q5_0_band4_dotprod;   c->band4[JAM_MXFP4] = jam_mxfp4_band4_dotprod;
         c->band4[JAM_NVFP4] = jam_nvfp4_band4_dotprod; c->band4[JAM_Q1_0] = jam_q1_0_band4_dotprod;
         c->band4[JAM_Q4_K] = jam_q4k_band4_dotprod;    c->band4[JAM_Q5_K] = jam_q5k_band4_dotprod;
@@ -712,6 +712,21 @@ static jam_status run_quant(jam_context* ctx, jam_q8_job* q, int m, jam_job_fn s
         jam_run(ctx, m, floor_, q);                /* portable float floor */
     }
     return JAM_OK;
+}
+
+/* Q8_0's ARM prefill band (jam_band8_neon.inc), where bound: its requant over groups of 4 columns, then
+ * the band over the per-worker repack scratch. 0 below JAM_VNNI_MIN_SEQ columns, where the per-call repack
+ * does not amortize, and the caller's row kernels run. */
+static int try_band8_neon(jam_context* ctx, jam_q8_job* q) {
+    const int groups = (q->n + 3) / 4;
+    if (!(ctx->q8_0_band8 && q->n >= JAM_VNNI_MIN_SEQ && ensure_qscratch(ctx, 4 * groups, q->k) && ensure_repack(ctx, q->nb)))
+        return 0;
+    q->aq = (int8_t*) ctx->q_aq; q->ad = (float*) ctx->q_ad;
+    q->repack = ctx->kq_repack;
+    atomic_store_explicit(&q->next_tile, 0, memory_order_relaxed);
+    jam_run(ctx, groups, jam_q8_0_requant_x4, q);
+    jam_run(ctx, ctx->threads, ctx->q8_0_band8, q);   /* the tiles are claimed inside; the range is only the fan width */
+    return 1;
 }
 
 /* The ARM prefill band (jam_band4_neon.inc) for weight type wt, where one is bound: the plain requant,
@@ -1032,7 +1047,7 @@ static jam_status jam_mm_run(jam_context* ctx,
 #endif
             /* No Q8_0 packed layout: measured +1.8% only - the plain SDOT stream already sits at the
              * DRAM ceiling, so the realign does not pay for its bytes. */
-            if (try_band4_neon(ctx, &q, wt)) return JAM_OK;
+            if (try_band8_neon(ctx, &q)) return JAM_OK;
             jam_job_fn q8_kernel = n == 1 ? ctx->q8_decode_kernel : ctx->q8_kernel;
             return run_quant(ctx, &q, m, q8_kernel, jam_mm_q8_0_f32_generic);   /* decode / non-VNNI */
         }

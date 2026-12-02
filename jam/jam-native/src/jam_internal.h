@@ -95,6 +95,7 @@ struct jam_context {
     jam_job_fn       q4_0_decode_kernel; /* Q4_0 n==1 override; direct-layout 4x1 SDOT on ARM. */
     jam_job_fn       band4[JAM_Q1_0 + 1]; /* ARM prefill bands by weight dtype (n >= JAM_VNNI_MIN_SEQ),
                                            * jam_band4_neon.inc; NULL -> the row kernels above */
+    jam_job_fn       q8_0_band8;         /* Q8_0's ARM prefill band, 8x4 (jam_band8_neon.inc) */
     jam_job_fn       kq[JAM_KQ_N];   /* Q4_K/Q5_K/Q6_K ISA-bound int8 kernel; consts in kquant_info[] */
     jam_job_fn       kq_decode[JAM_KQ_N]; /* n==1 overrides: 4-row shared-activation GEMVs on ARM */
     jam_job_fn       dense_f16_kernel;   /* F16 dense (k%16==0); NULL -> generic floor */
@@ -370,8 +371,9 @@ void jam_mm_mxfp4_dotprod(void* job, int rb, int re, int tid);
 void jam_mm_q4k_dotprod(void* job, int rb, int re, int tid);              /* K-quant sdot */
 void jam_mm_q5k_dotprod(void* job, int rb, int re, int tid);
 void jam_mm_q6k_dotprod(void* job, int rb, int re, int tid);
-void jam_q8_0_band4_dotprod(void* job, int rb, int re, int tid);          /* prefill bands (jam_band4_neon.inc): */
-void jam_q4_0_band4_dotprod(void* job, int rb, int re, int tid);          /*   rows repacked per call, vdotq_laneq */
+void jam_q8_0_requant_x4(void* job, int gb, int ge, int tid);             /* the 8x4 band (jam_band8_neon.inc): */
+void jam_q8_0_band8_dotprod(void* job, int rb, int re, int tid);          /*   column groups requant, then tiles */
+void jam_q4_0_band4_dotprod(void* job, int rb, int re, int tid);          /* prefill bands (jam_band4_neon.inc) */
 void jam_q5_0_band4_dotprod(void* job, int rb, int re, int tid);
 void jam_mxfp4_band4_dotprod(void* job, int rb, int re, int tid);
 void jam_nvfp4_band4_dotprod(void* job, int rb, int re, int tid);

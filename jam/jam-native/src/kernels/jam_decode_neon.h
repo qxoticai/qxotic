@@ -103,9 +103,6 @@ static inline void jam_decode_mxfp4_neon(const void* b, int8x16_t* wlo, int8x16_
 typedef struct { int8x16_t lo, hi; float d, dh, m; } jam_b4_blk;
 typedef void (*jam_b4_decode)(const uint8_t* row, int blk, jam_b4_blk* b);
 
-static inline void jam_b4_q8_0(const uint8_t* row, int blk, jam_b4_blk* b) {
-    jam_decode_q8_0_neon(row + (size_t) blk * JAM_Q8_0_BYTES, &b->lo, &b->hi, &b->d); b->dh = b->d; b->m = 0;
-}
 static inline void jam_b4_q4_0(const uint8_t* row, int blk, jam_b4_blk* b) {
     jam_decode_q4_0_neon(row + (size_t) blk * JAM_Q4_0_BYTES, &b->lo, &b->hi, &b->d); b->dh = b->d; b->m = 0;
 }
