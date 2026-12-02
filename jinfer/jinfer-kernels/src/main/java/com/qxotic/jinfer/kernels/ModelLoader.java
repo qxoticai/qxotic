@@ -135,7 +135,7 @@ public final class ModelLoader {
                     tensor.name(),
                     MemoryView.of(memory, tensor.offset(), dtype, Layout.rowMajor(physical)));
         }
-        // Load-time weight packing (jam's in-memory layouts; -Djinfer.pack=false to disable):
+        // Load-time weight packing (jam's in-memory layouts; opt-in with -Djinfer.pack=true):
         // packed tensors move into a page-aligned slab in the SAME arena and their canonical mmap
         // pages are dropped - one copy total, shared as-is with Metal via unified memory.
         Map<String, MemoryView<MemorySegment>> views = JamPack.apply(tensorViews, arena);
