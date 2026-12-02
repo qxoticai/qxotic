@@ -624,7 +624,7 @@ static void reentry_pfor(int32_t n, jam_task_fn task, void* task_user, void* use
  * tell: a band that silently fell back to the row kernels would pass them. The fan-out widths can,
  * through the host executor: a band call fans the requant over the columns (the 8x4 band over groups
  * of 4) and then one unit per worker (the tiles are claimed inside), where the row kernels fan the m
- * rows in 4-row tiles. */
+ * rows in 4-row tiles. The 8x4 band also takes packed Q4_0 and Q4_K. */
 static int g_fan[4], g_nfan;
 static void record_pfor(int32_t n, jam_task_fn task, void* task_user, void* user) {
     (void) user;
@@ -662,12 +662,92 @@ static void suite_band_path(void) {
         OK(lbl, st == JAM_OK && g_nfan == 2 && g_fan[0] == 4 && g_fan[1] == m / 4);
         free(F[i].w);
     }
+    /* the packed layouts the 8x4 band reads: Q4_0 and Q4_K take it, not the 4x4 group kernels (m / 4 units) */
+    static const struct { int dt; const char* nm; } P[] = { { JAM_Q4_0, "Q4_0p" }, { JAM_Q4_K, "Q4_Kp" } };
+    for (unsigned i = 0; i < sizeof P / sizeof *P; i++) {
+        char lbl[128];
+        uint8_t* w = P[i].dt == JAM_Q4_0 ? jam_ref_make_q4_0(m, k, 1, s1, s2) : jam_ref_make_q4k(m, k, 1, s1, s2);
+        uint8_t* wp = malloc((size_t) (m / 4) * jam_ref_pack_group_bytes(P[i].dt, k));
+        jam_ref_pack(P[i].dt, wp, w, m, k);
+        g_nfan = 0;
+        int st = jam_mm(c, wp, P[i].dt | JAM_PACKED, k, A, JAM_F32, k, C, JAM_F32, m, m, n, k);
+        snprintf(lbl, sizeof lbl, "%s at %d columns: the 8x4 band (requant over %d column units, then a unit per worker)",
+                 P[i].nm, n, (n + 3) / 4);
+        OK(lbl, st == JAM_OK && g_nfan == 2 && g_fan[0] == (n + 3) / 4 && g_fan[1] == threads);
+        free(w); free(wp);
+    }
     free(Wf); free(A); free(C); free(s1); free(s2);
+    jam_context_free(c);
+    #undef OK
+}
+
+/* The 8x4 band (jam_band8_neon.inc) converts through float bit patterns where the other kernels use SCVTF
+ * and FCVTNS, so its bits are checked exactly, per format: m and n off the 8x4 tile, strided activations
+ * and output, a zero block and a tie-heavy column; then every code at its extreme, the largest block dot
+ * the bias trick must carry (Q8_0: 32 * 128 * 127). The packed formats against the same columns 4 at a
+ * time, which run the 4x4 group kernels. Q8_0's row kernels sum a block's 4 partial dots in float, so
+ * its reference is the band's arithmetic in scalar C: per block, f = fma(dot, weight scale * column
+ * scale, f) with the exact int dot of the requantized codes. */
+static void band8_q8_0_model(const jam_ref_blk* w, const float* A, int lda, float* C, int ldc, int m, int n, int k) {
+    for (int j = 0; j < n; j++) for (int i = 0; i < m; i++) {
+        float f = 0;
+        for (int b = 0; b < k / 32; b++) {
+            const float* a = A + (size_t) j * lda + b * 32;
+            const jam_ref_blk* wb = &w[(size_t) i * (k / 32) + b];
+            float amax = 0; for (int e = 0; e < 32; e++) if (fabsf(a[e]) > amax) amax = fabsf(a[e]);
+            const float d = amax / 127.0f, id = d > 0 ? 1.0f / d : 0.0f;
+            int dot = 0; for (int e = 0; e < 32; e++) dot += wb->qs[e] * (int) lrintf(a[e] * id);
+            f = fmaf((float) dot, jam_ref_h2f(wb->d) * d, f);
+        }
+        C[(size_t) j * ldc + i] = f;
+    }
+}
+static void suite_band8(void) {
+    #define OK(label, cond) do { ++g_checks; if (!(cond)) { printf("  [FAIL] band8  %s\n", label); ++g_fail; } } while(0)
+    enum { m = 44, n = 18, k = 512, lda = k + 7, ldc = m + 3, threads = 3 };
+    jam_context_options cfg; memset(&cfg, 0, sizeof cfg);
+    cfg.threads = threads; cfg.max_isa = JAM_ISA_DOTPROD;
+    jam_context* c = jam_context_new(&cfg);
+    if (!c || jam_context_isa(c) != JAM_ISA_DOTPROD) { if (c) jam_context_free(c); return; }   /* no dotprod here */
+    float* Wf = malloc(4ul * m * k); float* s1 = malloc(4ul * m * k); float* s2 = malloc(4ul * m * k);
+    float* A = malloc(4ul * n * lda); float* Cb = malloc(4ul * n * ldc); float* Cr = malloc(4ul * n * ldc);
+    static const struct { int dt; const char* nm; } F[] = { { JAM_Q8_0, "Q8_0" }, { JAM_Q4_0, "Q4_0p" }, { JAM_Q4_K, "Q4_Kp" } };
+    for (unsigned i = 0; i < sizeof F / sizeof *F; i++)
+        for (int extreme = 0; extreme < 2; extreme++) {
+            jam_ref_fill(Wf, (size_t) m * k, 5); jam_ref_fill(A, (size_t) n * lda, 6);
+            memset(A + 3 * lda + 64, 0, 32 * sizeof(float));                      /* a zero block: scale 0 */
+            for (int e = 0; e < k; e++) A[5 * lda + e] = (float) (e % 9 - 4) * 0.5f;   /* ties at every half */
+            if (extreme) for (size_t e = 0; e < (size_t) n * lda; e++) A[e] = -3.0f;   /* every code -127 */
+            uint8_t* w; int wt = F[i].dt;
+            if (F[i].dt == JAM_Q8_0) {
+                w = (uint8_t*) jam_ref_quant_q8_0(Wf, m, k);
+                if (extreme) for (size_t b = 0; b < (size_t) m * k / 32; b++) memset(((jam_ref_blk*) w)[b].qs, -128, 32);
+            } else {
+                uint8_t* q = F[i].dt == JAM_Q4_0 ? jam_ref_make_q4_0(m, k, 5, s1, s2) : jam_ref_make_q4k(m, k, 5, s1, s2);
+                w = malloc((size_t) (m / 4) * jam_ref_pack_group_bytes(F[i].dt, k));
+                jam_ref_pack(F[i].dt, w, q, m, k);
+                /* the nibbles lead each group in both layouts: all 0xFF = Q4_0's +7, Q4_K's 15 */
+                if (extreme) for (int g = 0; g < m / 4; g++) memset(w + (size_t) g * jam_ref_pack_group_bytes(F[i].dt, k), 0xFF, (size_t) k / 32 * 64);
+                free(q); wt |= JAM_PACKED;
+            }
+            const int ldw = k;
+            memset(Cb, 0x5a, 4ul * n * ldc); memset(Cr, 0x5a, 4ul * n * ldc);
+            int st = jam_mm(c, w, wt, ldw, A, JAM_F32, lda, Cb, JAM_F32, ldc, m, n, k);
+            if (F[i].dt == JAM_Q8_0) band8_q8_0_model((const jam_ref_blk*) w, A, lda, Cr, ldc, m, n, k);
+            else for (int j = 0; j < n && st == JAM_OK; j += 4)
+                st = jam_mm(c, w, wt, ldw, A + (size_t) j * lda, JAM_F32, lda, Cr + (size_t) j * ldc, JAM_F32, ldc, m, n - j < 4 ? n - j : 4, k);
+            char lbl[96];
+            snprintf(lbl, sizeof lbl, "%s%s: the band's bits are its reference's", F[i].nm, extreme ? " at the code extremes" : "");
+            OK(lbl, st == JAM_OK && !memcmp(Cb, Cr, 4ul * n * ldc));
+            free(w);
+        }
+    free(Wf); free(s1); free(s2); free(A); free(Cb); free(Cr);
     jam_context_free(c);
     #undef OK
 }
 #else
 static void suite_band_path(void) {}
+static void suite_band8(void) {}
 #endif
 
 /* A result never depends on the thread count: 3 threads cut m = 40 into 14/13/13 rows, so a kernel
@@ -1144,6 +1224,7 @@ int main(void) {
     suite_leak();       /* create/use/destroy cycles must not leak (mallinfo2 gate + LeakSanitizer) */
     suite_api();        /* contexts, options, errors, EINVAL vs EUNSUPPORTED, EBUSY */
     suite_band_path();  /* ARM: the prefill band runs for every format from 8 columns, seen in the fan-outs */
+    suite_band8();      /* ARM: the 8x4 band's exact bits, per format */
     suite_split();      /* 1 and 3 threads give the same bits on every level */
 #ifndef _WIN32
     suite_fork();       /* a parent's context refuses in a forked child */

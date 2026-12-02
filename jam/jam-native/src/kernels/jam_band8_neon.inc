@@ -1,6 +1,7 @@
-/* The ARM 8x4 prefill band for Q8_0 weights (n >= JAM_VNNI_MIN_SEQ columns), tuned on Cortex-A76 (Raspberry
- * Pi 5) and also the faster one on Apple M3. Same contract as jam_band4_neon.inc: workers claim row tiles
- * from the job's counter, repack their tile into scratch, then stream the activation columns past it.
+/* The ARM 8x4 prefill band (n >= JAM_VNNI_MIN_SEQ columns) for Q8_0 and for packed Q4_0 and Q4_K weights,
+ * tuned on Cortex-A76 (Raspberry Pi 5) and also the faster one on Apple M3. Same contract as
+ * jam_band4_neon.inc: workers claim row tiles from the job's counter, repack their tile into scratch
+ * (int8 codes whatever the format), then stream the activation columns past it.
  *
  * Why it beats the 4x4 band (one A76 core, L1-hot: 21.3 vs 13.7 int8 MACs per cycle, 67% vs 43% of SDOT
  * peak; the SDOT-only loop reaches 97%):
@@ -14,7 +15,7 @@
  *        floats after the block, one FSUB leaves float(dot) exactly (|dot| <= 32 * 128 * 127 < 2^22);
  *      float -> int8: FADD 1.5 * 2^23 rounds to nearest even (the sum's ulp is 1), and the code is the
  *        low byte of its bits.
- *    Both give the convert's value, so the results are the 4x4 band's bit for bit.
+ *    Both give the convert's value, so the results are the 4x4 kernels' bit for bit.
  *
  * ponytail: the plain structure. Blocking k or the columns, prefetching any stream by hand and requantizing
  * on demand inside the band each measured within 1% or slower at 4 threads; what is left over the kernel
@@ -22,6 +23,7 @@
 #include <stdatomic.h>
 #define JAM_B8_MAGIC 0x4B400000   /* the bits of 1.5 * 2^23 */
 #define JAM_B8_BIAS  12582912.0f  /* 1.5 * 2^23 */
+#define JAM_B8_INLINE static inline __attribute__((always_inline))
 
 /* The rows of a tile: about 128 KB of repacked codes, 8 to 32 rows. A tile must stay in the core's L2 while
  * the columns stream past it (A76, 512 KB L2, k = 4608: 16-32 rows 146-150 GMAC/s, 48-64 rows 127, 96
@@ -32,9 +34,10 @@ static inline int jam_b8_rows(int k) {
     return r < 8 ? 8 : r > JAM_B8_ROWS_MAX ? JAM_B8_ROWS_MAX : r;
 }
 /* The tile lives in jam.c ensure_repack's per-worker scratch, sized for the x86 bands (see
- * jam_band4_neon.inc): per 8 blocks, JAM_B8_ROWS_MAX * 256 bytes of qs and JAM_B8_ROWS_MAX * 8 floats of dw. */
+ * jam_band4_neon.inc): per 8 blocks, JAM_B8_ROWS_MAX * 256 bytes of qs and JAM_B8_ROWS_MAX * 8 floats each
+ * of dw (the scales) and mw (the K-quant mins). */
 _Static_assert(JAM_B8_ROWS_MAX * 256 <= JAM_VNNI_BAND / 16 * JAM_BAND32_BLOB, "the 8x4 tile's codes outgrow ensure_repack's qs");
-_Static_assert(JAM_B8_ROWS_MAX <= JAM_VNNI_BAND / 16 * 2 * 16, "the 8x4 tile's scales outgrow ensure_repack's dw");
+_Static_assert(JAM_B8_ROWS_MAX <= JAM_VNNI_BAND / 16 * 2 * 16, "the 8x4 tile's scales outgrow ensure_repack's dw / mw");
 
 /* max |b[0..31]|, per lane */
 static inline float32x4_t jam_b8_absmax(const float* b) {
@@ -46,10 +49,11 @@ static inline float32x4_t jam_b8_absmax(const float* b) {
 }
 
 /* The band's activation requant, fanned over column groups. Group g = columns 4g..4g+3 (zeros past n): per
- * 32-block, 8 chunks of 16 bytes, chunk s = the 4 columns' elements 4s..4s+3 (aq [g][nb][128]), and their
- * 4 scales (ad [g][nb][4]). jam_q8_0_requant's codes and scales bit for bit, 0.9 against its 2.2 cycles
- * per element on the A76: one vector FDIV pair for the 4 columns (the divider is not pipelined), the
- * FADD rounding above, and UZP1 to narrow and interleave at once. */
+ * 32-block, 8 chunks of 16 bytes, chunk s = the 4 columns' elements 4s..4s+3 (aq [g][nb][128]), and the
+ * columns' scales and code sums (ad, asum [g][nb][4]; the sums feed the K-quant min term).
+ * jam_q8_0_requant's values bit for bit, 0.9 against its 2.2 cycles per element on the A76: one vector
+ * FDIV pair for the 4 columns (the divider is not pipelined), the FADD rounding above, and UZP1 to narrow
+ * and interleave at once. */
 void jam_q8_0_requant_x4(void* arg, int gb, int ge, int tid) {
     (void) tid;
     static const float zeros[32];
@@ -59,12 +63,13 @@ void jam_q8_0_requant_x4(void* arg, int gb, int ge, int tid) {
     for (int g = gb; g < ge; ++g) {
         int8_t* q = J->aq + (size_t) g * nb * 128;
         float* d = J->ad + (size_t) g * nb * 4;
+        float* sum = J->asum + (size_t) g * nb * 4;
         const float* b[4]; size_t step[4];   /* a column past n reads the zero block, and stays on it */
         for (int c = 0; c < 4; ++c) {
             const int in = 4 * g + c < n;
             b[c] = in ? (const float*) J->b + (size_t) (4 * g + c) * J->ldb : zeros; step[c] = in ? 32 : 0;
         }
-        for (int blk = 0; blk < nb; ++blk, q += 128, d += 4) {
+        for (int blk = 0; blk < nb; ++blk, q += 128, d += 4, sum += 4) {
             float32x4_t amax = vpmaxq_f32(vpmaxq_f32(jam_b8_absmax(b[0]), jam_b8_absmax(b[1])),
                                           vpmaxq_f32(jam_b8_absmax(b[2]), jam_b8_absmax(b[3])));   /* lane c = column c's */
             amax = vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(amax), vcltq_f32(amax, amin)));
@@ -72,6 +77,7 @@ void jam_q8_0_requant_x4(void* arg, int gb, int ge, int tid) {
             const float32x4_t inv = vreinterpretq_f32_u32(vandq_u32(   /* scale > 0 ? 1 / scale : 0 */
                 vreinterpretq_u32_f32(vdivq_f32(vdupq_n_f32(1.0f), scale)), vcgtq_f32(scale, vdupq_n_f32(0))));
             vst1q_f32(d, scale);
+            int32x4_t total = vdupq_n_s32(0);   /* a chunk's 32-bit lane is one column's 4 codes */
             for (int s = 0; s < 8; ++s) {
                 float32x4_t x0 = vmulq_laneq_f32(vld1q_f32(b[0] + 4 * s), inv, 0), x1 = vmulq_laneq_f32(vld1q_f32(b[1] + 4 * s), inv, 1);
                 float32x4_t x2 = vmulq_laneq_f32(vld1q_f32(b[2] + 4 * s), inv, 2), x3 = vmulq_laneq_f32(vld1q_f32(b[3] + 4 * s), inv, 3);
@@ -79,28 +85,88 @@ void jam_q8_0_requant_x4(void* arg, int gb, int ge, int tid) {
                 __asm__("" : "+w"(x0), "+w"(x1), "+w"(x2), "+w"(x3));
                 const int16x8_t c01 = vuzp1q_s16(vreinterpretq_s16_f32(vaddq_f32(x0, bias)), vreinterpretq_s16_f32(vaddq_f32(x1, bias)));
                 const int16x8_t c23 = vuzp1q_s16(vreinterpretq_s16_f32(vaddq_f32(x2, bias)), vreinterpretq_s16_f32(vaddq_f32(x3, bias)));
-                vst1q_s8(q + 16 * s, vuzp1q_s8(vreinterpretq_s8_s16(c01), vreinterpretq_s8_s16(c23)));
+                const int8x16_t codes = vuzp1q_s8(vreinterpretq_s8_s16(c01), vreinterpretq_s8_s16(c23));
+                vst1q_s8(q + 16 * s, codes);
+                total = vdotq_s32(total, codes, vdupq_n_s8(1));
             }
+            vst1q_f32(sum, vcvtq_f32_s32(total));
             for (int c = 0; c < 4; ++c) b[c] += step[c];
         }
     }
 }
 
-/* 8 rows of W (fewer at m's tail, the rest zero), wrow bytes apart, into one panel: qs [nb][256] = rows
- * 0-3's 8 chunks, then rows 4-7's (chunk s = the 4 rows' elements 4s..4s+3); sc [nb][8] their scales. */
-static inline void jam_b8_repack(const uint8_t* W, size_t wrow, int rows, int nb, int8_t* qs, float* sc) {
+/* The repacks: the panel of weight rows [i, i + 8) (only `rows` of them exist at m's tail, the rest zero)
+ * as int8 codes, qs [nb][256] = rows 0-3's 8 chunks, then rows 4-7's (chunk s = the 4 rows' elements
+ * 4s..4s+3); sc [nb][8] the rows' scales, mn [nb][8] their mins (the K-quants only). */
+typedef void (*jam_b8_repack)(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc, float* mn);
+
+/* 4 rows' halves of a block into their 8 chunks: vst4 interleaves the rows 4 bytes at a time */
+static inline void jam_b8_put(int8_t* qs, const int8x16_t lo[4], const int8x16_t hi[4]) {
+    const int32x4x4_t l = { { vreinterpretq_s32_s8(lo[0]), vreinterpretq_s32_s8(lo[1]), vreinterpretq_s32_s8(lo[2]), vreinterpretq_s32_s8(lo[3]) } };
+    const int32x4x4_t u = { { vreinterpretq_s32_s8(hi[0]), vreinterpretq_s32_s8(hi[1]), vreinterpretq_s32_s8(hi[2]), vreinterpretq_s32_s8(hi[3]) } };
+    vst4q_s32((int32_t*) qs, l);
+    vst4q_s32((int32_t*) (qs + 64), u);
+}
+
+/* Q8_0, the GGUF rows */
+static inline void jam_b8_repack_q8_0(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc, float* mn) {
+    (void) mn;
+    const size_t wrow = (size_t) (J->lda / JAM_QK) * JAM_Q8_0_BYTES;
+    const uint8_t* W = (const uint8_t*) J->a + (size_t) i * wrow;
+    for (int blk = 0; blk < J->nb; ++blk, qs += 256, sc += 8)
+        for (int h = 0; h < 2; ++h) {
+            int8x16_t lo[4], hi[4];
+            for (int r = 0; r < 4; ++r) {
+                lo[r] = hi[r] = vdupq_n_s8(0); sc[4 * h + r] = 0;
+                if (4 * h + r < rows)
+                    jam_decode_q8_0_neon(W + (size_t) (4 * h + r) * wrow + (size_t) blk * JAM_Q8_0_BYTES, &lo[r], &hi[r], &sc[4 * h + r]);
+            }
+            jam_b8_put(qs + 128 * h, lo, hi);
+        }
+}
+
+/* Packed Q4_0 (jam.h JAM_PACK_ABI): per 4-row group, nb x 64 B of nibbles (16 B a row), then nb x f32 scale[4] */
+static inline void jam_b8_repack_q4_0p(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc, float* mn) {
+    (void) mn;
+    const int nb = J->nb;
+    const size_t GB = (size_t) nb * 80;
+    const uint8_t* base = (const uint8_t*) J->a + (size_t) (i / 4) * GB;
     for (int blk = 0; blk < nb; ++blk, qs += 256, sc += 8)
         for (int h = 0; h < 2; ++h) {
-            int32x4x4_t lo, hi;
+            const uint8_t* pg = base + h * GB;
+            if (4 * h >= rows) { memset(qs + 128 * h, 0, 128); memset(sc + 4 * h, 0, 16); continue; }
+            int8x16_t lo[4], hi[4];
             for (int r = 0; r < 4; ++r) {
-                int8x16_t l = vdupq_n_s8(0), u = l;
-                sc[4 * h + r] = 0;
-                if (4 * h + r < rows)
-                    jam_decode_q8_0_neon(W + (size_t) (4 * h + r) * wrow + (size_t) blk * JAM_Q8_0_BYTES, &l, &u, &sc[4 * h + r]);
-                lo.val[r] = vreinterpretq_s32_s8(l); hi.val[r] = vreinterpretq_s32_s8(u);
+                const uint8x16_t q = vld1q_u8(pg + (size_t) blk * 64 + r * 16);
+                lo[r] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0F))), vdupq_n_s8(8));
+                hi[r] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), vdupq_n_s8(8));
             }
-            vst4q_s32((int32_t*) (qs + 128 * h), lo);   /* vst4 interleaves the rows 4 bytes at a time */
-            vst4q_s32((int32_t*) (qs + 128 * h + 64), hi);
+            memcpy(sc + 4 * h, pg + (size_t) nb * 64 + (size_t) blk * 16, 16);
+            jam_b8_put(qs + 128 * h, lo, hi);
+        }
+}
+
+/* Packed Q4_K: per 4-row group, nb x 64 B of nibbles, nb x u8 sc[4] | mn[4], then per super-block of 8
+ * blocks f32 d[4] | dmin[4]. The codes stay 0..15; a row's scale is d * sc and its min dmin * mn. */
+static inline void jam_b8_repack_q4kp(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc, float* mn) {
+    const int nb = J->nb;
+    const size_t GB = (size_t) nb * 72 + (size_t) (nb / 8) * 32;
+    const uint8_t* base = (const uint8_t*) J->a + (size_t) (i / 4) * GB;
+    for (int blk = 0; blk < nb; ++blk, qs += 256, sc += 8, mn += 8)
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* pg = base + h * GB;
+            if (4 * h >= rows) { memset(qs + 128 * h, 0, 128); memset(sc + 4 * h, 0, 16); memset(mn + 4 * h, 0, 16); continue; }
+            int8x16_t lo[4], hi[4];
+            for (int r = 0; r < 4; ++r) {
+                const uint8x16_t q = vld1q_u8(pg + (size_t) blk * 64 + r * 16);
+                lo[r] = vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0F)));
+                hi[r] = vreinterpretq_s8_u8(vshrq_n_u8(q, 4));
+            }
+            const uint8_t* dd = pg + (size_t) nb * 72 + (size_t) (blk / 8) * 32;
+            const uint16x8_t w = vmovl_u8(vld1_u8(pg + (size_t) nb * 64 + (size_t) blk * 8));
+            vst1q_f32(sc + 4 * h, vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(w))), jam_neon_f32x4_at(dd)));
+            vst1q_f32(mn + 4 * h, vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(w))), jam_neon_f32x4_at(dd + 16)));
+            jam_b8_put(qs + 128 * h, lo, hi);
         }
 }
 
@@ -116,51 +182,55 @@ static inline void jam_b8_repack(const uint8_t* W, size_t wrow, int rows, int nb
     } while (0)
 
 /* f += float(dot) * (4 row scales * column c's scale): 3 SIMD ops against the accumulator's 8 SDOTs */
-#define JAM_B8_SCALE(f, i, d, c) f = vfmaq_f32(f, vsubq_f32(vreinterpretq_f32_s32(i), bias), vmulq_laneq_f32(d, ad, c))
+#define JAM_B8_SCALE(f, i, d, c) f = vfmaq_f32(f, vsubq_f32(vreinterpretq_f32_s32(i), bias), vmulq_laneq_f32(d, da, c))
+/* the K-quant min term: f -= 4 row mins * (column c's scale * its code sum) */
+#define JAM_B8_MIN(f, m, c) f = vfmsq_laneq_f32(f, m, ds, c)
 
-/* One 8-row panel (w, ws) against one column group (a, as) over all nb blocks: f[c] = rows 0-3 of
- * column c, f[4 + c] = rows 4-7. */
-static inline void jam_b8_kernel(const int8_t* w, const float* ws, const int8_t* a, const float* as, int nb,
-                                 float32x4_t f[8]) {
+/* One 8-row panel (codes w, scales ws, mins wm) against one column group (codes a, scales ad, code sums
+ * asum) over all nb blocks: f[c] = rows 0-3 of column c, f[4 + c] = rows 4-7. `mins` is a constant at
+ * every call. */
+JAM_B8_INLINE void jam_b8_kernel(const int8_t* w, const float* ws, const float* wm, const int8_t* a, const float* ad,
+                                 const float* asum, int nb, int mins, float32x4_t f[8]) {
     /* The start value is LOADED, each accumulator from its own address: loads issue on the A76's two load
      * pipes, which this loop leaves half idle, while a MOVI or MOV takes a SIMD slot from the SDOTs. The
      * empty asm hides the address, or the compiler folds the 8 loads into one and 7 MOVs. */
     static const int32_t magic[32] = { [0 ... 31] = JAM_B8_MAGIC };
     const float32x4_t bias = vdupq_n_f32(JAM_B8_BIAS);
     float32x4_t f00 = vdupq_n_f32(0), f01 = f00, f02 = f00, f03 = f00, f10 = f00, f11 = f00, f12 = f00, f13 = f00;
-    for (int blk = 0; blk < nb; ++blk, w += 256, ws += 8, a += 128, as += 4) {
+    for (int blk = 0; blk < nb; ++blk, w += 256, ws += 8, wm += 8, a += 128, ad += 4, asum += 4) {
         const int32_t* mp = magic;
         __asm__ volatile("" : "+r"(mp));
         int32x4_t i00 = vld1q_s32(mp),      i01 = vld1q_s32(mp + 4),  i02 = vld1q_s32(mp + 8),  i03 = vld1q_s32(mp + 12);
         int32x4_t i10 = vld1q_s32(mp + 16), i11 = vld1q_s32(mp + 20), i12 = vld1q_s32(mp + 24), i13 = vld1q_s32(mp + 28);
         JAM_B8_STEP(0); JAM_B8_STEP(1); JAM_B8_STEP(2); JAM_B8_STEP(3);
         JAM_B8_STEP(4); JAM_B8_STEP(5); JAM_B8_STEP(6); JAM_B8_STEP(7);
-        const float32x4_t ad = vld1q_f32(as), d0 = vld1q_f32(ws), d1 = vld1q_f32(ws + 4);
+        const float32x4_t da = vld1q_f32(ad), d0 = vld1q_f32(ws), d1 = vld1q_f32(ws + 4);
         JAM_B8_SCALE(f00, i00, d0, 0); JAM_B8_SCALE(f01, i01, d0, 1); JAM_B8_SCALE(f02, i02, d0, 2); JAM_B8_SCALE(f03, i03, d0, 3);
         JAM_B8_SCALE(f10, i10, d1, 0); JAM_B8_SCALE(f11, i11, d1, 1); JAM_B8_SCALE(f12, i12, d1, 2); JAM_B8_SCALE(f13, i13, d1, 3);
+        if (mins) {
+            const float32x4_t ds = vmulq_f32(da, vld1q_f32(asum)), m0 = vld1q_f32(wm), m1 = vld1q_f32(wm + 4);
+            JAM_B8_MIN(f00, m0, 0); JAM_B8_MIN(f01, m0, 1); JAM_B8_MIN(f02, m0, 2); JAM_B8_MIN(f03, m0, 3);
+            JAM_B8_MIN(f10, m1, 0); JAM_B8_MIN(f11, m1, 1); JAM_B8_MIN(f12, m1, 2); JAM_B8_MIN(f13, m1, 3);
+        }
     }
     f[0] = f00; f[1] = f01; f[2] = f02; f[3] = f03; f[4] = f10; f[5] = f11; f[6] = f12; f[7] = f13;
 }
 
-/* The band. The tiles are claimed inside; the fan-out's range is only its width. */
-void jam_q8_0_band8_dotprod(void* arg, int rb, int re, int tid) {
-    (void) rb; (void) re;
-    jam_q8_job* J = (jam_q8_job*) arg;
+/* The band over one worker's claimed tiles; `repack` and `mins` are constants at every call. */
+JAM_B8_INLINE void jam_b8_band(jam_q8_job* J, int tid, jam_b8_repack repack, int mins) {
     const int n = J->n, nb = J->nb, m = J->m, groups = (n + 3) / 4;
     const int tile = jam_b8_rows(J->k), ntiles = (m + tile - 1) / tile;
-    const size_t wrow = (size_t) (J->lda / JAM_QK) * JAM_Q8_0_BYTES;
-    int8_t* qs = (int8_t*) J->repack[tid].qs;   /* [tile / 8][nb][256] */
-    float* sc = J->repack[tid].dw;              /* [tile / 8][nb][8] */
+    int8_t* qs = (int8_t*) J->repack[tid].qs;                  /* [tile / 8][nb][256] */
+    float* sc = J->repack[tid].dw; float* mn = J->repack[tid].mw;   /* [tile / 8][nb][8] each */
     for (int t; (t = atomic_fetch_add_explicit(&J->next_tile, 1, memory_order_relaxed)) < ntiles; ) {
         const int i0 = t * tile, rows = m - i0 < tile ? m - i0 : tile;
         for (int i = 0; i < rows; i += 8)
-            jam_b8_repack((const uint8_t*) J->a + (size_t) (i0 + i) * wrow, wrow, rows - i, nb,
-                          qs + (size_t) i / 8 * nb * 256, sc + (size_t) i / 8 * nb * 8);
+            repack(J, i0 + i, rows - i, qs + (size_t) i / 8 * nb * 256, sc + (size_t) i / 8 * nb * 8, mn + (size_t) i / 8 * nb * 8);
         for (int g = 0; g < groups; ++g)
             for (int i = 0; i < rows; i += 8) {
                 float32x4_t f[8];
-                jam_b8_kernel(qs + (size_t) i / 8 * nb * 256, sc + (size_t) i / 8 * nb * 8,
-                              J->aq + (size_t) g * nb * 128, J->ad + (size_t) g * nb * 4, nb, f);
+                jam_b8_kernel(qs + (size_t) i / 8 * nb * 256, sc + (size_t) i / 8 * nb * 8, mn + (size_t) i / 8 * nb * 8,
+                              J->aq + (size_t) g * nb * 128, J->ad + (size_t) g * nb * 4, J->asum + (size_t) g * nb * 4, nb, mins, f);
                 for (int c = 0; c < 4 && 4 * g + c < n; ++c) {
                     float* dst = (float*) J->c + (size_t) (4 * g + c) * J->ldc + i0 + i;
                     if (rows - i >= 8) { vst1q_f32(dst, f[c]); vst1q_f32(dst + 4, f[4 + c]); }
@@ -172,3 +242,8 @@ void jam_q8_0_band8_dotprod(void* arg, int rb, int re, int tid) {
             }
     }
 }
+
+/* The fan-out's range is only its width: the tiles are claimed inside. */
+void jam_q8_0_band8_dotprod(void* job, int rb, int re, int tid) { (void) rb; (void) re; jam_b8_band((jam_q8_job*) job, tid, jam_b8_repack_q8_0, 0); }
+void jam_q4_0_packed_band8_dotprod(void* job, int rb, int re, int tid) { (void) rb; (void) re; jam_b8_band((jam_q8_job*) job, tid, jam_b8_repack_q4_0p, 0); }
+void jam_q4k_packed_band8_dotprod(void* job, int rb, int re, int tid) { (void) rb; (void) re; jam_b8_band((jam_q8_job*) job, tid, jam_b8_repack_q4kp, 1); }
