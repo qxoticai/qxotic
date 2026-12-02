@@ -624,13 +624,18 @@ static void reentry_pfor(int32_t n, jam_task_fn task, void* task_user, void* use
  * tell: a band that silently fell back to the row kernels would pass them. The fan-out widths can,
  * through the host executor: a band call fans the requant over the columns (the 8x4 band over groups
  * of 4) and then one unit per worker (the tiles are claimed inside), where the row kernels fan the m
- * rows in 4-row tiles. The 8x4 band also takes the packed layouts but MXFP4's. */
+ * rows in 4-row tiles. The 8x4 band also takes every packed layout. */
 static int g_fan[4], g_nfan;
 static void record_pfor(int32_t n, jam_task_fn task, void* task_user, void* user) {
     (void) user;
     if (g_nfan < 4) g_fan[g_nfan] = n;
     ++g_nfan;
     task(0, n, 0, task_user);
+}
+/* jam_ref_quant_mxfp4 in the K-quant builders' shape */
+static uint8_t* make_mxfp4(int m, int k, unsigned seed, float* s1, float* s2) {
+    (void) s2; jam_ref_fill(s1, (size_t) m * k, seed);
+    return (uint8_t*) jam_ref_quant_mxfp4(s1, m, k);
 }
 static void suite_band_path(void) {
     #define OK(label, cond) do { ++g_checks; if (!(cond)) { printf("  [FAIL] band  %s\n", label); ++g_fail; } } while(0)
@@ -664,7 +669,7 @@ static void suite_band_path(void) {
     }
     /* the packed layouts the 8x4 band reads take it, not the 4x4 group kernels (m / 4 units) */
     static const struct { int dt; const char* nm; uint8_t* (*make)(int, int, unsigned, float*, float*); } P[] = {
-        { JAM_Q4_0, "Q4_0p", jam_ref_make_q4_0 }, { JAM_Q4_K, "Q4_Kp", jam_ref_make_q4k },
+        { JAM_Q4_0, "Q4_0p", jam_ref_make_q4_0 }, { JAM_MXFP4, "MXFP4p", make_mxfp4 }, { JAM_Q4_K, "Q4_Kp", jam_ref_make_q4k },
         { JAM_Q5_K, "Q5_Kp", jam_ref_make_q5k }, { JAM_Q6_K, "Q6_Kp", jam_ref_make_q6k } };
     for (unsigned i = 0; i < sizeof P / sizeof *P; i++) {
         char lbl[128];
@@ -714,10 +719,11 @@ static void suite_band8(void) {
     float* Wf = malloc(4ul * m * k); float* s1 = malloc(4ul * m * k); float* s2 = malloc(4ul * m * k);
     float* A = malloc(4ul * n * lda); float* Cb = malloc(4ul * n * ldc); float* Cr = malloc(4ul * n * ldc);
     /* x: the packed code byte of the largest magnitude (0xFF = Q4_0's +7 twice, Q4_K's 15 twice), over the
-     * `codes` bytes per block that lead each group */
+     * `codes` bytes per block that lead each group; MXFP4's blocks are set before packing (0x77 = +-12 twice) */
     static const struct { int dt; const char* nm; uint8_t* (*make)(int, int, unsigned, float*, float*); int x, codes; } F[] = {
         { JAM_Q8_0, "Q8_0", NULL, 0, 0 }, { JAM_Q4_0, "Q4_0p", jam_ref_make_q4_0, 0xFF, 64 }, { JAM_Q4_K, "Q4_Kp", jam_ref_make_q4k, 0xFF, 64 },
-        { JAM_Q5_K, "Q5_Kp", jam_ref_make_q5k, 31, 128 }, { JAM_Q6_K, "Q6_Kp", jam_ref_make_q6k, 0xE0, 128 } };
+        { JAM_Q5_K, "Q5_Kp", jam_ref_make_q5k, 31, 128 }, { JAM_Q6_K, "Q6_Kp", jam_ref_make_q6k, 0xE0, 128 },
+        { JAM_MXFP4, "MXFP4p", make_mxfp4, 0, 0 } };
     for (unsigned i = 0; i < sizeof F / sizeof *F; i++)
         for (int extreme = 0; extreme < 2; extreme++) {
             jam_ref_fill(Wf, (size_t) m * k, 5); jam_ref_fill(A, (size_t) n * lda, 6);
@@ -730,6 +736,7 @@ static void suite_band8(void) {
                 if (extreme) for (size_t b = 0; b < (size_t) m * k / 32; b++) memset(((jam_ref_blk*) w)[b].qs, -128, 32);
             } else {
                 uint8_t* q = F[i].make(m, k, 5, s1, s2);
+                if (extreme && F[i].dt == JAM_MXFP4) for (size_t b = 0; b < (size_t) m * k / 32; b++) memset(((jam_ref_mxfp4_blk*) q)[b].qs, 0x77, 16);
                 w = malloc((size_t) (m / 4) * jam_ref_pack_group_bytes(F[i].dt, k));
                 jam_ref_pack(F[i].dt, w, q, m, k);
                 if (extreme) for (int g = 0; g < m / 4; g++) memset(w + (size_t) g * jam_ref_pack_group_bytes(F[i].dt, k), F[i].x, (size_t) k / 32 * F[i].codes);

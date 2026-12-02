@@ -891,13 +891,13 @@ static jam_status jam_mm_run(jam_context* ctx,
         if (at != JAM_F32 || ct != JAM_F32) return no_kernel(ctx, wt, at, ct);
 #ifdef JAM_HAVE_DOTPROD
         const jam_dtype base = (jam_dtype) (wt & ~JAM_PACKED);
-        jam_job_fn gemv, mmk, band = NULL;   /* band: the 8x4 one, where the format has it */
+        jam_job_fn gemv, mmk, band;   /* band: the 8x4 one */
         switch (base) {
             /* Q4_0 stays on the sdot kernel even on i8mm CPUs: an SMMLA packed twin measured
              * SLOWER on M3 Pro at every n (183 vs 131 t/s LFM pp512) - the pair-combine shuffles
              * cost more than the doubled MAC width buys. */
             case JAM_Q4_0: gemv = jam_gemv_q4_0_packed_4x1; mmk = jam_mm_q4_0_packed_dotprod; band = jam_q4_0_packed_band8_dotprod; break;
-            case JAM_MXFP4: gemv = jam_gemv_mxfp4_packed_4x1; mmk = jam_mm_mxfp4_packed_dotprod; break;
+            case JAM_MXFP4: gemv = jam_gemv_mxfp4_packed_4x1; mmk = jam_mm_mxfp4_packed_dotprod; band = jam_mxfp4_packed_band8_dotprod; break;
             case JAM_Q4_K: gemv = jam_gemv_q4k_packed_4x1;  mmk = jam_mm_q4k_packed_dotprod;  band = jam_q4k_packed_band8_dotprod; break;
             case JAM_Q5_K: gemv = jam_gemv_q5k_packed_4x1;  mmk = jam_mm_q5k_packed_dotprod;  band = jam_q5k_packed_band8_dotprod; break;
             case JAM_Q6_K: gemv = jam_gemv_q6k_packed_4x1;  mmk = jam_mm_q6k_packed_dotprod;  band = jam_q6k_packed_band8_dotprod; break;

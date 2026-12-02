@@ -1,4 +1,4 @@
-/* The ARM 8x4 prefill band (n >= JAM_VNNI_MIN_SEQ columns) for Q8_0 and for packed Q4_0, Q4_K, Q5_K and Q6_K weights,
+/* The ARM 8x4 prefill band (n >= JAM_VNNI_MIN_SEQ columns) for Q8_0 and for every packed layout (jam.h JAM_PACK_ABI),
  * tuned on Cortex-A76 (Raspberry Pi 5) and also the faster one on Apple M3. Same contract as
  * jam_band4_neon.inc: workers claim row tiles from the job's counter, repack their tile into scratch
  * (int8 codes whatever the format), then stream the activation columns past it.
@@ -109,8 +109,7 @@ static inline void jam_b8_put(int8_t* qs, const int8x16_t lo[4], const int8x16_t
 }
 
 /* Q8_0, the GGUF rows */
-static inline void jam_b8_repack_q8_0(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc, float* mn) {
-    (void) mn;
+static inline void jam_b8_repack_q8_0(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc) {
     const size_t wrow = (size_t) (J->lda / JAM_QK) * JAM_Q8_0_BYTES;
     const uint8_t* W = (const uint8_t*) J->a + (size_t) i * wrow;
     for (int blk = 0; blk < J->nb; ++blk, qs += 256, sc += 8)
@@ -126,8 +125,7 @@ static inline void jam_b8_repack_q8_0(const jam_q8_job* J, int i, int rows, int8
 }
 
 /* Packed Q4_0 (jam.h JAM_PACK_ABI): per 4-row group, nb x 64 B of nibbles (16 B a row), then nb x f32 scale[4] */
-static inline void jam_b8_repack_q4_0p(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc, float* mn) {
-    (void) mn;
+static inline void jam_b8_repack_q4_0p(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc) {
     const int nb = J->nb;
     const size_t GB = (size_t) nb * 80;
     const uint8_t* base = (const uint8_t*) J->a + (size_t) (i / 4) * GB;
@@ -143,6 +141,26 @@ static inline void jam_b8_repack_q4_0p(const jam_q8_job* J, int i, int rows, int
             }
             memcpy(sc + 4 * h, pg + (size_t) nb * 64 + (size_t) blk * 16, 16);
             jam_b8_put(qs + 128 * h, lo, hi);
+        }
+}
+
+/* Packed MXFP4: per 4-row group and block, 4 E8M0 scales, then 64 B of nibbles already in the band's chunk
+ * order (low nibbles = chunks 0-3, high = chunks 4-7), each a JAM_MXFP4_CODES index */
+static inline void jam_b8_repack_mxfp4p(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc) {
+    static const int8_t codes[16] = { JAM_MXFP4_CODES };
+    const int8x16_t lut = vld1q_s8(codes);
+    const size_t GB = (size_t) J->nb * 68;
+    const uint8_t* base = (const uint8_t*) J->a + (size_t) (i / 4) * GB;
+    for (int blk = 0; blk < J->nb; ++blk, qs += 256, sc += 8)
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* p = base + h * GB + (size_t) blk * 68;
+            if (4 * h >= rows) { memset(qs + 128 * h, 0, 128); memset(sc + 4 * h, 0, 16); continue; }
+            for (int ch = 0; ch < 4; ++ch) {
+                const uint8x16_t q = vld1q_u8(p + 4 + 16 * ch);
+                vst1q_s8(qs + 128 * h + 16 * ch, vqtbl1q_s8(lut, vandq_u8(q, vdupq_n_u8(0x0F))));
+                vst1q_s8(qs + 128 * h + 64 + 16 * ch, vqtbl1q_s8(lut, vshrq_n_u8(q, 4)));
+            }
+            for (int r = 0; r < 4; ++r) sc[4 * h + r] = jam_mxfp4_dhalf(p[r]);
         }
 }
 
@@ -183,8 +201,9 @@ JAM_B8_INLINE void jam_b8_repack_kp(const jam_q8_job* J, int i, int rows, int8_t
 
 /* The panel's repack for weight type `dt`, a constant at every call */
 JAM_B8_INLINE void jam_b8_repack(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc, float* mn, jam_dtype dt) {
-    if (dt == JAM_Q8_0) jam_b8_repack_q8_0(J, i, rows, qs, sc, mn);
-    else if (dt == JAM_Q4_0) jam_b8_repack_q4_0p(J, i, rows, qs, sc, mn);
+    if (dt == JAM_Q8_0) jam_b8_repack_q8_0(J, i, rows, qs, sc);
+    else if (dt == JAM_Q4_0) jam_b8_repack_q4_0p(J, i, rows, qs, sc);
+    else if (dt == JAM_MXFP4) jam_b8_repack_mxfp4p(J, i, rows, qs, sc);
     else jam_b8_repack_kp(J, i, rows, qs, sc, mn, dt);
 }
 
@@ -281,6 +300,7 @@ JAM_B8_INLINE void jam_b8_band(jam_q8_job* J, int tid, jam_dtype dt) {
 #define JAM_B8_EXPORT(name, dt) void name(void* job, int rb, int re, int tid) { (void) rb; (void) re; jam_b8_band((jam_q8_job*) job, tid, dt); }
 JAM_B8_EXPORT(jam_q8_0_band8_dotprod, JAM_Q8_0)
 JAM_B8_EXPORT(jam_q4_0_packed_band8_dotprod, JAM_Q4_0)
+JAM_B8_EXPORT(jam_mxfp4_packed_band8_dotprod, JAM_MXFP4)
 JAM_B8_EXPORT(jam_q4k_packed_band8_dotprod, JAM_Q4_K)
 JAM_B8_EXPORT(jam_q5k_packed_band8_dotprod, JAM_Q5_K)
 JAM_B8_EXPORT(jam_q6k_packed_band8_dotprod, JAM_Q6_K)
