@@ -24,6 +24,7 @@ _Static_assert(sizeof(void*) == 8 && sizeof(size_t) == 8,
 
 /* UE4M3 -> float table (jam_nvfp4.h): ldexpf is a libm call, too slow for the NVFP4 hot loops. */
 float jam_ue4m3_lut[256];
+float jam_mxfp4_dhalf_lut[256];
 int jam_debug;                         /* JAM_DEBUG: the dispatch on stderr */
 #ifdef JAM_HAVE_METAL
 int jam_metal_profile;                 /* JAM_METAL_PROFILE: Metal's per-call timings on stderr */
@@ -42,7 +43,7 @@ static int env_on(const char* name) {
 }
 
 __attribute__((constructor)) static void jam_load(void) {
-    for (int i = 0; i < 256; ++i) jam_ue4m3_lut[i] = jam_ue4m3_to_float((uint8_t) i);
+    for (int i = 0; i < 256; ++i) { jam_ue4m3_lut[i] = jam_ue4m3_to_float((uint8_t) i); jam_mxfp4_dhalf_lut[i] = jam_mxfp4_dhalf((uint8_t) i); }
     jam_debug = env_on("JAM_DEBUG");
 #ifdef JAM_HAVE_METAL
     jam_metal_profile = env_on("JAM_METAL_PROFILE");

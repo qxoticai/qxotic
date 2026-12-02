@@ -26,6 +26,8 @@ static inline float jam_mxfp4_dhalf(uint8_t e) {
     return s;
 }
 
+extern float jam_mxfp4_dhalf_lut[256];   /* jam_mxfp4_dhalf by byte, filled at load (jam.c): a float load, no int-to-float move */
+
 /* Exact scalar MXFP4 · f32 dot over nb consecutive 32-blocks: the 8-row bands' partial-row tails. */
 static inline float jam_mxfp4_dot_f32(const uint8_t* w, int nb, const float* x) {
     static const int8_t codes[16] = { JAM_MXFP4_CODES };

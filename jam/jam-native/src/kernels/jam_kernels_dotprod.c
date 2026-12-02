@@ -38,8 +38,8 @@
 
 /* Packed Q4_0 GEMV (caller-packed per-group layout, jam.h JAM_PACK_ABI): each k-block of a 4-row
  * group is one aligned 64B line of nibble payloads, with the fp16 scales decoded to f32 behind
- * them. Same SDOT math and accumulation order as jam_gemv_q4_0_dotprod_4x1 (bit-identical output);
- * the layout alone measures 30-70% more GB/s on M3 Pro decode shapes. */
+ * them. Measured 30-70% more GB/s than the GGUF-order GEMV of its day on M3 Pro decode shapes; against
+ * today's jam_gemv4_dotprod.inc it is 4% (cache-hot, one core). */
 void jam_gemv_q4_0_packed_4x1(void* arg, int rb, int re, int tid) {
     (void) tid;
     const jam_q8_job* J = (const jam_q8_job*) arg;

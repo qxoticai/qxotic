@@ -22,6 +22,11 @@ static inline float jam_neon_half_at(const void* p) { __fp16 x; memcpy(&x, p, 2)
 static inline float jam_neon_f32_at(const void* p) { float x; memcpy(&x, p, 4); return x; }
 static inline float32x4_t jam_neon_f32x4_at(const void* p) { return vreinterpretq_f32_u8(vld1q_u8((const uint8_t*) p)); }
 
+/* [r0 r1 r2 r3] row sums from four per-row sdot partials. */
+static inline int32x4_t jam_krow4(int32x4_t p0, int32x4_t p1, int32x4_t p2, int32x4_t p3) {
+    return vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3));
+}
+
 /* 16-element signed int8 dot -> int: widening multiply + pairwise accumulate (NEON), one SDOT (dotprod). */
 static inline int jam_dot16_neon(int8x16_t w, int8x16_t a) {
     int32x4_t d = vdupq_n_s32(0);
@@ -89,7 +94,7 @@ static inline void jam_decode_mxfp4_neon(const void* b, int8x16_t* wlo, int8x16_
     int8x16_t lut = vld1q_s8(codes); uint8x16_t qs = vld1q_u8(w->qs);
     *wlo = vqtbl1q_s8(lut, vandq_u8(qs, vdupq_n_u8(0x0F)));
     *whi = vqtbl1q_s8(lut, vshrq_n_u8(qs, 4));
-    *dA = jam_mxfp4_dhalf(w->e);
+    *dA = jam_mxfp4_dhalf_lut[w->e];
 }
 
 /* ---- The prefill band's row decoders (jam_band8_neon.inc): one 32-block of one weight row as int8 codes,
