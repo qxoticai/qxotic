@@ -1,9 +1,11 @@
-/* The ARM 8x4 prefill band (n >= JAM_VNNI_MIN_SEQ columns) for Q8_0 and for every packed layout (jam.h JAM_PACK_ABI),
- * tuned on Cortex-A76 (Raspberry Pi 5) and also the faster one on Apple M3. Same contract as
- * jam_band4_neon.inc: workers claim row tiles from the job's counter, repack their tile into scratch
- * (int8 codes whatever the format), then stream the activation columns past it.
+/* The ARM prefill band: the one prefill path (n >= JAM_VNNI_MIN_SEQ columns) for every quantized format
+ * jam reads on ARM, from its GGUF rows or its packed layout (jam.h JAM_PACK_ABI); decode and smaller n
+ * keep the per-format row kernels. Tuned on Cortex-A76 (Raspberry Pi 5), and the faster one on Apple M3
+ * too. Workers claim row tiles from the job's counter (a slow core then takes fewer tiles instead of
+ * stalling the call), repack their tile into scratch (int8 codes whatever the format), then stream the
+ * activation columns past it.
  *
- * Why it beats the 4x4 band (one A76 core, L1-hot: 21.3 vs 13.7 int8 MACs per cycle, 67% vs 43% of SDOT
+ * Why 8x4, against the 4x4 band it replaced (one A76 core, L1-hot: 21.3 vs 13.7 int8 MACs per cycle, 67% vs 43% of SDOT
  * peak; the SDOT-only loop reaches 97%):
  *  - lane = COLUMN, not k: the requant interleaves 4 columns 4 bytes at a time, the weight repack does the
  *    same for 4 rows, so one 16-byte chunk of each side feeds a vdotq_laneq per column. A k-step loads 2
@@ -33,9 +35,9 @@ static inline int jam_b8_rows(int k) {
     const int r = 128 * 1024 / k / 8 * 8;
     return r < 8 ? 8 : r > JAM_B8_ROWS_MAX ? JAM_B8_ROWS_MAX : r;
 }
-/* The tile lives in jam.c ensure_repack's per-worker scratch, sized for the x86 bands (see
- * jam_band4_neon.inc): per 8 blocks, JAM_B8_ROWS_MAX * 256 bytes of qs and JAM_B8_ROWS_MAX * 8 floats each
- * of dw (the scales) and mw (the K-quant mins). */
+/* The tile lives in jam.c ensure_repack's per-worker scratch, sized for the x86 bands:
+ * per 8 blocks, JAM_B8_ROWS_MAX * 256 bytes of qs and JAM_B8_ROWS_MAX * 8 floats each
+ * of dw (the scales) and mw (the mins or second-half scales). */
 _Static_assert(JAM_B8_ROWS_MAX * 256 <= JAM_VNNI_BAND / 16 * JAM_BAND32_BLOB, "the 8x4 tile's codes outgrow ensure_repack's qs");
 _Static_assert(JAM_B8_ROWS_MAX <= JAM_VNNI_BAND / 16 * 2 * 16, "the 8x4 tile's scales outgrow ensure_repack's dw / mw");
 
@@ -97,8 +99,12 @@ void jam_q8_0_requant_x4(void* arg, int gb, int ge, int tid) {
 
 /* The repacks: the panel of weight rows [i, i + 8) (only `rows` of them exist at m's tail, the rest zero)
  * as int8 codes, qs [nb][256] = rows 0-3's 8 chunks, then rows 4-7's (chunk s = the 4 rows' elements
- * 4s..4s+3); sc [nb][8] the rows' scales; mn [nb][8] their mins (Q4_K, Q5_K) or, for Q6_K, whose scales
- * are per 16 elements, the scales of the block's second half (sc holds the first's). */
+ * 4s..4s+3); sc [nb][8] the rows' scales; mn [nb][8] what the format's mode says:
+ *   JAM_B8_PLAIN   nothing
+ *   JAM_B8_MINS    the rows' mins (Q4_K, Q5_K: value = d * q - m, so the dot gains -m * sum(a))
+ *   JAM_B8_HALVES  the scales of the block's second half, sc holding the first's (Q6_K, NVFP4: a scale
+ *                  per 16 elements) */
+enum { JAM_B8_PLAIN, JAM_B8_MINS, JAM_B8_HALVES };
 
 /* 4 rows' halves of a block into their 8 chunks: vst4 interleaves the rows 4 bytes at a time */
 static inline void jam_b8_put(int8_t* qs, const int8x16_t lo[4], const int8x16_t hi[4]) {
@@ -108,17 +114,18 @@ static inline void jam_b8_put(int8_t* qs, const int8x16_t lo[4], const int8x16_t
     vst4q_s32((int32_t*) (qs + 64), u);
 }
 
-/* Q8_0, the GGUF rows */
-static inline void jam_b8_repack_q8_0(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc) {
-    const size_t wrow = (size_t) (J->lda / JAM_QK) * JAM_Q8_0_BYTES;
+/* The GGUF rows of any format, through its row decoder (jam_decode_neon.h); `decode` and `mode` are
+ * constants at every call. A decoded block's dh is its second half's scale, m its min. */
+JAM_B8_INLINE void jam_b8_repack_gguf(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc, float* mn,
+                                      jam_b8_decode decode, size_t wrow, int mode) {
     const uint8_t* W = (const uint8_t*) J->a + (size_t) i * wrow;
-    for (int blk = 0; blk < J->nb; ++blk, qs += 256, sc += 8)
+    for (int blk = 0; blk < J->nb; ++blk, qs += 256, sc += 8, mn += 8)
         for (int h = 0; h < 2; ++h) {
             int8x16_t lo[4], hi[4];
             for (int r = 0; r < 4; ++r) {
-                lo[r] = hi[r] = vdupq_n_s8(0); sc[4 * h + r] = 0;
-                if (4 * h + r < rows)
-                    jam_decode_q8_0_neon(W + (size_t) (4 * h + r) * wrow + (size_t) blk * JAM_Q8_0_BYTES, &lo[r], &hi[r], &sc[4 * h + r]);
+                jam_b8_blk b = { vdupq_n_s8(0), vdupq_n_s8(0), 0, 0, 0 };
+                if (4 * h + r < rows) decode(W + (size_t) (4 * h + r) * wrow, blk, &b);
+                lo[r] = b.lo; hi[r] = b.hi; sc[4 * h + r] = b.d; mn[4 * h + r] = mode == JAM_B8_HALVES ? b.dh : b.m;
             }
             jam_b8_put(qs + 128 * h, lo, hi);
         }
@@ -199,9 +206,11 @@ JAM_B8_INLINE void jam_b8_repack_kp(const jam_q8_job* J, int i, int rows, int8_t
         }
 }
 
-/* The panel's repack for weight type `dt`, a constant at every call */
-JAM_B8_INLINE void jam_b8_repack(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc, float* mn, jam_dtype dt) {
-    if (dt == JAM_Q8_0) jam_b8_repack_q8_0(J, i, rows, qs, sc);
+/* The panel's repack: from the GGUF rows where the format comes with a `decode`r, else from the packed
+ * layout of weight type `dt`; all constants at every call */
+JAM_B8_INLINE void jam_b8_repack(const jam_q8_job* J, int i, int rows, int8_t* qs, float* sc, float* mn,
+                                 jam_b8_decode decode, size_t wrow, jam_dtype dt, int mode) {
+    if (decode) jam_b8_repack_gguf(J, i, rows, qs, sc, mn, decode, wrow, mode);
     else if (dt == JAM_Q4_0) jam_b8_repack_q4_0p(J, i, rows, qs, sc);
     else if (dt == JAM_MXFP4) jam_b8_repack_mxfp4p(J, i, rows, qs, sc);
     else jam_b8_repack_kp(J, i, rows, qs, sc, mn, dt);
@@ -222,9 +231,6 @@ JAM_B8_INLINE void jam_b8_repack(const jam_q8_job* J, int i, int rows, int8_t* q
 #define JAM_B8_SCALE(f, i, d, c) f = vfmaq_f32(f, vsubq_f32(vreinterpretq_f32_s32(i), bias), vmulq_laneq_f32(d, da, c))
 /* the K-quant min term: f -= 4 row mins * (column c's scale * its code sum) */
 #define JAM_B8_MIN(f, m, c) f = vfmsq_laneq_f32(f, m, ds, c)
-
-/* What the tile's mn holds, and so what a block costs past its scale */
-enum { JAM_B8_PLAIN, JAM_B8_MINS, JAM_B8_HALVES };
 
 /* One 8-row panel (codes w, scales ws, mins or second-half scales wm) against one column group (codes a,
  * scales ad, code sums asum) over all nb blocks: f[c] = rows 0-3 of column c, f[4 + c] = rows 4-7.
@@ -268,9 +274,8 @@ JAM_B8_INLINE void jam_b8_kernel(const int8_t* w, const float* ws, const float* 
     f[0] = f00; f[1] = f01; f[2] = f02; f[3] = f03; f[4] = f10; f[5] = f11; f[6] = f12; f[7] = f13;
 }
 
-/* The band over one worker's claimed tiles, for weight type `dt`, a constant at every call. */
-JAM_B8_INLINE void jam_b8_band(jam_q8_job* J, int tid, jam_dtype dt) {
-    const int mode = dt == JAM_Q6_K ? JAM_B8_HALVES : dt == JAM_Q4_K || dt == JAM_Q5_K ? JAM_B8_MINS : JAM_B8_PLAIN;
+/* The band over one worker's claimed tiles; all but J and tid are constants at every call. */
+JAM_B8_INLINE void jam_b8_band(jam_q8_job* J, int tid, jam_b8_decode decode, size_t wrow, jam_dtype dt, int mode) {
     const int n = J->n, nb = J->nb, m = J->m, groups = (n + 3) / 4;
     const int tile = jam_b8_rows(J->k), ntiles = (m + tile - 1) / tile;
     int8_t* qs = (int8_t*) J->repack[tid].qs;                  /* [tile / 8][nb][256] */
@@ -278,7 +283,7 @@ JAM_B8_INLINE void jam_b8_band(jam_q8_job* J, int tid, jam_dtype dt) {
     for (int t; (t = atomic_fetch_add_explicit(&J->next_tile, 1, memory_order_relaxed)) < ntiles; ) {
         const int i0 = t * tile, rows = m - i0 < tile ? m - i0 : tile;
         for (int i = 0; i < rows; i += 8)
-            jam_b8_repack(J, i0 + i, rows - i, qs + (size_t) i / 8 * nb * 256, sc + (size_t) i / 8 * nb * 8, mn + (size_t) i / 8 * nb * 8, dt);
+            jam_b8_repack(J, i0 + i, rows - i, qs + (size_t) i / 8 * nb * 256, sc + (size_t) i / 8 * nb * 8, mn + (size_t) i / 8 * nb * 8, decode, wrow, dt, mode);
         for (int g = 0; g < groups; ++g)
             for (int i = 0; i < rows; i += 8) {
                 float32x4_t f[8];
@@ -296,11 +301,18 @@ JAM_B8_INLINE void jam_b8_band(jam_q8_job* J, int tid, jam_dtype dt) {
     }
 }
 
-/* The fan-out's range is only its width: the tiles are claimed inside. */
-#define JAM_B8_EXPORT(name, dt) void name(void* job, int rb, int re, int tid) { (void) rb; (void) re; jam_b8_band((jam_q8_job*) job, tid, dt); }
-JAM_B8_EXPORT(jam_q8_0_band8_dotprod, JAM_Q8_0)
-JAM_B8_EXPORT(jam_q4_0_packed_band8_dotprod, JAM_Q4_0)
-JAM_B8_EXPORT(jam_mxfp4_packed_band8_dotprod, JAM_MXFP4)
-JAM_B8_EXPORT(jam_q4k_packed_band8_dotprod, JAM_Q4_K)
-JAM_B8_EXPORT(jam_q5k_packed_band8_dotprod, JAM_Q5_K)
-JAM_B8_EXPORT(jam_q6k_packed_band8_dotprod, JAM_Q6_K)
+/* The exports; the fan-out's range is only its width, the tiles are claimed inside. The includer
+ * instantiates the GGUF ones: JAM_B8_GGUF(name, decoder, elements per weight block, its bytes, mode). */
+#define JAM_B8_GGUF(name, decode, elems, bytes, mode)                                                \
+    void name(void* job, int rb, int re, int tid) {                                                  \
+        (void) rb; (void) re;                                                                        \
+        jam_q8_job* J = (jam_q8_job*) job;                                                           \
+        jam_b8_band(J, tid, decode, (size_t) (J->lda / (elems)) * (bytes), 0, mode);                 \
+    }
+#define JAM_B8_PACKED(name, dt, mode) \
+    void name(void* job, int rb, int re, int tid) { (void) rb; (void) re; jam_b8_band((jam_q8_job*) job, tid, NULL, 0, dt, mode); }
+JAM_B8_PACKED(jam_q4_0_packed_band8_dotprod, JAM_Q4_0, JAM_B8_PLAIN)
+JAM_B8_PACKED(jam_mxfp4_packed_band8_dotprod, JAM_MXFP4, JAM_B8_PLAIN)
+JAM_B8_PACKED(jam_q4k_packed_band8_dotprod, JAM_Q4_K, JAM_B8_MINS)
+JAM_B8_PACKED(jam_q5k_packed_band8_dotprod, JAM_Q5_K, JAM_B8_MINS)
+JAM_B8_PACKED(jam_q6k_packed_band8_dotprod, JAM_Q6_K, JAM_B8_HALVES)

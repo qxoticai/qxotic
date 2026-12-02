@@ -619,12 +619,11 @@ static void reentry_pfor(int32_t n, jam_task_fn task, void* task_user, void* use
 #endif
 
 #if defined(__aarch64__)
-/* The ARM prefill bands (jam_band8_neon.inc for Q8_0, jam_band4_neon.inc for the rest) run for every
+/* The ARM prefill band (jam_band8_neon.inc) runs for every
  * quantized format where they are bound, and only from 8 columns up. The correctness suites cannot
  * tell: a band that silently fell back to the row kernels would pass them. The fan-out widths can,
- * through the host executor: a band call fans the requant over the columns (the 8x4 band over groups
- * of 4) and then one unit per worker (the tiles are claimed inside), where the row kernels fan the m
- * rows in 4-row tiles. The 8x4 band also takes every packed layout. */
+ * through the host executor: a band call fans the requant over groups of 4 columns and then one unit per worker (the tiles are claimed inside), where the row kernels fan the m
+ * rows in 4-row tiles. The band also takes every packed layout. */
 static int g_fan[4], g_nfan;
 static void record_pfor(int32_t n, jam_task_fn task, void* task_user, void* user) {
     (void) user;
@@ -657,7 +656,7 @@ static void suite_band_path(void) {
         char lbl[128];
         g_nfan = 0;
         int st = jam_mm(c, F[i].w, F[i].dt, k, A, JAM_F32, k, C, JAM_F32, m, m, n, k);
-        const int units = F[i].dt == JAM_Q8_0 ? (n + 3) / 4 : n;   /* the 8x4 band: 4 columns per unit */
+        const int units = (n + 3) / 4;   /* 4 columns per unit */
         snprintf(lbl, sizeof lbl, "%s at %d columns: the band (requant over %d column units, then a unit per worker)",
                  F[i].nm, n, units);
         OK(lbl, st == JAM_OK && g_nfan == 2 && g_fan[0] == units && g_fan[1] == threads);
@@ -692,7 +691,7 @@ static void suite_band_path(void) {
  * and FCVTNS, so its bits are checked exactly, per format: m and n off the 8x4 tile, strided activations
  * and output, a zero block and a tie-heavy column; then every code at its extreme, the largest block dot
  * the bias trick must carry (Q8_0: 32 * 128 * 127). The packed formats against the same columns 4 at a
- * time, which run the 4x4 group kernels. Q8_0's row kernels sum a block's 4 partial dots in float, so
+ * time, which run the 4x4 group kernels, and against their GGUF rows through the band. Q8_0's row kernels sum a block's 4 partial dots in float, so
  * its reference is the band's arithmetic in scalar C: per block, f = fma(dot, weight scale * column
  * scale, f) with the exact int dot of the requantized codes. */
 static void band8_q8_0_model(const jam_ref_blk* w, const float* A, int lda, float* C, int ldc, int m, int n, int k) {
@@ -739,6 +738,13 @@ static void suite_band8(void) {
                 if (extreme && F[i].dt == JAM_MXFP4) for (size_t b = 0; b < (size_t) m * k / 32; b++) memset(((jam_ref_mxfp4_blk*) q)[b].qs, 0x77, 16);
                 w = malloc((size_t) (m / 4) * jam_ref_pack_group_bytes(F[i].dt, k));
                 jam_ref_pack(F[i].dt, w, q, m, k);
+                if (!extreme) {   /* the GGUF rows and their packed layout: one band, the same bits */
+                    char lbl[96];
+                    snprintf(lbl, sizeof lbl, "%s: the band's bits from the GGUF rows are the packed layout's", F[i].nm);
+                    int sg = jam_mm(c, q, F[i].dt, k, A, JAM_F32, lda, Cb, JAM_F32, ldc, m, n, k);
+                    int sp = jam_mm(c, w, F[i].dt | JAM_PACKED, k, A, JAM_F32, lda, Cr, JAM_F32, ldc, m, n, k);
+                    OK(lbl, sg == JAM_OK && sp == JAM_OK && !memcmp(Cb, Cr, 4ul * n * ldc));
+                }
                 if (extreme) for (int g = 0; g < m / 4; g++) memset(w + (size_t) g * jam_ref_pack_group_bytes(F[i].dt, k), F[i].x, (size_t) k / 32 * F[i].codes);
                 free(q); wt |= JAM_PACKED;
             }

@@ -463,11 +463,11 @@ jam_context* jam_context_new_with(const jam_context_options* options, int metal_
         c->kq_decode[JAM_KQ_Q6K] = jam_gemv_q6k_dotprod_4x1;
         c->nvfp4_kernel = jam_mm_nvfp4_dotprod;
         c->q1_0_kernel = jam_mm_q1_0_dotprod; c->lowbit_kernel = jam_mm_lowbit_dotprod;
-        c->q8_0_band8 = jam_q8_0_band8_dotprod;        c->band4[JAM_Q4_0] = jam_q4_0_band4_dotprod;
-        c->band4[JAM_Q5_0] = jam_q5_0_band4_dotprod;   c->band4[JAM_MXFP4] = jam_mxfp4_band4_dotprod;
-        c->band4[JAM_NVFP4] = jam_nvfp4_band4_dotprod; c->band4[JAM_Q1_0] = jam_q1_0_band4_dotprod;
-        c->band4[JAM_Q4_K] = jam_q4k_band4_dotprod;    c->band4[JAM_Q5_K] = jam_q5k_band4_dotprod;
-        c->band4[JAM_Q6_K] = jam_q6k_band4_dotprod; }
+        c->band8[JAM_Q8_0] = jam_q8_0_band8_dotprod;   c->band8[JAM_Q4_0] = jam_q4_0_band8_dotprod;
+        c->band8[JAM_Q5_0] = jam_q5_0_band8_dotprod;   c->band8[JAM_MXFP4] = jam_mxfp4_band8_dotprod;
+        c->band8[JAM_NVFP4] = jam_nvfp4_band8_dotprod; c->band8[JAM_Q1_0] = jam_q1_0_band8_dotprod;
+        c->band8[JAM_Q4_K] = jam_q4k_band8_dotprod;    c->band8[JAM_Q5_K] = jam_q5k_band8_dotprod;
+        c->band8[JAM_Q6_K] = jam_q6k_band8_dotprod; }
 #endif
 #ifdef JAM_HAVE_I8MM
     if (cpu >= JAM_ISA_I8MM) { c->q8_kernel = jam_mm_q8_0_i8mm_4x4;
@@ -537,8 +537,8 @@ static int ensure_qscratch(jam_context* c, int n, int k) {
 }
 
 /* The per-worker repack scratch for k: the x86 bands' blobs (a JAM_VNNI_BAND row band of kblocks
- * blocks), which also hold the ARM band's tiles (128 B + 12 floats per 4-row group per 32-block;
- * jam_band4_neon.inc asserts they fit) and the low-bit row kernels' decoded rows (jam_lowbit.h). */
+ * blocks), which also hold the ARM band's tiles (256 B + 16 floats per 8-row panel per 32-block;
+ * jam_band8_neon.inc asserts they fit) and the low-bit row kernels' decoded rows (jam_lowbit.h). */
 static int ensure_repack(jam_context* c, int kblocks) {
     if (c->kq_repack_n < c->threads) {
         free(c->kq_repack);
@@ -734,20 +734,6 @@ static int try_band8_neon(jam_context* ctx, jam_q8_job* q, jam_job_fn band) {
 #endif
 }
 
-/* The ARM prefill band (jam_band4_neon.inc) for weight type wt, where one is bound: the plain requant,
- * then the band over the per-worker repack scratch. Below JAM_VNNI_MIN_SEQ columns the per-call repack
- * does not amortize: 0, and the caller's row kernels run. */
-static int try_band4_neon(jam_context* ctx, jam_q8_job* q, jam_dtype wt) {
-    jam_job_fn band = ctx->band4[wt];
-    if (!(band && q->n >= JAM_VNNI_MIN_SEQ && ensure_qscratch(ctx, q->n, q->k) && ensure_repack(ctx, q->nb)))
-        return 0;
-    q->aq = (int8_t*) ctx->q_aq; q->ad = (float*) ctx->q_ad; q->asum = (float*) ctx->q_asum;
-    q->repack = ctx->kq_repack;
-    jam_run(ctx, q->n, jam_q8_0_requant, q);
-    jam_run(ctx, ctx->threads, band, q);   /* the tiles are claimed inside; the range is only the fan width */
-    return 1;
-}
-
 #ifdef JAM_HAVE_AVX512
 /* The AVX-512-VNNI prefill band, from min_seq columns up: phase 1 quantizes the activations (per
  * family), phase 2 runs the band over 32-row tiles. w_stride is the weight row in bytes, so it honors
@@ -828,7 +814,7 @@ static jam_status dispatch_kquant(jam_context* ctx, const void* w, jam_dtype wt,
                        a, lda, c, ldc, m, n, k, band8)) return JAM_OK;
 #endif
     jam_q8_job q = { .a = w, .lda = ldw, .b = a, .ldb = lda, .c = c, .ldc = ldc, .n = n, .k = k, .nb = kblocks, .m = m };
-    if (try_band4_neon(ctx, &q, wt)) return JAM_OK;
+    if (try_band8_neon(ctx, &q, ctx->band8[wt])) return JAM_OK;
     return run_quant(ctx, &q, m, simd, floor_);   /* int8 (SSE3 / ARM) or float floor */
 }
 
@@ -992,7 +978,7 @@ static jam_status jam_mm_run(jam_context* ctx,
      * global scale). Self-contained per-block like MXFP4; activations requant per-32. */
     if (wt == JAM_NVFP4 && at == JAM_F32 && ct == JAM_F32) {
         jam_q8_job q = { .a = w, .lda = ldw, .b = a, .ldb = lda, .c = c, .ldc = ldc, .n = n, .k = k, .nb = k / 32, .m = m };
-        if (try_band4_neon(ctx, &q, wt)) return JAM_OK;
+        if (try_band8_neon(ctx, &q, ctx->band8[wt])) return JAM_OK;
         return run_quant(ctx, &q, m, ctx->nvfp4_kernel, jam_mm_nvfp4_f32_generic);
     }
 
@@ -1005,7 +991,7 @@ static jam_status jam_mm_run(jam_context* ctx,
                        JAM_BAND32_MIN_SEQ, jam_band32_quant32_avx512, jam_q1_0_band32_avx512)) return JAM_OK;
 #endif
         jam_q8_job q = { .a = w, .lda = ldw, .b = a, .ldb = lda, .c = c, .ldc = ldc, .n = n, .k = k, .nb = k / 32, .m = m };
-        if (try_band4_neon(ctx, &q, wt)) return JAM_OK;
+        if (try_band8_neon(ctx, &q, ctx->band8[wt])) return JAM_OK;
         return run_quant(ctx, &q, m, ctx->q1_0_kernel, ctx->q1_0_floor);
     }
 
@@ -1053,7 +1039,7 @@ static jam_status jam_mm_run(jam_context* ctx,
 #endif
             /* No Q8_0 packed layout: measured +1.8% only - the plain SDOT stream already sits at the
              * DRAM ceiling, so the realign does not pay for its bytes. */
-            if (try_band8_neon(ctx, &q, ctx->q8_0_band8)) return JAM_OK;
+            if (try_band8_neon(ctx, &q, ctx->band8[wt])) return JAM_OK;
             jam_job_fn q8_kernel = n == 1 ? ctx->q8_decode_kernel : ctx->q8_kernel;
             return run_quant(ctx, &q, m, q8_kernel, jam_mm_q8_0_f32_generic);   /* decode / non-VNNI */
         }
@@ -1067,7 +1053,7 @@ static jam_status jam_mm_run(jam_context* ctx,
                                ctx->active == JAM_ISA_AVX_VNNI ? JAM_BAND8V(jam_mxfp4_band8_avxvnni)
                                                                : jam_mxfp4_band8_avx2)) return JAM_OK;
 #endif
-            if (try_band4_neon(ctx, &q, wt)) return JAM_OK;
+            if (try_band8_neon(ctx, &q, ctx->band8[wt])) return JAM_OK;
             jam_job_fn mxfp4_kernel = n == 1 ? ctx->mxfp4_decode_kernel : ctx->mxfp4_kernel;
             return run_quant(ctx, &q, m, mxfp4_kernel, jam_mm_mxfp4_f32_generic);
         }
@@ -1084,7 +1070,7 @@ static jam_status jam_mm_run(jam_context* ctx,
             if (try_band8_avx2(ctx, w, (int64_t)(ldw / JAM_QK) * JAM_Q5_0_BYTES,
                                a, lda, c, ldc, m, n, k, jam_q5_0_band8_avx2)) return JAM_OK;
 #endif
-            if (try_band4_neon(ctx, &q, wt)) return JAM_OK;
+            if (try_band8_neon(ctx, &q, ctx->band8[wt])) return JAM_OK;
             jam_job_fn q5_kernel = n == 1 ? ctx->q5_0_decode_kernel : ctx->q5_0_kernel;
             return run_quant(ctx, &q, m, q5_kernel, jam_mm_q5_0_f32_generic);
         }
@@ -1101,7 +1087,7 @@ static jam_status jam_mm_run(jam_context* ctx,
             if (try_band8_avx2(ctx, w, (int64_t)(ldw / JAM_QK) * JAM_Q4_0_BYTES,
                                a, lda, c, ldc, m, n, k, jam_q4_0_band8_avx2)) return JAM_OK;
 #endif
-            if (try_band4_neon(ctx, &q, wt)) return JAM_OK;
+            if (try_band8_neon(ctx, &q, ctx->band8[wt])) return JAM_OK;
             jam_job_fn q4_kernel = n == 1 ? ctx->q4_0_decode_kernel : ctx->q4_0_kernel;
             return run_quant(ctx, &q, m, q4_kernel, jam_mm_q4_0_f32_generic);
         }

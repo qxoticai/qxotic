@@ -92,7 +92,7 @@ static inline void jam_decode_mxfp4_neon(const void* b, int8x16_t* wlo, int8x16_
     *dA = jam_mxfp4_dhalf(w->e);
 }
 
-/* ---- The prefill band's row decoders (jam_band4_neon.inc): one 32-block of one weight row as int8 codes,
+/* ---- The prefill band's row decoders (jam_band8_neon.inc): one 32-block of one weight row as int8 codes,
  * the float scales of its two 16-element halves (equal where the format scales per 32 or more) and its min
  * (value = d·q - m; 0 where the format has none). Every format jam reads on ARM, so the band is the one
  * prefill path; the decode runs once per weight row per call, so clarity beats cleverness here. ---- */
@@ -100,22 +100,25 @@ static inline void jam_decode_mxfp4_neon(const void* b, int8x16_t* wlo, int8x16_
 #include "jam_nvfp4.h"    /* jam_nvfp4_blk, jam_ue4m3_lut */
 #include "jam_q1_0.h"     /* JAM_Q1_0_BYTES, JAM_Q1_0_TBL */
 
-typedef struct { int8x16_t lo, hi; float d, dh, m; } jam_b4_blk;
-typedef void (*jam_b4_decode)(const uint8_t* row, int blk, jam_b4_blk* b);
+typedef struct { int8x16_t lo, hi; float d, dh, m; } jam_b8_blk;
+typedef void (*jam_b8_decode)(const uint8_t* row, int blk, jam_b8_blk* b);
 
-static inline void jam_b4_q4_0(const uint8_t* row, int blk, jam_b4_blk* b) {
+static inline void jam_b8_q8_0(const uint8_t* row, int blk, jam_b8_blk* b) {
+    jam_decode_q8_0_neon(row + (size_t) blk * JAM_Q8_0_BYTES, &b->lo, &b->hi, &b->d); b->dh = b->d; b->m = 0;
+}
+static inline void jam_b8_q4_0(const uint8_t* row, int blk, jam_b8_blk* b) {
     jam_decode_q4_0_neon(row + (size_t) blk * JAM_Q4_0_BYTES, &b->lo, &b->hi, &b->d); b->dh = b->d; b->m = 0;
 }
-static inline void jam_b4_q5_0(const uint8_t* row, int blk, jam_b4_blk* b) {
+static inline void jam_b8_q5_0(const uint8_t* row, int blk, jam_b8_blk* b) {
     jam_decode_q5_0_neon(row + (size_t) blk * JAM_Q5_0_BYTES, &b->lo, &b->hi, &b->d); b->dh = b->d; b->m = 0;
 }
-static inline void jam_b4_mxfp4(const uint8_t* row, int blk, jam_b4_blk* b) {
+static inline void jam_b8_mxfp4(const uint8_t* row, int blk, jam_b8_blk* b) {
     jam_decode_mxfp4_neon(row + (size_t) blk * JAM_MXFP4_BYTES, &b->lo, &b->hi, &b->d); b->dh = b->d; b->m = 0;
 }
 
 /* Q4_K: super-block = d, dmin, 6-bit scales and mins for 8 sub-blocks, 128 nibble bytes; sub-block s
  * takes the low (s even) or high (s odd) nibbles of bytes 32·(s/2)..+32; value = d·sc·q - dmin·mn. */
-static inline void jam_b4_q4k(const uint8_t* row, int blk, jam_b4_blk* b) {
+static inline void jam_b8_q4k(const uint8_t* row, int blk, jam_b8_blk* b) {
     const uint8_t* w = row + (size_t) (blk >> 3) * JAM_Q4K_BYTES;
     const int s = blk & 7;
     uint8_t sc[8], mn[8]; jam_q4k_scales_mins(w + 4, sc, mn);
@@ -126,7 +129,7 @@ static inline void jam_b4_q4k(const uint8_t* row, int blk, jam_b4_blk* b) {
     b->d = b->dh = jam_neon_half_at(w) * sc[s]; b->m = jam_neon_half_at(w + 2) * mn[s];
 }
 /* Q5_K: Q4_K plus a 5th bit per element, bit s of qh[e] (qh at +16, the nibbles at +48). */
-static inline void jam_b4_q5k(const uint8_t* row, int blk, jam_b4_blk* b) {
+static inline void jam_b8_q5k(const uint8_t* row, int blk, jam_b8_blk* b) {
     const uint8_t* w = row + (size_t) (blk >> 3) * JAM_Q5K_BYTES;
     const int s = blk & 7;
     uint8_t sc[8], mn[8]; jam_q4k_scales_mins(w + 4, sc, mn);
@@ -142,7 +145,7 @@ static inline void jam_b4_q5k(const uint8_t* row, int blk, jam_b4_blk* b) {
 /* Q6_K: ql[128] nibbles, qh[64] 2-bit highs, int8 scales per 16 elements, d; value = d·sc·(q - 32).
  * Sub-block s = half h (0..1) x group g (0..3): nibbles of ql[64h + 32(g&1)..], low for g < 2, highs
  * bits 2g..2g+1 of qh[32h..]. */
-static inline void jam_b4_q6k(const uint8_t* row, int blk, jam_b4_blk* b) {
+static inline void jam_b8_q6k(const uint8_t* row, int blk, jam_b8_blk* b) {
     const uint8_t* w = row + (size_t) (blk >> 3) * JAM_Q6K_BYTES;
     const int s = blk & 7, h = s >> 2, g = s & 3;
     const uint8_t* ql = w + h * 64 + (g & 1) * 32;
@@ -163,7 +166,7 @@ static inline void jam_b4_q6k(const uint8_t* row, int blk, jam_b4_blk* b) {
 /* NVFP4: 64-element blocks of 4 UE4M3-scaled 16-element sub-blocks; byte 8s+j holds elements j (low
  * nibble) and j+8 (high) of sub-block s, so a 16-byte span's low and high halves interleave two
  * sub-blocks. The codes are MXFP4's (FP4 x 2), the scale here is the UE4M3 value as is. */
-static inline void jam_b4_nvfp4(const uint8_t* row, int blk, jam_b4_blk* b) {
+static inline void jam_b8_nvfp4(const uint8_t* row, int blk, jam_b8_blk* b) {
     const jam_nvfp4_blk* w = (const jam_nvfp4_blk*) (row + (size_t) (blk >> 1) * sizeof(jam_nvfp4_blk));
     const int sp = blk & 1;
     static const int8_t codes[16] = { JAM_MXFP4_CODES };
@@ -175,7 +178,7 @@ static inline void jam_b4_nvfp4(const uint8_t* row, int blk, jam_b4_blk* b) {
     b->d = jam_ue4m3_lut[w->d[2 * sp]]; b->dh = jam_ue4m3_lut[w->d[2 * sp + 1]]; b->m = 0;
 }
 /* Q1_0: 128 sign bits per block, LSB first; value = bit ? +d : -d. */
-static inline void jam_b4_q1_0(const uint8_t* row, int blk, jam_b4_blk* b) {
+static inline void jam_b8_q1_0(const uint8_t* row, int blk, jam_b8_blk* b) {
     const uint8_t* w = row + (size_t) (blk >> 2) * JAM_Q1_0_BYTES;   /* fp16 d, then qs[16] */
     const uint8_t* bits = w + 2 + (blk & 3) * 4;
     const int8x8_t one = vdup_n_s8(1);

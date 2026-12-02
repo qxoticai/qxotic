@@ -1,6 +1,6 @@
 /* DOTPROD kernels (built -mcpu=generic+dotprod): Q8_0/Q4_0/MXFP4 4-row decode GEMVs, the packed Q4_0/MXFP4
  * GEMVs (jam.h JAM_PACK_ABI), Q8_0/Q4_0/Q5_0/MXFP4 row kernels, the prefill bands of every quantized format
- * (jam_band4_neon.inc) and the F16/BF16 dense kernels, all @ F32 -> F32. The int8 block-dot is two
+ * (jam_band8_neon.inc) and the F16/BF16 dense kernels, all @ F32 -> F32. The int8 block-dot is two
  * vdotq_s32 (signed 8-bit dot-product, 4 elems/lane) - the int8 workhorse on modern ARM (all Apple
  * M-series, Graviton2+, recent phones). Decode per quant in jam_decode_neon.h; engine shared. */
 #include "jam_internal.h"
@@ -223,16 +223,15 @@ void jam_gemv_mxfp4_packed_4x1(void* arg, int rb, int re, int tid) {
 #undef JAM_DECODE
 #undef JAM_MM_NAME
 
-/* The prefill bands (n >= JAM_VNNI_MIN_SEQ), every format: rows repacked per call, vdotq_laneq tiles. */
-#include "jam_band4_neon.inc"
-JAM_B4_EXPORT(jam_q4_0_band4_dotprod,  jam_b4_q4_0,  JAM_QK,       JAM_Q4_0_BYTES,  0, 0)
-JAM_B4_EXPORT(jam_q5_0_band4_dotprod,  jam_b4_q5_0,  JAM_QK,       JAM_Q5_0_BYTES,  0, 0)
-JAM_B4_EXPORT(jam_mxfp4_band4_dotprod, jam_b4_mxfp4, JAM_QK,       JAM_MXFP4_BYTES, 0, 0)
-JAM_B4_EXPORT(jam_nvfp4_band4_dotprod, jam_b4_nvfp4, JAM_NVFP4_QK, JAM_NVFP4_BYTES, 1, 0)
-JAM_B4_EXPORT(jam_q1_0_band4_dotprod,  jam_b4_q1_0,  JAM_Q1_0_QK,  JAM_Q1_0_BYTES,  0, 0)
-JAM_B4_EXPORT(jam_q4k_band4_dotprod,   jam_b4_q4k,   JAM_QKK,      JAM_Q4K_BYTES,   0, 1)
-JAM_B4_EXPORT(jam_q5k_band4_dotprod,   jam_b4_q5k,   JAM_QKK,      JAM_Q5K_BYTES,   0, 1)
-JAM_B4_EXPORT(jam_q6k_band4_dotprod,   jam_b4_q6k,   JAM_QKK,      JAM_Q6K_BYTES,   1, 0)
-
-/* The 8x4 prefill band, Q8_0's (it replaced the 4x4 one there). */
+/* The prefill band (n >= JAM_VNNI_MIN_SEQ), every format: rows repacked per call, vdotq_laneq tiles. */
 #include "jam_band8_neon.inc"
+JAM_B8_GGUF(jam_q8_0_band8_dotprod,  jam_b8_q8_0,  JAM_QK,       JAM_Q8_0_BYTES,  JAM_B8_PLAIN)
+JAM_B8_GGUF(jam_q4_0_band8_dotprod,  jam_b8_q4_0,  JAM_QK,       JAM_Q4_0_BYTES,  JAM_B8_PLAIN)
+JAM_B8_GGUF(jam_q5_0_band8_dotprod,  jam_b8_q5_0,  JAM_QK,       JAM_Q5_0_BYTES,  JAM_B8_PLAIN)
+JAM_B8_GGUF(jam_mxfp4_band8_dotprod, jam_b8_mxfp4, JAM_QK,       JAM_MXFP4_BYTES, JAM_B8_PLAIN)
+JAM_B8_GGUF(jam_nvfp4_band8_dotprod, jam_b8_nvfp4, JAM_NVFP4_QK, JAM_NVFP4_BYTES, JAM_B8_HALVES)
+JAM_B8_GGUF(jam_q1_0_band8_dotprod,  jam_b8_q1_0,  JAM_Q1_0_QK,  JAM_Q1_0_BYTES,  JAM_B8_PLAIN)
+JAM_B8_GGUF(jam_q4k_band8_dotprod,   jam_b8_q4k,   JAM_QKK,      JAM_Q4K_BYTES,   JAM_B8_MINS)
+JAM_B8_GGUF(jam_q5k_band8_dotprod,   jam_b8_q5k,   JAM_QKK,      JAM_Q5K_BYTES,   JAM_B8_MINS)
+JAM_B8_GGUF(jam_q6k_band8_dotprod,   jam_b8_q6k,   JAM_QKK,      JAM_Q6K_BYTES,   JAM_B8_HALVES)
+
