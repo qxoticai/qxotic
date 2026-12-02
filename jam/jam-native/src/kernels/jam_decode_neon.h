@@ -67,6 +67,31 @@ static inline void jam_decode_q4_0_neon(const void* b, int8x16_t* wlo, int8x16_t
     *dA = jam_neon_h2f(w->d);
 }
 
+/* The 4-row GEMVs read 4 rows side by side, and an Apple core's prefetcher does not follow 4 streams
+ * that each end after one long row: a cold k = 4608 weight decoded at half speed on 5 M3 cores. So
+ * there they ask for the NEXT 4 rows as they go: the `span` bytes at the same place one group ahead
+ * of row0 (stride = a row's bytes). Rows under 2 KB the prefetcher follows by itself, and the hint
+ * costs up to 20% there. Past the weight's end it is harmless. Not on other cores: 4 A76 threads lost
+ * 12-20% to it. */
+static inline void jam_gemv_prefetch(const void* row0, size_t stride, size_t span) {
+#ifdef __APPLE__
+    if (stride < 2048) return;
+    for (int r = 4; r < 8; ++r)
+        for (size_t o = 0; o < span; o += 128) __builtin_prefetch((const char*) row0 + r * stride + o);   /* 128 B lines */
+#else
+    (void) row0; (void) stride; (void) span;
+#endif
+}
+
+/* Q4_0's nibbles as they are, 0..15: the 4-row GEMV takes the 8 off per block (JAM_GEMV_BIAS) */
+static inline void jam_decode_q4_0_raw_neon(const void* b, int8x16_t* wlo, int8x16_t* whi, float* dA) {
+    const jam_q4_0_blk* w = (const jam_q4_0_blk*) b;
+    const uint8x16_t qs = vld1q_u8(w->qs);
+    *wlo = vreinterpretq_s8_u8(vandq_u8(qs, vdupq_n_u8(0x0F)));
+    *whi = vreinterpretq_s8_u8(vshrq_n_u8(qs, 4));
+    *dA = jam_neon_h2f(w->d);
+}
+
 /* Q5_0: value = d·(q-16), q = nibble | 5th bit (bit j of qh -> element j, bit j+16 -> element j+16). The high
  * bits spread to bytes with a per-lane byte broadcast (vqtbl1q) + bit-mask test. */
 typedef struct __attribute__((packed)) { uint16_t d; uint32_t qh; uint8_t qs[16]; } jam_q5_0_blk;  /* 22 B */

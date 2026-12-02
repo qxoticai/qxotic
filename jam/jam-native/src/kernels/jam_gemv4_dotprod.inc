@@ -4,9 +4,10 @@
  * independent SDOT chains, and the rows' results in one vector (lane = row). Weights stay in their
  * original GGUF layout; there is no packing or persistent scratch.
  *
- * The includer defines JAM_BLK, JAM_DECODE and JAM_GEMV_NAME. */
+ * The includer defines JAM_BLK, JAM_DECODE, JAM_GEMV_NAME and JAM_GEMV_TAIL (the format's row kernel,
+ * for m's last rows), and JAM_GEMV_BIAS where JAM_DECODE leaves the codes that much too high: the bias
+ * then comes off once per block, times the column's code sum, instead of off every code. */
 void JAM_GEMV_NAME(void* arg, int rb, int re, int tid) {
-    (void) tid;
     const jam_q8_job* J = (const jam_q8_job*) arg;
     const char* W = (const char*) J->a;
     float* C = (float*) J->c;
@@ -24,6 +25,7 @@ void JAM_GEMV_NAME(void* arg, int rb, int re, int tid) {
         float32x4_t f = vdupq_n_f32(0);   /* lane = row */
 
         for (int blk = 0; blk < nb; ++blk) {
+            if (!(blk & 7)) jam_gemv_prefetch(&w0[blk], wrow * sizeof(JAM_BLK), 8 * sizeof(JAM_BLK));
             const int8_t* p = q + (size_t)blk * 32;
             const int8x16_t alo = vld1q_s8(p), ahi = vld1q_s8(p + 16);
             int8x16_t lo, hi;
@@ -41,24 +43,14 @@ void JAM_GEMV_NAME(void* arg, int rb, int re, int tid) {
              * arithmetic); the scales go lane by lane, never through memory */
             float32x4_t dw = vdupq_n_f32(d0);
             dw = vsetq_lane_f32(d1, dw, 1); dw = vsetq_lane_f32(d2, dw, 2); dw = vsetq_lane_f32(d3, dw, 3);
-            f = vfmaq_f32(f, vcvtq_f32_s32(jam_krow4(p0, p1, p2, p3)), vmulq_n_f32(dw, d[blk]));
+            int32x4_t dot = jam_krow4(p0, p1, p2, p3);
+#ifdef JAM_GEMV_BIAS
+            dot = vsubq_s32(dot, vdupq_n_s32(JAM_GEMV_BIAS * (int32_t) J->asum[blk]));
+#endif
+            f = vfmaq_f32(f, vcvtq_f32_s32(dot), vmulq_n_f32(dw, d[blk]));
         }
         vst1q_f32(C + i, f);
     }
 
-    /* A worker's row range need not be a multiple of four. */
-    for (; i < re; ++i) {
-        const JAM_BLK* w = (const JAM_BLK*)(W + (size_t)i * wrow * sizeof(JAM_BLK));
-        float32x4_t f = vdupq_n_f32(0);
-        for (int blk = 0; blk < nb; ++blk) {
-            const int8_t* p = q + (size_t)blk * 32;
-            int8x16_t lo, hi;
-            float dw;
-            JAM_DECODE(&w[blk], &lo, &hi, &dw);
-            f = vfmaq_n_f32(f,
-                            vcvtq_f32_s32(JAM_BLKDOT(lo, hi, vld1q_s8(p), vld1q_s8(p + 16))),
-                            dw * d[blk]);
-        }
-        C[i] = vaddvq_f32(f);
-    }
+    if (i < re) JAM_GEMV_TAIL(arg, i, re, tid);   /* m's last rows: the row kernel */
 }

@@ -15,15 +15,21 @@
 #define JAM_BLK       jam_q8_blk
 #define JAM_DECODE    jam_decode_q8_0_neon
 #define JAM_GEMV_NAME jam_gemv_q8_0_dotprod_4x1
+#define JAM_GEMV_TAIL jam_mm_q8_0_dotprod
 #include "jam_gemv4_dotprod.inc"
+#undef JAM_GEMV_TAIL
 #undef JAM_BLK
 #undef JAM_DECODE
 #undef JAM_GEMV_NAME
 
 #define JAM_BLK       jam_q4_0_blk
-#define JAM_DECODE    jam_decode_q4_0_neon
+#define JAM_DECODE    jam_decode_q4_0_raw_neon
+#define JAM_GEMV_BIAS 8
 #define JAM_GEMV_NAME jam_gemv_q4_0_dotprod_4x1
+#define JAM_GEMV_TAIL jam_mm_q4_0_dotprod
 #include "jam_gemv4_dotprod.inc"
+#undef JAM_GEMV_TAIL
+#undef JAM_GEMV_BIAS
 #undef JAM_BLK
 #undef JAM_DECODE
 #undef JAM_GEMV_NAME
@@ -31,15 +37,17 @@
 #define JAM_BLK       jam_mxfp4_blk
 #define JAM_DECODE    jam_decode_mxfp4_neon
 #define JAM_GEMV_NAME jam_gemv_mxfp4_dotprod_4x1
+#define JAM_GEMV_TAIL jam_mm_mxfp4_dotprod
 #include "jam_gemv4_dotprod.inc"
+#undef JAM_GEMV_TAIL
 #undef JAM_BLK
 #undef JAM_DECODE
 #undef JAM_GEMV_NAME
 
 /* Packed Q4_0 GEMV (caller-packed per-group layout, jam.h JAM_PACK_ABI): each k-block of a 4-row
  * group is one aligned 64B line of nibble payloads, with the fp16 scales decoded to f32 behind
- * them. Measured 30-70% more GB/s than the GGUF-order GEMV of its day on M3 Pro decode shapes; against
- * today's jam_gemv4_dotprod.inc it is 4% (cache-hot, one core). */
+ * them. Measured 30-70% more GB/s than the GGUF-order GEMV of its day on M3 Pro decode shapes;
+ * today's jam_gemv4_dotprod.inc is level with it or ahead, in cache and cold. */
 void jam_gemv_q4_0_packed_4x1(void* arg, int rb, int re, int tid) {
     (void) tid;
     const jam_q8_job* J = (const jam_q8_job*) arg;

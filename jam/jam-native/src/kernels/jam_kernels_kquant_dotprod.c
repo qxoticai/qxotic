@@ -28,7 +28,8 @@ static inline int jam_kdot32_dotprod(uint8x16_t w0u, uint8x16_t w1u, const int8_
  * The engine above amortizes decode across KTN activation columns; at n==1 that is 1x1 with a
  * serial vaddvq per dot. These process FOUR weight rows against the one activation column: four
  * independent decode+sdot chains, activation chunks loaded once, and the per-row sums packed into
- * one float32x4 lane-per-row via a vpaddq tree. Leftover rows delegate to the engine kernel. */
+ * one float32x4 lane-per-row via a vpaddq tree. Leftover rows delegate to the engine kernel.
+ * Long cold rows are prefetched a group ahead (jam_gemv_prefetch). */
 
 static inline uint32_t jam_neon_u32_at(const void* p) { uint32_t x; memcpy(&x, p, 4); return x; }
 
@@ -41,25 +42,25 @@ static inline void jam_krows_zip(uint8x16_t r0, uint8x16_t r1, uint8x16_t r2, ui
 }
 
 /* Q6_K's decode is bound by its SIMD ops on M3 and A76 alike, most of them the 6-bit unpack, so the
- * unpack is cut to 3 per 16 codes: a code is built at the TOP of its byte, 4 * (q - 32) as an int8,
- *   SRI(qh << (6 - 2g), nibble << 4, 2) = hi2 << 6 | nibble << 2,   hi2 pre-flipped (qh ^ 0xAA)
- * since flipping a 6-bit code's top bit and reading the byte signed IS the -32 (no mask, no subtract).
- * The 4 goes into d. One 32-block (h = the super-block's half, g = its place in the half's bytes) of 4
- * rows against the column: a = its codes, s16 = the rows' two half scales, lane = row. */
+ * unpack is ONE op per 16 codes. A qh byte holds the top 2 bits of 4 codes (blocks g = 0..3 of a
+ * half); split into two bytes of two clean fields, x[0] = qh & 0x33 (g = 0, 2) and
+ * x[1] = qh >> 2 & 0x33 (g = 1, 3), an insert drops a field next to its nibble with nothing to mask:
+ *   g < 2:  SLI(ql, x, 4) = x << 4 | low nibble        g >= 2:  SRI(x, ql, 4) = x & 0xF0 | high nibble
+ * That is q, 0..63; the -32 is the dot's starting value, -32 * the column's codes, shared by the rows.
+ * One 32-block (h = the super-block's half, g = its place in the half's bytes) of 4 rows against the
+ * column: a = its codes, s16 = the rows' two half scales, lane = row. */
 static inline __attribute__((always_inline)) float32x4_t jam_q6k_block4(float32x4_t in, const uint8_t* const w[4],
-        const uint8x16_t qx[4][4], const int8_t* a, int16x8_t s16, float ad, int h, int g) {
+        const uint8x16_t qx[4][2][2], const int8_t* a, int16x8_t s16, float ad, int h, int g) {
     const int8x16_t a0 = vld1q_s8(a), a1 = vld1q_s8(a + 16);
-    const int8x16_t up = vdupq_n_s8((int8_t) (6 - 2 * g));   /* g is a constant here: an immediate shift */
+    const int32x4_t b0 = vdotq_s32(vdupq_n_s32(0), vdupq_n_s8(-32), a0), b1 = vdotq_s32(vdupq_n_s32(0), vdupq_n_s8(-32), a1);
     int32x4_t p0[4], p1[4];
     for (int r = 0; r < 4; ++r) {
         const uint8_t* ql = w[r] + h * 64 + (g & 1) * 32;
-        const uint8x16_t l0 = vld1q_u8(ql), l1 = vld1q_u8(ql + 16);
-        const uint8x16_t n0 = g < 2 ? vshlq_n_u8(l0, 4) : vandq_u8(l0, vdupq_n_u8(0xF0));   /* nibble << 4 */
-        const uint8x16_t n1 = g < 2 ? vshlq_n_u8(l1, 4) : vandq_u8(l1, vdupq_n_u8(0xF0));
-        const uint8x16_t c0 = vsriq_n_u8(vshlq_u8(qx[r][2 * h], up), n0, 2);
-        const uint8x16_t c1 = vsriq_n_u8(vshlq_u8(qx[r][2 * h + 1], up), n1, 2);
-        p0[r] = vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(c0), a0);
-        p1[r] = vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(c1), a1);
+        const uint8x16_t l0 = vld1q_u8(ql), l1 = vld1q_u8(ql + 16), x0 = qx[r][0][g & 1], x1 = qx[r][1][g & 1];
+        const uint8x16_t c0 = g < 2 ? vsliq_n_u8(l0, x0, 4) : vsriq_n_u8(x0, l0, 4);
+        const uint8x16_t c1 = g < 2 ? vsliq_n_u8(l1, x1, 4) : vsriq_n_u8(x1, l1, 4);
+        p0[r] = vdotq_s32(b0, vreinterpretq_s8_u8(c0), a0);
+        p1[r] = vdotq_s32(b1, vreinterpretq_s8_u8(c1), a1);
     }
     /* integer scales: the two halves' dots times theirs, summed, one convert and one FMA for the block */
     const int32x4_t dot = vmlaq_s32(vmulq_s32(jam_krow4(p0[0], p0[1], p0[2], p0[3]), vmovl_s16(vget_low_s16(s16))),
@@ -79,22 +80,32 @@ void jam_gemv_q6k_dotprod_4x1(void* arg, int rb, int re, int tid) {
         for (int B = 0; B < sblocks; ++B) {
             const uint8_t* w[4];
             for (int r = 0; r < 4; ++r) w[r] = (const uint8_t*) W + (size_t)(i + r) * ws + (size_t) B * JAM_Q6K_BYTES;
-            const float d[4] = { 0.25f * jam_neon_half_at(w[0] + 208), 0.25f * jam_neon_half_at(w[1] + 208),
-                                 0.25f * jam_neon_half_at(w[2] + 208), 0.25f * jam_neon_half_at(w[3] + 208) };
-            uint8x16_t qx[4][4], t[4];   /* qh with each code's top bit flipped; the 16 int8 scales, lane = row */
-            for (int r = 0; r < 4; ++r)
-                for (int v = 0; v < 4; ++v) qx[r][v] = veorq_u8(vld1q_u8(w[r] + 128 + 16 * v), vdupq_n_u8(0xAA));
+            jam_gemv_prefetch(w[0], ws, JAM_Q6K_BYTES);
+            const float d[4] = { jam_neon_half_at(w[0] + 208), jam_neon_half_at(w[1] + 208),
+                                 jam_neon_half_at(w[2] + 208), jam_neon_half_at(w[3] + 208) };
+            uint8x16_t t[4];   /* the 16 int8 scales, lane = row */
             jam_krows_zip(vld1q_u8(w[0] + 192), vld1q_u8(w[1] + 192), vld1q_u8(w[2] + 192), vld1q_u8(w[3] + 192), t);
             const int8_t* a = J->aq + (size_t) B * 256;
             const float* ad = J->ad + (size_t) B * 8;
             float32x4_t in = vdupq_n_f32(0);
-#define JAM_Q6K_PAIR(h, g, tv)   /* the half's blocks g and g + 1, whose 4 scales are t[tv] */                                \
-            in = jam_q6k_block4(in, w, qx, a + (4 * (h) + (g)) * 32, vmovl_s8(vreinterpret_s8_u8(vget_low_u8(t[tv]))),       \
-                                ad[4 * (h) + (g)], h, g);                                                                    \
-            in = jam_q6k_block4(in, w, qx, a + (4 * (h) + (g) + 1) * 32, vmovl_s8(vreinterpret_s8_u8(vget_high_u8(t[tv]))),  \
-                                ad[4 * (h) + (g) + 1], h, (g) + 1)
-            JAM_Q6K_PAIR(0, 0, 0); JAM_Q6K_PAIR(0, 2, 1); JAM_Q6K_PAIR(1, 0, 2); JAM_Q6K_PAIR(1, 2, 3);
-#undef JAM_Q6K_PAIR
+            for (int h = 0; h < 2; ++h) {
+                uint8x16_t qx[4][2][2];   /* the half's qh fields; a super-block's would not stay in registers (-8%) */
+                for (int r = 0; r < 4; ++r)
+                    for (int v = 0; v < 2; ++v) {
+                        const uint8x16_t qh = vld1q_u8(w[r] + 128 + 32 * h + 16 * v);
+                        qx[r][v][0] = vandq_u8(qh, vdupq_n_u8(0x33));
+                        qx[r][v][1] = vandq_u8(vshrq_n_u8(qh, 2), vdupq_n_u8(0x33));
+                    }
+                /* g as a literal, so every compiler picks the insert at compile time (gcc, given a loop,
+                 * did not: -15% on the A76); t[2h + g/2] holds two blocks' scales, 8 bytes each */
+#define JAM_Q6K_BLOCK(g)                                                                                             \
+                in = jam_q6k_block4(in, w, qx, a + (4 * h + (g)) * 32,                                              \
+                                    vmovl_s8(vreinterpret_s8_u8((g) & 1 ? vget_high_u8(t[2 * h + (g) / 2])          \
+                                                                        : vget_low_u8(t[2 * h + (g) / 2]))),        \
+                                    ad[4 * h + (g)], h, g)
+                JAM_Q6K_BLOCK(0); JAM_Q6K_BLOCK(1); JAM_Q6K_BLOCK(2); JAM_Q6K_BLOCK(3);
+#undef JAM_Q6K_BLOCK
+            }
             facc = vfmaq_f32(facc, in, vld1q_f32(d));
         }
         vst1q_f32(C + i, facc);
@@ -102,21 +113,9 @@ void jam_gemv_q6k_dotprod_4x1(void* arg, int rb, int re, int tid) {
     if (i < re) jam_mm_q6k_dotprod(arg, i, re, tid);
 }
 
-/* A super-block's 12 scale bytes as u8 sc[8] | mn[8] (jam_q4k_scales_mins, in one register). Reads
- * 16: the 4 bytes past the scales are the block's own nibbles. */
-static inline uint8x16_t jam_q4k_scales_mins_neon(const uint8_t* b) {
-    static const uint8_t pick[16] = {8,9,10,11, 8,9,10,11, 0,0,0,0, 0,0,0,0};
-    static const uint8_t low[16]  = {255,255,255,255, 0,0,0,0, 0,0,0,0, 0,0,0,0};
-    const uint8x16_t v = vld1q_u8(b), c = vqtbl1q_u8(v, vld1q_u8(pick));
-    const uint8x16_t lo = vandq_u8(v, vdupq_n_u8(0x3F));           /* sc[0..3] | mn[0..3] */
-    const uint8x16_t hi = vorrq_u8(vshlq_n_u8(vshrq_n_u8(v, 6), 4),  /* sc[4..7] | mn[4..7] */
-                                   vbslq_u8(vld1q_u8(low), vandq_u8(c, vdupq_n_u8(0x0F)), vshrq_n_u8(c, 4)));
-    return vreinterpretq_u8_u32(vzip1q_u32(vreinterpretq_u32_u8(lo), vreinterpretq_u32_u8(hi)));
-}
-/* Scales stay in registers and integer: four rows' sc/mn decode at once, zips turn them lane =
- * row, and each 32-block costs one integer multiply and two FMAs by the activation's scale; d and
- * dmin apply once per super-block. Through memory (scalar floats, then a vector load of them)
- * this kernel ran a third slower. Q5_K is Q4_K with a fifth bit per code, 32 bytes of them (qh)
+/* Scales stay in registers and integer, lane = row, and each 32-block costs one integer multiply
+ * and two FMAs; d and dmin apply once per super-block. Through memory (scalar floats, then a
+ * vector load of them) this kernel ran a third slower. Q5_K is Q4_K with a fifth bit per code, 32 bytes of them (qh)
  * ahead of the nibbles; its decode is bound by its SIMD ops, so the bit costs 2 per 16 codes: a
  * test of the INVERTED bit leaves 0xF0 where it is clear, which above the nibble reads as q - 16. */
 static inline __attribute__((always_inline)) void jam_gemv_q45k_4x1(void* arg, int rb, int re, int tid, int q5) {
@@ -127,6 +126,11 @@ static inline __attribute__((always_inline)) void jam_gemv_q45k_4x1(void* arg, i
     const int sblocks = J->k / JAM_QKK;
     const size_t bytes = q5 ? JAM_Q5K_BYTES : JAM_Q4K_BYTES, ws = (size_t)(J->lda / JAM_QKK) * bytes;
     const uint8x16_t m4 = vdupq_n_u8(0x0F);
+    static const uint8_t widen[4][16] = { {0,255,255,255, 1,255,255,255, 2,255,255,255, 3,255,255,255},      /* u8 -> u32 */
+        {4,255,255,255, 5,255,255,255, 6,255,255,255, 7,255,255,255},
+        {8,255,255,255, 9,255,255,255, 10,255,255,255, 11,255,255,255},
+        {12,255,255,255, 13,255,255,255, 14,255,255,255, 15,255,255,255} };
+    const uint8x16_t wide[4] = { vld1q_u8(widen[0]), vld1q_u8(widen[1]), vld1q_u8(widen[2]), vld1q_u8(widen[3]) };
     int i = rb;
     for (; i + 4 <= re; i += 4) {
         const uint8_t* wr[4];
@@ -135,30 +139,31 @@ static inline __attribute__((always_inline)) void jam_gemv_q45k_4x1(void* arg, i
         for (int B = 0; B < sblocks; ++B) {
             const uint8_t* w[4];
             for (int r = 0; r < 4; ++r) w[r] = wr[r] + (size_t) B * bytes;
+            jam_gemv_prefetch(w[0], ws, bytes);
             uint32x4_t dd = vdupq_n_u32(jam_neon_u32_at(w[0]));    /* f16 d | f16 dmin per row */
             dd = vsetq_lane_u32(jam_neon_u32_at(w[1]), dd, 1);
             dd = vsetq_lane_u32(jam_neon_u32_at(w[2]), dd, 2);
             dd = vsetq_lane_u32(jam_neon_u32_at(w[3]), dd, 3);
             const float32x4_t d4 = vcvt_f32_f16(vreinterpret_f16_u16(vmovn_u32(dd)));
             const float32x4_t dmin4 = vcvt_f32_f16(vreinterpret_f16_u16(vshrn_n_u32(dd, 16)));
-            const uint8x16_t R0 = jam_q4k_scales_mins_neon(w[0] + 4), R1 = jam_q4k_scales_mins_neon(w[1] + 4);
-            const uint8x16_t R2 = jam_q4k_scales_mins_neon(w[2] + 4), R3 = jam_q4k_scales_mins_neon(w[3] + 4);
-            const uint16x8_t s01 = vreinterpretq_u16_u8(vzip1q_u8(R0, R1)), s23 = vreinterpretq_u16_u8(vzip1q_u8(R2, R3));
-            const uint16x8_t m01 = vreinterpretq_u16_u8(vzip2q_u8(R0, R1)), m23 = vreinterpretq_u16_u8(vzip2q_u8(R2, R3));
-            const uint8x16_t sm8[4] = { vreinterpretq_u8_u16(vzip1q_u16(s01, s23)), vreinterpretq_u8_u16(vzip2q_u16(s01, s23)),
-                                        vreinterpretq_u8_u16(vzip1q_u16(m01, m23)), vreinterpretq_u8_u16(vzip2q_u16(m01, m23)) };
-            uint32x4_t sc32[8], mn32[8];
-            for (int h = 0; h < 2; ++h) {
-                const uint16x8_t sl = vmovl_u8(vget_low_u8(sm8[h])), sh = vmovl_high_u8(sm8[h]);
-                const uint16x8_t ml = vmovl_u8(vget_low_u8(sm8[2 + h])), mh = vmovl_high_u8(sm8[2 + h]);
-                sc32[4*h] = vmovl_u16(vget_low_u16(sl)); sc32[4*h + 1] = vmovl_high_u16(sl);
-                sc32[4*h + 2] = vmovl_u16(vget_low_u16(sh)); sc32[4*h + 3] = vmovl_high_u16(sh);
-                mn32[4*h] = vmovl_u16(vget_low_u16(ml)); mn32[4*h + 1] = vmovl_high_u16(ml);
-                mn32[4*h + 2] = vmovl_u16(vget_low_u16(mh)); mn32[4*h + 3] = vmovl_high_u16(mh);
+            /* The 12 scale bytes of the 4 rows (the load's last 4 are the block's own payload), zipped
+             * lane = row BEFORE the 6-bit unpack, so one unpack serves the four: sm[0], sm[1] = the
+             * scales of blocks 0..3 and 4..7, sm[2], sm[3] = their mins. */
+            uint8x16_t t[4];
+            jam_krows_zip(vld1q_u8(w[0] + 4), vld1q_u8(w[1] + 4), vld1q_u8(w[2] + 4), vld1q_u8(w[3] + 4), t);
+            const uint8x16_t sm[4] = { vandq_u8(t[0], vdupq_n_u8(0x3F)), vsliq_n_u8(t[2], vshrq_n_u8(t[0], 6), 4),
+                                       vandq_u8(t[1], vdupq_n_u8(0x3F)), vsriq_n_u8(vshrq_n_u8(t[1], 2), t[2], 4) };
+            float ts[8];   /* the min term: block b's min times the column's scaled code sum */
+            vst1q_f32(ts, vmulq_f32(vld1q_f32(AD + B*8), vld1q_f32(AS + B*8)));
+            vst1q_f32(ts + 4, vmulq_f32(vld1q_f32(AD + B*8 + 4), vld1q_f32(AS + B*8 + 4)));
+            uint32x4_t sc32[8];
+            float32x4_t in = vdupq_n_f32(0), mi = in;
+            for (int b = 0; b < 8; ++b) {
+                sc32[b] = vreinterpretq_u32_u8(vqtbl1q_u8(sm[b / 4], wide[b & 3]));
+                mi = vfmaq_n_f32(mi, vcvtq_f32_u32(vreinterpretq_u32_u8(vqtbl1q_u8(sm[2 + b / 4], wide[b & 3]))), ts[b]);
             }
             uint8x16_t hx[4][2];   /* Q5_K: the fifth bits (element e's 8 sub-block bits are byte e of qh), inverted */
             if (q5) for (int r = 0; r < 4; ++r) { hx[r][0] = vmvnq_u8(vld1q_u8(w[r] + 16)); hx[r][1] = vmvnq_u8(vld1q_u8(w[r] + 32)); }
-            float32x4_t in = vdupq_n_f32(0), mi = in;
             for (int g = 0; g < 4; ++g) {
                 int bl = B*8 + 2*g, bh = bl + 1;
                 const int8_t* al = AQ + (size_t) bl * 32;
@@ -185,9 +190,7 @@ static inline __attribute__((always_inline)) void jam_gemv_q45k_4x1(void* arg, i
                     kl = vaddq_s32(kl, vdupq_n_s32(16 * (int32_t) AS[bl])); kh = vaddq_s32(kh, vdupq_n_s32(16 * (int32_t) AS[bh]));
                 }
                 in = vfmaq_n_f32(in, vcvtq_f32_s32(vmulq_s32(kl, vreinterpretq_s32_u32(sc32[2*g]))), AD[bl]);
-                mi = vfmaq_n_f32(mi, vcvtq_f32_u32(mn32[2*g]), AD[bl] * AS[bl]);
                 in = vfmaq_n_f32(in, vcvtq_f32_s32(vmulq_s32(kh, vreinterpretq_s32_u32(sc32[2*g + 1]))), AD[bh]);
-                mi = vfmaq_n_f32(mi, vcvtq_f32_u32(mn32[2*g + 1]), AD[bh] * AS[bh]);
             }
             facc = vfmsq_f32(vfmaq_f32(facc, in, d4), mi, dmin4);
         }
