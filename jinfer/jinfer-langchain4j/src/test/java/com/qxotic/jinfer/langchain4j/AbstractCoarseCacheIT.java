@@ -70,7 +70,7 @@ abstract class AbstractCoarseCacheIT {
 
             // the view request restored the prefix from the tree (no cache-read usage field in
             // langchain4j's TokenUsage - the engine stats are the observable)
-            var stats = base.engine.cacheSample();
+            var stats = base.localEngine().cacheSample();
             assertTrue(stats.blockHits() > 0, stats.toString());
 
             // coarse: exactly ONE block per defined prompt (one residue, not one per turn),

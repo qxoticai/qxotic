@@ -2,8 +2,10 @@ package com.qxotic.jinfer.server;
 
 import com.qxotic.jinfer.cache.PromptCache;
 import com.qxotic.jinfer.chat.Channel;
+import com.qxotic.jinfer.chat.ChatBackend;
 import com.qxotic.jinfer.chat.ChatEngine;
 import com.qxotic.jinfer.chat.MediaEncodingCache;
+import com.qxotic.jinfer.chat.ServingBackend;
 import com.qxotic.jinfer.codecs.AudioCodec;
 import com.qxotic.jinfer.llm.Sampling;
 import com.qxotic.jinfer.llm.SpecialTokens;
@@ -14,35 +16,43 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-/** OpenAI wire values lowered onto the framework-neutral {@link ChatEngine}. */
+/**
+ * OpenAI wire values lowered onto a framework-neutral {@link ChatBackend}; raw completions and
+ * cache readings need a {@link ServingBackend}.
+ */
 final class Generation {
 
-    private final ChatEngine engine;
+    private final ChatBackend engine;
+    private final ServingBackend serving; // null when the backend is not one
     private final ServerConfig config;
     private final Metrics metrics;
     private final Sampling defaults;
     private final SpokenTurns turns = new SpokenTurns();
 
-    Generation(ChatEngine engine, ServerConfig config, Metrics metrics) {
+    Generation(ChatBackend engine, ServerConfig config, Metrics metrics) {
         this.engine = engine;
+        this.serving = engine instanceof ServingBackend s ? s : null;
         this.config = config;
         this.metrics = metrics;
         this.defaults =
                 config.defaults().sampling() != null
                         ? config.defaults().sampling()
-                        : engine.loaded().samplingDefaults().resolve(null, null, null, null, null);
+                        : engine.samplingDefaults().resolve(null, null, null, null, null);
     }
 
+    /** The serving extras, or null when the backend does not report them. */
+    ServingBackend serving() {
+        return serving;
+    }
+
+    /** Null when the backend does not report it. */
     PromptCache.Sample cacheSample() {
-        return engine.cacheSample();
+        return serving == null ? null : serving.cacheSample();
     }
 
+    /** Null when the backend does not report it. */
     MediaEncodingCache.Sample mediaCacheSample() {
-        return engine.mediaCacheSample();
-    }
-
-    boolean blockCaching() {
-        return engine.blockCaching();
+        return serving == null ? null : serving.mediaCacheSample();
     }
 
     Sampling defaults() {
@@ -72,13 +82,18 @@ final class Generation {
     }
 
     Reply completion(Map<String, Object> request, String prompt, Sinks sinks) {
+        if (serving == null) {
+            throw new UnsupportedOperationException(
+                    "raw completions are not available over this backend; use"
+                            + " /v1/chat/completions");
+        }
         IntSequence ids =
                 config.defaults().rawPrompt()
-                        ? SpecialTokens.encode(engine.loaded().tokenizer(), prompt)
-                        : engine.loaded().tokenizer().encode(prompt);
+                        ? SpecialTokens.encode(engine.tokenizer(), prompt)
+                        : engine.tokenizer().encode(prompt);
         List<String> stops = OpenAiChat.stops(request.get("stop"));
-        try (ChatEngine.Prepared prepared =
-                engine.prepareRaw(
+        try (ChatBackend.PreparedRequest prepared =
+                serving.prepareRaw(
                         ids.toArray(),
                         OpenAiChat.sampling(request, defaults),
                         OpenAiChat.maxTokens(request, config),
@@ -94,7 +109,7 @@ final class Generation {
 
     private Reply run(
             OpenAiChat.Lowered lowered, Sinks sinks, Map<String, Object> request, String audioId) {
-        try (ChatEngine.Prepared prepared = engine.prepare(lowered.request())) {
+        try (ChatBackend.PreparedRequest prepared = engine.prepare(lowered.request())) {
             WireSink sink = new WireSink(lowered.inlineReasoning(), sinks);
             ChatEngine.Completion completion = engine.complete(prepared, sink);
             sink.finish();

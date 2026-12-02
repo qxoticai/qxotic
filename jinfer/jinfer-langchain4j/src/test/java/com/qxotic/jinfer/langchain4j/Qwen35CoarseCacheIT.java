@@ -65,7 +65,7 @@ class Qwen35CoarseCacheIT extends AbstractCoarseCacheIT {
             String restored = view.chat(UserMessage.from(question)).aiMessage().text();
             assertEquals(direct, restored, "the S/conv residue must survive the disk round trip");
             // and the artifact was USED - a silent recompute-from-scratch would also match
-            String stats = mounted.engine.promptStats();
+            String stats = mounted.localEngine().promptStats();
             assertTrue(
                     stats.contains("hits=") && !stats.contains("hits=0 "),
                     "the mounted artifact must serve the restore: " + stats);
@@ -112,7 +112,8 @@ class Qwen35CoarseCacheIT extends AbstractCoarseCacheIT {
             String cached = view.chat(UserMessage.from(question)).aiMessage().text();
             assertEquals(plain, cached, "chunk-shape seam: one-chunk define vs per-turn serve");
             assertTrue(
-                    base.engine.promptStats().startsWith("blocks=1 "), base.engine.promptStats());
+                    base.localEngine().promptStats().startsWith("blocks=1 "),
+                    base.localEngine().promptStats());
         } finally {
             base.close();
         }
