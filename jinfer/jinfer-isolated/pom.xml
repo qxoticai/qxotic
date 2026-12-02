@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>com.qxotic</groupId>
+    <artifactId>jinfer-parent</artifactId>
+    <version>0.4.0</version>
+  </parent>
+
+  <artifactId>jinfer-isolated</artifactId>
+
+  <name>Jinfer isolated LLM service</name>
+  <description>Runs jinfer chat, embedding and reranking models in a supervised child JVM, so a
+    native crash (a kernel, a driver, a backend) fails the calls in flight instead of killing the
+    calling JVM. Not published: it depends on jota-backend-isolated.</description>
+
+  <dependencies>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jota-backend-isolated</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-core</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-chat</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-cache</artifactId>
+    </dependency>
+    <!-- the parent-side tokenizer, read from the GGUF metadata without weights -->
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>toknroll-gguf</artifactId>
+    </dependency>
+    <!-- the model families the child can load by path -->
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-models-all</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-testkit</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- end to end: an isolated engine behind the LangChain4j provider -->
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-langchain4j</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- end to end: an isolated engine behind the OpenAI-compatible server -->
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-server</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- JUnit comes from qxotic-parent. -->
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <systemPropertyVariables>
+            <!-- forwarded to the child (every jota.* property is), so tests can crash it -->
+            <jota.isolated.testCrashes>true</jota.isolated.testCrashes>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>
