@@ -718,6 +718,7 @@ static jam_status run_quant(jam_context* ctx, jam_q8_job* q, int m, jam_job_fn s
  * the band over the per-worker repack scratch. 0 below JAM_VNNI_MIN_SEQ columns, where the per-call repack
  * does not amortize, and the caller's row kernels run. */
 static int try_band8_neon(jam_context* ctx, jam_q8_job* q) {
+#ifdef JAM_HAVE_DOTPROD
     const int groups = (q->n + 3) / 4;
     if (!(ctx->q8_0_band8 && q->n >= JAM_VNNI_MIN_SEQ && ensure_qscratch(ctx, 4 * groups, q->k) && ensure_repack(ctx, q->nb)))
         return 0;
@@ -727,6 +728,10 @@ static int try_band8_neon(jam_context* ctx, jam_q8_job* q) {
     jam_run(ctx, groups, jam_q8_0_requant_x4, q);
     jam_run(ctx, ctx->threads, ctx->q8_0_band8, q);   /* the tiles are claimed inside; the range is only the fan width */
     return 1;
+#else
+    (void) ctx; (void) q;
+    return 0;
+#endif
 }
 
 /* The ARM prefill band (jam_band4_neon.inc) for weight type wt, where one is bound: the plain requant,
