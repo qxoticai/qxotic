@@ -279,6 +279,11 @@
       </dependency>
       <dependency>
         <groupId>com.qxotic</groupId>
+        <artifactId>jota-backend-isolated</artifactId>
+        <version>${jota.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.qxotic</groupId>
         <artifactId>jinfer-fetch</artifactId>
         <version>${jinfer.version}</version>
       </dependency>

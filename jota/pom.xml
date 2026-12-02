@@ -29,6 +29,7 @@
     <module>jota-backend-mojo</module>
     <module>jota-backend-metal</module>
     <module>jota-backend-opencl</module>
+    <module>jota-backend-isolated</module>
   </modules>
 
   <properties>
