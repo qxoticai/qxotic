@@ -2,6 +2,7 @@ package com.qxotic.jinfer.spring.ai;
 
 import com.qxotic.jinfer.cache.PromptCache;
 import com.qxotic.jinfer.chat.Channel;
+import com.qxotic.jinfer.chat.ChatBackend;
 import com.qxotic.jinfer.chat.ChatEngine;
 import com.qxotic.jinfer.chat.ChatTemplate;
 import com.qxotic.jinfer.chat.LoadedModel;
@@ -89,7 +90,7 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
     private static final ChatModelObservationConvention DEFAULT_CONVENTION =
             new DefaultChatModelObservationConvention();
 
-    final ChatEngine engine;
+    final ChatBackend engine;
     final JinferChatOptions options;
     final ObservationRegistry observationRegistry;
     final ChatModelObservationConvention observationConvention; // null = the default convention
@@ -121,14 +122,16 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
         PromptCache.Options cacheOptions =
                 cacheOptions(b.promptCache, b.retainedSessions, b.contextCapacity);
         this.engine =
-                b.loaded == null
-                        ? new ChatEngine(b.modelPath, b.companionPaths, cacheOptions)
-                        : new ChatEngine(
-                                b.loaded,
-                                b.modelName == null
-                                        ? b.loaded.model().getClass().getSimpleName()
-                                        : b.modelName,
-                                cacheOptions);
+                b.backend != null
+                        ? b.backend
+                        : b.loaded == null
+                                ? new ChatEngine(b.modelPath, b.companionPaths, cacheOptions)
+                                : new ChatEngine(
+                                        b.loaded,
+                                        b.modelName == null
+                                                ? b.loaded.model().getClass().getSimpleName()
+                                                : b.modelName,
+                                        cacheOptions);
         // the engine above is live (weights mapped) - anything that throws from here on must
         // free it, or a failed build() leaks a GB-scale ofShared arena with no backstop
         try {
@@ -146,8 +149,7 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
             // precedence: request > options > the container's recommendation (general.sampling.*)
             // > port author recommendation > the engine baseline (SamplingDefaults.DEFAULT_*)
             this.options =
-                    resolveDefaults(
-                            engine.modelName(), engine.loaded().samplingDefaults(), b.options);
+                    resolveDefaults(engine.modelName(), engine.samplingDefaults(), b.options);
             validate(this.options);
         } catch (RuntimeException | Error e) {
             close(
@@ -251,13 +253,13 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
     }
 
     /** Framework types mapped away; every policy below this line lives in {@link ChatEngine}. */
-    private ChatEngine.Prepared prepare(Prompt prompt) {
+    private ChatBackend.PreparedRequest prepare(Prompt prompt) {
         return prepare(
                 prompt, JinferMappings.toMessages(prompt.getInstructions(), videoSampler, replies));
     }
 
     /** As {@link #prepare(Prompt)}, the prompt's messages already mapped: media decoded once. */
-    private ChatEngine.Prepared prepare(Prompt prompt, List<Message> request) {
+    private ChatBackend.PreparedRequest prepare(Prompt prompt, List<Message> request) {
         JinferChatOptions options = JinferChatOptions.from(prompt.getOptions());
         validate(options);
         List<ToolCallback> callbacks = options.getToolCallbacks();
@@ -289,8 +291,7 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
                         options.getMaxReasoningTokens(),
                         options.getReasoningCutoffMessage(),
                         options.getTimeout() == null ? Duration.ZERO : options.getTimeout(),
-                        engine.loaded()
-                                .samplingDefaults()
+                        engine.samplingDefaults()
                                 .resolve(
                                         options.getTemperature() == null
                                                 ? null
@@ -387,7 +388,7 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
     }
 
     private ChatResponse doCall(Prompt prompt) {
-        try (ChatEngine.Prepared p = prepare(prompt)) {
+        try (ChatBackend.PreparedRequest p = prepare(prompt)) {
             ChatEngine.Completion done = engine.complete(p, ChatEngine.ReplySink.NONE);
             AssistantMessage ai = JinferMappings.toAssistantMessage(done.reply());
             if (done.stopped()) {
@@ -414,6 +415,12 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
         engine.close();
     }
 
+    /** The in-process engine, for tests reading its cache metrics; fails over another backend. */
+    ChatEngine localEngine() {
+        if (engine instanceof ChatEngine local) return local;
+        throw new IllegalStateException("not an in-process engine: " + engine.getClass().getName());
+    }
+
     /**
      * Streams delta chunks, each a {@link TextPart} or a {@link ReasoningPart} stamped with its
      * content block index ({@link StreamingParts}), so {@code ChatClient} and {@link
@@ -429,7 +436,7 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
                 JinferMappings.toMessages(effective.getInstructions(), videoSampler, replies);
         // invalid requests throw here, not on the thread: prepare once eagerly and hand the
         // validated Prepared to the first subscription (re-subscriptions re-prepare fresh)
-        AtomicReference<ChatEngine.Prepared> initial =
+        AtomicReference<ChatBackend.PreparedRequest> initial =
                 new AtomicReference<>(prepare(effective, request));
         // per-subscription observation state: a flux is re-subscribable, and a shared
         // Observation would race on start()/setResponse across subscriptions
@@ -460,9 +467,9 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
                                                         // (the engine closed while this was
                                                         // queued): the sink must hear it, or the
                                                         // subscriber waits forever
-                                                        ChatEngine.Prepared first =
+                                                        ChatBackend.PreparedRequest first =
                                                                 initial.getAndSet(null);
-                                                        try (ChatEngine.Prepared p =
+                                                        try (ChatBackend.PreparedRequest p =
                                                                 first != null
                                                                         ? first
                                                                         : prepare(
@@ -482,7 +489,7 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
                 });
     }
 
-    private void streamInto(ChatEngine.Prepared p, FluxSink<ChatResponse> sink) {
+    private void streamInto(ChatBackend.PreparedRequest p, FluxSink<ChatResponse> sink) {
         AtomicBoolean cancelled = new AtomicBoolean();
         sink.onCancel(() -> cancelled.set(true));
         sink.onDispose(() -> cancelled.set(true));
@@ -688,9 +695,11 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
     }
 
     public static final class Builder {
-        private Object source; // Path | model-ref String | LoadedModel: the last setter wins
+        // Path | model-ref String | LoadedModel | ChatBackend: the last setter wins
+        private Object source;
         private Path modelPath; // derived from source at build()
         private LoadedModel<?> loaded; // derived from source at build()
+        private ChatBackend backend; // derived from source at build()
         private Map<String, Path> companionPaths; // resolved at build()
         private String modelName;
         private final Map<String, String> companionRefs = new LinkedHashMap<>();
@@ -735,6 +744,19 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
          */
         public Builder model(LoadedModel<?> loaded) {
             this.source = loaded;
+            return this;
+        }
+
+        /**
+         * A chat backend built elsewhere - e.g. {@code IsolatedChatEngine} from jinfer-isolated,
+         * which runs the model in a supervised child JVM so a native crash fails the request
+         * instead of the application. The backend was loaded with its own settings: {@link
+         * #promptCache}, {@link #contextCapacity}, {@link #retainedSessions}, {@link #modelName}
+         * and companions do not apply and are refused. This model takes ownership: {@link
+         * JinferChatModel#close()} closes the backend.
+         */
+        public Builder backend(ChatBackend backend) {
+            this.source = Objects.requireNonNull(backend, "backend");
             return this;
         }
 
@@ -867,6 +889,7 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
         public JinferChatModel build() {
             modelPath = null;
             loaded = null;
+            backend = null;
             if (source == null)
                 throw new IllegalArgumentException(
                         "a model is required: model(\"owner/repo:Q4_K_M\"),"
@@ -874,6 +897,21 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
             if (options != null) checkRanges(options); // before any download or load
             if (promptCache != null && !Files.isRegularFile(promptCache)) {
                 throw new IllegalArgumentException("prompt cache does not exist: " + promptCache);
+            }
+            if (source instanceof ChatBackend chat) {
+                if (!companionRefs.isEmpty()
+                        || !localCompanions.isEmpty()
+                        || promptCache != null
+                        || contextCapacity != 0
+                        || retainedSessions != 1
+                        || modelName != null)
+                    throw new IllegalArgumentException(
+                            "companions, promptCache, contextCapacity, retainedSessions and"
+                                    + " modelName are the backend's own settings; apply them when"
+                                    + " you build the backend passed to backend(...)");
+                backend = chat;
+                companionPaths = Map.of();
+                return new JinferChatModel(this);
             }
             if (source instanceof LoadedModel<?> l) {
                 // contextCapacity stays legal here: state capacity is an ENGINE setting resolved

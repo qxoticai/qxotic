@@ -125,7 +125,9 @@ class CachedPromptIT {
                             new UserMessage("What was the codeword? Answer with one word."));
             ChatResponse hit = warm.call(secondTurn); // strictly extends the pooled turn-1 state
             assertEquals(
-                    1, warm.engine.cacheSample().sessionHits(), "turn 2 reuses the live state");
+                    1,
+                    warm.localEngine().cacheSample().sessionHits(),
+                    "turn 2 reuses the live state");
             assertTrue(
                     hit.getResult().getOutput().getText().contains("PELICAN"),
                     hit.getResult().getOutput().getText());
@@ -170,7 +172,7 @@ class CachedPromptIT {
     void treeIsConsultedAndBaseStaysCold() {
         JinferChatModel support = base.withCachedPrompt(SUPPORT, List.of());
         support.call(new Prompt(new UserMessage("Hello?")));
-        assertTrue(base.engine.cacheSample().blockHits() > 0);
+        assertTrue(base.localEngine().cacheSample().blockHits() > 0);
     }
 
     @Test
@@ -222,7 +224,7 @@ class CachedPromptIT {
                 base2.withCachedPrompt(
                         List.of(new SystemMessage(common + "You handle SUPPORT tickets.")),
                         List.of());
-        assertTrue(base2.engine.cacheSample().blockHits() > 0);
+        assertTrue(base2.localEngine().cacheSample().blockHits() > 0);
         ChatResponse r = a2.call(new Prompt(new UserMessage("One word: ok?")));
         assertTrue(!r.getResult().getOutput().getText().isBlank());
         base2.close();

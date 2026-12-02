@@ -83,7 +83,7 @@ class Gemma4MediaIT {
     @Test
     void consumesAudio() {
         Assumptions.assumeTrue(
-                model.engine.loaded().model() instanceof Multimodal mm
+                model.localEngine().loaded().model() instanceof Multimodal mm
                         && mm.projector(Media.Audio.class).isPresent(),
                 "mmproj carries no audio adapter");
         ChatResponse r =
@@ -131,7 +131,7 @@ class Gemma4MediaIT {
         ChatResponse second =
                 scene.call(new Prompt(new UserMessage("Is the scene dark or bright?")));
         assertTrue(!second.getResult().getOutput().getText().isBlank());
-        String stats = model.engine.promptStats();
+        String stats = model.localEngine().promptStats();
         assertTrue(stats.contains("hits=") && !stats.contains("hits=0 "), stats);
     }
 
