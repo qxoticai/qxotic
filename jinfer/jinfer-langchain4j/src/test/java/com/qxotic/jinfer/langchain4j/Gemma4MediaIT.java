@@ -218,6 +218,6 @@ class Gemma4MediaIT extends AbstractMediaIT {
 
     private static Object engineModel(JinferChatModel m) {
         // the loaded LanguageModel implements Multimodal for gemma4
-        return m.engine.loaded().model();
+        return m.localEngine().loaded().model();
     }
 }

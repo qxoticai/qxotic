@@ -158,7 +158,7 @@ abstract class AbstractMediaIT {
         // second request through the view: the image's prefill positions restore from blocks
         ChatResponse second = scene.chat(UserMessage.from("Is the scene dark or bright?"));
         assertTrue(!second.aiMessage().text().isBlank());
-        String stats = model.engine.promptStats();
+        String stats = model.localEngine().promptStats();
         assertTrue(stats.contains("hits=") && !stats.contains("hits=0 "), stats);
     }
 

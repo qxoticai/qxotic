@@ -84,7 +84,7 @@ import java.util.random.RandomGenerator;
  * are decoded. The engine is thread-safe: concurrent requests queue on the generation lock, and
  * {@link #close()} blocks until the pipeline is quiescent.
  */
-public final class ChatEngine implements AutoCloseable {
+public final class ChatEngine implements ServingBackend {
 
     /**
      * The smallest completion budget a think span fits: below it, thinking is disabled per request
@@ -773,7 +773,7 @@ public final class ChatEngine implements AutoCloseable {
             Arena memory,
             Set<Modality> output,
             long seed)
-            implements AutoCloseable {
+            implements ChatBackend.PreparedRequest {
 
         /** As the canonical constructor, for a text reply. */
         public Prepared(
@@ -1419,6 +1419,50 @@ public final class ChatEngine implements AutoCloseable {
             event.end();
             event.commit();
         }
+    }
+
+    /** As {@link #complete(Prepared, ReplySink)}, for a request this engine prepared. */
+    @Override
+    public Completion complete(ChatBackend.PreparedRequest prepared, ReplySink out) {
+        if (!(prepared instanceof Prepared own)) {
+            throw new IllegalArgumentException(
+                    "a request prepared by another backend: "
+                            + (prepared == null ? "null" : prepared.getClass().getName()));
+        }
+        return complete(own, out);
+    }
+
+    /** The model's recommended sampling ({@code loaded().samplingDefaults()}). */
+    @Override
+    public LoadedModel.SamplingDefaults samplingDefaults() {
+        return loaded.samplingDefaults();
+    }
+
+    /** The model's tokenizer ({@code loaded().tokenizer()}). */
+    @Override
+    public Tokenizer tokenizer() {
+        return loaded.tokenizer();
+    }
+
+    /** True when the model has a template, whose plan {@link #mediaPositions} reads. */
+    @Override
+    public boolean plansMediaPositions() {
+        return loaded.template().isPresent();
+    }
+
+    /**
+     * Prompt positions of one media item, from the family's template.
+     *
+     * @throws UnsupportedOperationException when the model has no template that plans media
+     */
+    @Override
+    public int mediaPositions(com.qxotic.jinfer.media.Media media) {
+        return loaded.template()
+                .orElseThrow(
+                        () ->
+                                new UnsupportedOperationException(
+                                        "this model does not plan media positions"))
+                .mediaPositions(media);
     }
 
     /** Prepares, completes, and releases one request's copied media rows. */
@@ -2112,6 +2156,29 @@ public final class ChatEngine implements AutoCloseable {
     /** Maximum prompt plus completion positions this engine instance serves. */
     public int contextCapacity() {
         return cache.contextCapacity();
+    }
+
+    @Override
+    public Facts facts() {
+        Object model = loaded.model();
+        Set<Modality> inputs = EnumSet.of(Modality.TEXT);
+        if (model instanceof Multimodal media) {
+            if (media.supports(Media.Image.class)) inputs.add(Modality.IMAGE);
+            if (media.supports(Media.Video.class)) inputs.add(Modality.VIDEO);
+            if (media.supports(Media.Audio.class)) inputs.add(Modality.AUDIO);
+        }
+        Set<Modality> outputs =
+                model instanceof SpeechOutput<?> voice && voice.speaks()
+                        ? EnumSet.of(Modality.TEXT, Modality.AUDIO)
+                        : EnumSet.of(Modality.TEXT);
+        return new Facts(
+                inputs,
+                outputs,
+                contextCapacity(),
+                loaded.model().configuration().maxContextLength(),
+                loaded.model().configuration().vocabularySize(),
+                blockCaching(),
+                speculationReady());
     }
 
     /** Whether this loaded model has an attached, ready self-speculation companion. */

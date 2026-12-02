@@ -19,14 +19,14 @@ class CacheHealthTest {
     @Test
     void theReadingExistsBeforeAnyTrafficAndDefineRefreshesIt() {
         try (var model = ChatFixtures.builder().maxOutputTokens(4).build()) {
-            var fresh = model.engine.cacheSample();
+            var fresh = model.localEngine().cacheSample();
             assertNotNull(fresh, "a codec model has a reading from construction");
             assertEquals(0, fresh.blocks(), "an empty cache reads as zero, not null");
             assertTrue(fresh.budgetBytes() > 0, "the budget is part of the reading");
 
             model.withCachedPrompt(List.of(SystemMessage.from("You are terse.")), List.of());
             assertTrue(
-                    model.engine.cacheSample().blocks() > 0,
+                    model.localEngine().cacheSample().blocks() > 0,
                     "define() changes blocks and must refresh the reading without any chat");
         }
     }
