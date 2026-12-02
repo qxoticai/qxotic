@@ -375,6 +375,8 @@ void jam_q8_0_requant_x4(void* job, int gb, int ge, int tid);             /* the
 void jam_q8_0_band8_dotprod(void* job, int rb, int re, int tid);          /*   column groups requant, then tiles */
 void jam_q4_0_packed_band8_dotprod(void* job, int rb, int re, int tid);
 void jam_q4k_packed_band8_dotprod(void* job, int rb, int re, int tid);
+void jam_q5k_packed_band8_dotprod(void* job, int rb, int re, int tid);
+void jam_q6k_packed_band8_dotprod(void* job, int rb, int re, int tid);
 void jam_q4_0_band4_dotprod(void* job, int rb, int re, int tid);          /* prefill bands (jam_band4_neon.inc) */
 void jam_q5_0_band4_dotprod(void* job, int rb, int re, int tid);
 void jam_mxfp4_band4_dotprod(void* job, int rb, int re, int tid);

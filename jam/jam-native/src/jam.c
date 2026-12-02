@@ -891,23 +891,22 @@ static jam_status jam_mm_run(jam_context* ctx,
         if (at != JAM_F32 || ct != JAM_F32) return no_kernel(ctx, wt, at, ct);
 #ifdef JAM_HAVE_DOTPROD
         const jam_dtype base = (jam_dtype) (wt & ~JAM_PACKED);
-        jam_job_fn gemv, mmk;
+        jam_job_fn gemv, mmk, band = NULL;   /* band: the 8x4 one, where the format has it */
         switch (base) {
             /* Q4_0 stays on the sdot kernel even on i8mm CPUs: an SMMLA packed twin measured
              * SLOWER on M3 Pro at every n (183 vs 131 t/s LFM pp512) - the pair-combine shuffles
              * cost more than the doubled MAC width buys. */
-            case JAM_Q4_0: gemv = jam_gemv_q4_0_packed_4x1; mmk = jam_mm_q4_0_packed_dotprod; break;
+            case JAM_Q4_0: gemv = jam_gemv_q4_0_packed_4x1; mmk = jam_mm_q4_0_packed_dotprod; band = jam_q4_0_packed_band8_dotprod; break;
             case JAM_MXFP4: gemv = jam_gemv_mxfp4_packed_4x1; mmk = jam_mm_mxfp4_packed_dotprod; break;
-            case JAM_Q4_K: gemv = jam_gemv_q4k_packed_4x1;  mmk = jam_mm_q4k_packed_dotprod;  break;
-            case JAM_Q5_K: gemv = jam_gemv_q5k_packed_4x1;  mmk = jam_mm_q5k_packed_dotprod;  break;
-            case JAM_Q6_K: gemv = jam_gemv_q6k_packed_4x1;  mmk = jam_mm_q6k_packed_dotprod;  break;
+            case JAM_Q4_K: gemv = jam_gemv_q4k_packed_4x1;  mmk = jam_mm_q4k_packed_dotprod;  band = jam_q4k_packed_band8_dotprod; break;
+            case JAM_Q5_K: gemv = jam_gemv_q5k_packed_4x1;  mmk = jam_mm_q5k_packed_dotprod;  band = jam_q5k_packed_band8_dotprod; break;
+            case JAM_Q6_K: gemv = jam_gemv_q6k_packed_4x1;  mmk = jam_mm_q6k_packed_dotprod;  band = jam_q6k_packed_band8_dotprod; break;
             default: return no_kernel(ctx, wt, at, ct);
         }
         if (pack_bytes(ctx, base, m, k) == 0) return no_kernel(ctx, wt, at, ct);
         jam_q8_job q = { .a = w, .lda = k, .b = a, .ldb = lda, .c = c, .ldc = ldc, .n = n, .k = k, .nb = k / 32, .m = m };
         if (n == 1) return run_quant(ctx, &q, m, gemv, NULL);
-        if (try_band8_neon(ctx, &q, base == JAM_Q4_0 ? jam_q4_0_packed_band8_dotprod
-                                   : base == JAM_Q4_K ? jam_q4k_packed_band8_dotprod : NULL)) return JAM_OK;
+        if (try_band8_neon(ctx, &q, band)) return JAM_OK;
         /* prefill: the shared requant fan, then the 4-row x 4-col kernel over whole row GROUPS
          * (m % 4 == 0 is part of the layout contract, enforced by jam_pack_size above). */
         if (!ensure_qscratch(ctx, n, k))
