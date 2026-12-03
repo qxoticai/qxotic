@@ -599,8 +599,12 @@ static void suite_adversarial(int dtype, const char* name, int m, int n, int k) 
  * dots) would overflow or read a neighbour's bits. */
 static float half_at(const uint8_t* p) { uint16_t h; memcpy(&h, p, 2); return jam_ref_h2f(h); }
 
-/* One row of k weights, as doubles, from its GGUF bytes. Returns a row's bytes. */
-static size_t decode_row(int dt, const uint8_t* b, int k, double* w) {
+/* One row of k weights, as doubles, from its GGUF bytes. Returns a row's bytes. With c, also each weight's
+ * constant part, what code 0 decodes to: a kernel that leaves the codes unsigned takes it out separately. */
+static size_t decode_row(int dt, const uint8_t* b, int k, double* w, double* c) {
+    static double unused[8192];   /* ponytail: the longest test row is 4608 */
+    if (!c) c = unused;
+    for (int e = 0; e < k; ++e) c[e] = 0;
     switch (dt) {
         case JAM_Q8_0:
             for (int i = 0; i < k / 32; ++i, b += 34, w += 32)
@@ -610,6 +614,7 @@ static size_t decode_row(int dt, const uint8_t* b, int k, double* w) {
             for (int i = 0; i < k / 32; ++i, b += 18, w += 32)
                 for (int e = 0; e < 16; ++e) {
                     w[e] = (double) half_at(b) * ((b[2 + e] & 15) - 8); w[e + 16] = (double) half_at(b) * ((b[2 + e] >> 4) - 8);
+                    c[i * 32 + e] = c[i * 32 + e + 16] = -8.0 * half_at(b);
                 }
             return (size_t) k / 32 * 18;
         case JAM_Q5_0:
@@ -618,6 +623,7 @@ static size_t decode_row(int dt, const uint8_t* b, int k, double* w) {
                 for (int e = 0; e < 16; ++e) {
                     w[e]      = (double) half_at(b) * ((int) ((b[6 + e] & 15) | ((qh >> e) & 1) << 4) - 16);
                     w[e + 16] = (double) half_at(b) * ((int) ((b[6 + e] >> 4) | ((qh >> (e + 16)) & 1) << 4) - 16);
+                    c[i * 32 + e] = c[i * 32 + e + 16] = -16.0 * half_at(b);
                 }
             }
             return (size_t) k / 32 * 22;
@@ -633,11 +639,13 @@ static size_t decode_row(int dt, const uint8_t* b, int k, double* w) {
             for (int i = 0; i < k / 256; ++i, b += q5 ? 176 : 144, w += 256) {
                 uint8_t sc[8], mn[8]; jam_ref_scales_mins(b + 4, sc, mn);
                 const uint8_t* qh = b + 16; const uint8_t* ql = b + (q5 ? 48 : 16);
-                for (int c = 0; c < 4; ++c) for (int e = 0; e < 32; ++e) {
-                    const int lo = (ql[c * 32 + e] & 15) + (q5 && (qh[e] & (1 << 2 * c)) ? 16 : 0);
-                    const int hi = (ql[c * 32 + e] >> 4) + (q5 && (qh[e] & (2 << 2 * c)) ? 16 : 0);
-                    w[c * 64 + e]      = (double) half_at(b) * sc[2 * c] * lo - (double) half_at(b + 2) * mn[2 * c];
-                    w[c * 64 + 32 + e] = (double) half_at(b) * sc[2 * c + 1] * hi - (double) half_at(b + 2) * mn[2 * c + 1];
+                for (int g = 0; g < 4; ++g) for (int e = 0; e < 32; ++e) {
+                    const int lo = (ql[g * 32 + e] & 15) + (q5 && (qh[e] & (1 << 2 * g)) ? 16 : 0);
+                    const int hi = (ql[g * 32 + e] >> 4) + (q5 && (qh[e] & (2 << 2 * g)) ? 16 : 0);
+                    w[g * 64 + e]      = (double) half_at(b) * sc[2 * g] * lo - (double) half_at(b + 2) * mn[2 * g];
+                    w[g * 64 + 32 + e] = (double) half_at(b) * sc[2 * g + 1] * hi - (double) half_at(b + 2) * mn[2 * g + 1];
+                    c[i * 256 + g * 64 + e]      = -(double) half_at(b + 2) * mn[2 * g];
+                    c[i * 256 + g * 64 + 32 + e] = -(double) half_at(b + 2) * mn[2 * g + 1];
                 }
             }
             return (size_t) k / 256 * (q5 ? 176 : 144);
@@ -649,7 +657,10 @@ static size_t decode_row(int dt, const uint8_t* b, int k, double* w) {
                     const int8_t* sc = (const int8_t*) b + 192 + h * 8 + e / 16;
                     const int q[4] = { (ql[e] & 15) | (qh & 3) << 4, (ql[e + 32] & 15) | ((qh >> 2) & 3) << 4,
                                        (ql[e] >> 4) | ((qh >> 4) & 3) << 4, (ql[e + 32] >> 4) | (qh >> 6) << 4 };
-                    for (int g = 0; g < 4; ++g) w[h * 128 + g * 32 + e] = (double) half_at(b + 208) * sc[2 * g] * (q[g] - 32);
+                    for (int g = 0; g < 4; ++g) {
+                        w[h * 128 + g * 32 + e] = (double) half_at(b + 208) * sc[2 * g] * (q[g] - 32);
+                        c[i * 256 + h * 128 + g * 32 + e] = (double) half_at(b + 208) * sc[2 * g] * -32;
+                    }
                 }
             return (size_t) k / 256 * 210;
     }
@@ -667,7 +678,7 @@ static void suite_decode_oracle(void) {
         uint8_t* W = D[d].build(M, K, 3, dq, mn);
         int bad = 0; size_t rowb = 0;
         for (int i = 0; i < M; ++i) {
-            rowb = decode_row(D[d].dt, W + (size_t) i * rowb, K, w);
+            rowb = decode_row(D[d].dt, W + (size_t) i * rowb, K, w, NULL);
             for (int e = 0; e < K; ++e) if (!(fabs(w[e] - dq[i * K + e]) <= 1e-6 * fabs(w[e]) + 1e-9)) ++bad;
         }
         ++g_checks;
@@ -710,12 +721,12 @@ static void suite_decode(int dt, const char* name, int k) {
         jam_ref_fill(A, (size_t) k, 31 + (unsigned) act);
         if (act == 1) for (int e = 0; e < k; ++e) A[e] = 3.0f;                 /* every code pinned to 127 */
         if (act == 2) {                                                        /* ... signed as row 0's weights: */
-            decode_row(dt, W, k, w);                                           /* the largest dot there is */
+            decode_row(dt, W, k, w, NULL);                                     /* the largest dot there is */
             for (int e = 0; e < k; ++e) A[e] = w[e] < 0 ? -3.0f : 3.0f;
         }
         size_t rowb = 0;   /* a row's bytes, known after the first */
         for (int i = 0; i < M; ++i) {
-            rowb = decode_row(dt, W + (size_t) i * rowb, k, w);
+            rowb = decode_row(dt, W + (size_t) i * rowb, k, w, NULL);
             RQ[i] = RX[i] = L1[i] = 0;
             for (int b = 0; b < k / 32; ++b) {   /* the kernels' activation: int8 codes, a scale per 32 */
                 const float* a = A + b * 32;
@@ -752,6 +763,76 @@ static void suite_decode(int dt, const char* name, int k) {
         free(W);
     }
     free(A); free(w);
+}
+
+/* ---- prefill (n > 1): the same bytes, fills and bound, on the tiles and bands ----
+ * A kernel quantizes the activations to int8 with one scale per NG[g] elements, its own choice (32 for a
+ * row kernel, coarser or finer in a band), so the reference is the nearest of those requantized dots. */
+static const int NG[] = { 16, 32, 64, 128, 256 };
+enum { NNG = sizeof NG / sizeof *NG,
+       NR = 2 * NNG + 1 };   /* per NG: every weight on the codes, or its constant part on the float activations; then exact */
+static double g_mm_worst[JAM_Q1_0 + 1];
+/* The bands are as exact as a decode, 1e-6; the rows past a band's last group go through a float dot, which
+ * saturated same-sign weights take to 1.7e-5. A wrong code, bias or scale is still 1e-3 and up. */
+#define MM_TOL 4e-5
+
+static void suite_mm(int dt, const char* name, int n, int k) {
+    enum { M = 71 };   /* two 32-row bands and 7 rows: groups of 16, 8 and 4, and a tail of 3 */
+    float* A = malloc(4 * (size_t) n * k); double* w = malloc(8 * (size_t) k); double* wc = malloc(8 * (size_t) k); double* aq = malloc(8 * (size_t) NNG * n * k);
+    double* R = malloc(8 * (size_t) NR * M * n); double* L1 = malloc(8 * (size_t) M * n);
+    float* C = malloc(4 * (size_t) NCTX * M * n);
+    for (int f = 0; f < 6; ++f) for (int act = 0; act < 3; ++act) {
+        uint8_t* W = decode_fill(dt, M, k, f);
+        jam_ref_fill(A, (size_t) n * k, 41 + (unsigned) act);
+        const size_t rowb = decode_row(dt, W, k, w, NULL);
+        for (int j = 0; j < n && act; ++j) {   /* 1: every code pinned to 127; 2: signed as a row's weights */
+            if (act == 2) decode_row(dt, W + (size_t) (j % M) * rowb, k, w, NULL);
+            for (int e = 0; e < k; ++e) A[(size_t) j * k + e] = (act == 2 && w[e] < 0 ? -3.0f : 3.0f) * (float) (j + 1) / (float) n;
+        }
+        for (int g = 0; g < NNG; ++g) for (int j = 0; j < n; ++j) for (int b = 0; b < k / NG[g]; ++b) {
+            const float* a = A + (size_t) j * k + b * NG[g]; double* q = aq + ((size_t) g * n + j) * k + b * NG[g];
+            float amax = 0; for (int e = 0; e < NG[g]; ++e) if (fabsf(a[e]) > amax) amax = fabsf(a[e]);
+            const float dA = amax / 127.f, id = dA > 0 ? 1.f / dA : 0.f;
+            for (int e = 0; e < NG[g]; ++e) {
+                int qa = (int) lrintf(a[e] * id); if (qa > 127) qa = 127; else if (qa < -128) qa = -128;
+                q[e] = (double) qa * dA;
+            }
+        }
+        for (int i = 0; i < M; ++i) {
+            decode_row(dt, W + (size_t) i * rowb, k, w, wc);
+            for (int j = 0; j < n; ++j) {
+                double x = 0, l1 = 0;
+                for (int e = 0; e < k; ++e) { x += w[e] * A[(size_t) j * k + e]; l1 += fabs(w[e] * A[(size_t) j * k + e]); }
+                R[(size_t) (NR - 1) * M * n + (size_t) i * n + j] = x; L1[(size_t) i * n + j] = l1;
+                for (int g = 0; g < NNG; ++g) {
+                    const double* q = aq + ((size_t) g * n + j) * k; double s = 0, t = 0;
+                    for (int e = 0; e < k; ++e) { s += w[e] * q[e]; t += (w[e] - wc[e]) * q[e] + wc[e] * A[(size_t) j * k + e]; }
+                    R[((size_t) g * M + i) * n + j] = s; R[((size_t) (NNG + g) * M + i) * n + j] = t;
+                }
+            }
+        }
+        for (int c = 0; c < NCTX; ++c) {
+            float* Cc = C + (size_t) c * M * n;
+            ++g_checks;
+            int st = jam_mm(CTX[c].c, W, dt, k, A, JAM_F32, k, Cc, JAM_F32, M, M, n, k), bad = 0;
+            const int int8 = jam_context_isa(CTX[c].c) != JAM_ISA_GENERIC;
+            for (int i = 0; i < M; ++i) for (int j = 0; j < n; ++j) {
+                double err = INFINITY;
+                for (int g = 0; g < NR; ++g) { const double d = fabs(Cc[(size_t) j * M + i] - R[((size_t) g * M + i) * n + j]); if (d < err) err = d; }
+                if (L1[(size_t) i * n + j] > 0) err /= L1[(size_t) i * n + j];
+                if (int8 && err > g_mm_worst[dt]) g_mm_worst[dt] = err;
+                if (!(err <= (int8 ? MM_TOL : 1e-4))) ++bad;
+            }
+            for (int o = 0; o < c; ++o)   /* bits: the same level at another thread count */
+                if (jam_context_isa(CTX[o].c) == jam_context_isa(CTX[c].c) && memcmp(C + (size_t) o * M * n, Cc, 4 * (size_t) M * n)) ++bad;
+            if (st || bad) {
+                printf("  [FAIL] %-5s mm %-15s n=%d k=%d fill=%d act=%d bad=%d st=%d\n", name, CTX[c].lbl, n, k, f, act, bad, st);
+                ++g_fail;
+            }
+        }
+        free(W);
+    }
+    free(A); free(w); free(wc); free(aq); free(R); free(L1); free(C);
 }
 
 /* ---- API surface: contexts, options, errors, dispatch codes, the concurrency guard ----
@@ -1416,6 +1497,9 @@ int main(void) {
             suite_decode(D[d].dt, D[d].nm, 256); suite_decode(D[d].dt, D[d].nm, 1024); suite_decode(D[d].dt, D[d].nm, 4608);
             if (d < 4) suite_decode(D[d].dt, D[d].nm, 1120);   /* 35 blocks: the row kernel's 3 past its groups of 4 */
             printf("decode %-5s worst error %.2e of |w|.|a| (bound %.0e)\n", D[d].nm, g_decode_worst[D[d].dt], DECODE_TOL);
+            static const int N[] = { 2, 3, 5, 8, 13, 33 };   /* prefill: both sides of every tile, band and panel width */
+            for (unsigned i = 0; i < sizeof N / sizeof *N; ++i) { suite_mm(D[d].dt, D[d].nm, N[i], 256); suite_mm(D[d].dt, D[d].nm, N[i], 1024); }
+            printf("mm     %-5s worst error %.2e of |w|.|a| (bound %.0e)\n", D[d].nm, g_mm_worst[D[d].dt], MM_TOL);
         }
     }
     suite_band_path();  /* ARM: the prefill band runs for every format from 8 columns, seen in the fan-outs */
