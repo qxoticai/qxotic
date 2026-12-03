@@ -1308,22 +1308,23 @@ int main(void) {
     printf("jam comprehensive correctness - %d kernel contexts:\n   ", NCTX);
     for (int c=0;c<NCTX;c++) printf("%s%s", CTX[c].lbl, c==NCTX-1?"\n":" · ");
 
-    int F[][3] = {{1,1,1},{2,3,4},{7,5,3},{8,8,8},{13,9,17},{64,64,64},{100,99,97},{128,256,64},{257,128,33},{512,512,512}};
+    int F[][3] = {{1,1,1},{2,3,4},{7,5,3},{8,8,8},{13,9,17},{64,64,64},{100,99,97},{128,256,64},{257,128,33},{512,512,512},{9,2,56},{9,6,56}};
     int Q[][3] = {{1,1,32},{4,4,64},{7,5,32},{5,7,96},{13,9,160},{64,64,256},{100,99,128},{257,33,96},{129,127,512},{512,512,512},
-                  {16,7,64},{20,1,96},{20,3,96},{104,7,256},{40,5,128},{104,7,1024},{104,7,512},{50,6,1024}};
-                  /* multi-group (m>8) at n<8: small-n int8, plus n==1 packed MXFP4 decode */
+                  {16,7,64},{20,1,96},{20,3,96},{104,7,256},{40,5,128},{104,7,1024},{104,7,512},{50,6,1024},{12,2,64},{12,6,64}};
+                  /* multi-group (m>8) at n<8: small-n int8, plus n==1 packed MXFP4 decode. Every suite has n = 2
+                   * and 6: a kernel tiling 4 columns has a 2-column tail of its own, which no other n reaches. */
     for (unsigned s=0;s<sizeof F/sizeof*F;++s) suite_f32(F[s][0],F[s][1],F[s][2]);
     for (unsigned s=0;s<sizeof Q/sizeof*Q;++s) suite_q8(Q[s][0],Q[s][1],Q[s][2]);
     for (unsigned s=0;s<sizeof Q/sizeof*Q;++s) suite_mxfp4(Q[s][0],Q[s][1],Q[s][2]);   /* same shapes */
-    int NV[][3] = {{1,1,64},{4,4,128},{7,5,64},{5,7,192},{13,9,256},{64,64,256},{100,99,128},{257,33,64},{129,127,512},{512,512,512}};
+    int NV[][3] = {{1,1,64},{4,4,128},{7,5,64},{5,7,192},{13,9,256},{64,64,256},{100,99,128},{257,33,64},{129,127,512},{512,512,512},{12,2,64},{12,6,64}};
     for (unsigned s=0;s<sizeof NV/sizeof*NV;++s) suite_nvfp4(NV[s][0],NV[s][1],NV[s][2]);   /* NVFP4 GGUF (k%64) */
     int Q1[][3] = {{1,1,128},{4,4,128},{7,5,128},{5,7,384},{13,9,256},{64,64,256},{100,99,128},{257,33,128},{129,127,512},{512,512,512},
-                   {7,16,5120},{16,512,5120},{33,64,5120},{49,512,128},{2,9,384},{31,8,1280},{104,7,512}};
+                   {7,16,5120},{16,512,5120},{33,64,5120},{49,512,128},{2,9,384},{31,8,1280},{104,7,512},{12,2,128},{12,6,128}};
                    /* band shapes: k=5120 (Bonsai), n=16/64/512, m tails 1..15 (scalar-tail + partial bands) */
     for (unsigned s=0;s<sizeof Q1/sizeof*Q1;++s) suite_q1_0(Q1[s][0],Q1[s][1],Q1[s][2]);   /* Q1_0 GGML (k%128) */
     int Q2[][3] = {{1,1,64},{4,4,128},{7,5,64},{5,7,192},{13,9,256},{64,64,256},{100,99,128},{257,33,64},{129,127,512},
                    {512,512,512},{7,16,2560},{16,512,2560},{33,64,9216},{49,512,64},{31,8,1280},{104,7,512},
-                   {101,1,2560},{257,1,9216}};
+                   {101,1,2560},{257,1,9216},{12,2,128},{12,6,128}};
                    /* band shapes: k=2560/9216 (Bonsai 2 4B), n=16/64/512, m tails, a ragged last 256-stretch;
                     * n=1 at the same widths for the decode GEMVs */
     for (unsigned s=0;s<sizeof Q2/sizeof*Q2;++s) {
@@ -1333,7 +1334,7 @@ int main(void) {
         suite_lowbit(JAM_PTQ1_0, "PTQ1_0", Q2[s][0],Q2[s][1],Q2[s][2]);
     }
     int KQ[][3] = {{16,8,256},{32,16,512},{64,33,256},{17,5,256},{128,64,768},{257,40,256},
-                   {64,1,512},{4,1,256},{36,5,256},{36,16,256}};
+                   {64,1,512},{4,1,256},{36,5,256},{36,16,256},{20,2,256},{20,6,256}};
                    /* k%256, n</>=8, m tail, n==1 (packed decode gemvs). The 17/257-row shapes
                     * skip the packed arm (m%4), so {4,1}/{36,*} are what reach the packed edges:
                     * single-group gemv, small-n packed prefill (n-tail as the ONLY columns), and
@@ -1342,12 +1343,15 @@ int main(void) {
     for (unsigned s=0;s<sizeof KQ/sizeof*KQ;++s) suite_kquant(jam_ref_make_q6k, JAM_Q6_K, "Q6_K", KQ[s][0],KQ[s][1],KQ[s][2]);
     for (unsigned s=0;s<sizeof KQ/sizeof*KQ;++s) suite_kquant(jam_ref_make_q5k, JAM_Q5_K, "Q5_K", KQ[s][0],KQ[s][1],KQ[s][2]);
     int Q40[][3] = {{16,8,32},{32,16,64},{64,33,256},{17,5,128},{128,64,512},{257,40,32},
-                    {64,1,512},{4,1,64},{36,5,128},{36,16,64}};
+                    {64,1,512},{4,1,64},{36,5,128},{36,16,64},{20,2,64},{20,6,64}};
                     /* Q4_0: k%32. n==1 makes the packed Q4_0 decode gemv a unit-tested kernel
                      * (it was e2e-only); {4,1}/{36,*} mirror the KQ packed edge shapes. */
     for (unsigned s=0;s<sizeof Q40/sizeof*Q40;++s) suite_kquant(jam_ref_make_q4_0, JAM_Q4_0, "Q4_0", Q40[s][0],Q40[s][1],Q40[s][2]);
     for (unsigned s=0;s<sizeof Q40/sizeof*Q40;++s) suite_kquant(jam_ref_make_q5_0, JAM_Q5_0, "Q5_0", Q40[s][0],Q40[s][1],Q40[s][2]);
-    int DN[][3] = {{16,8,64},{32,16,128},{64,33,256},{17,5,48},{128,64,512},{40,7,80},{16,8,40},{33,9,24}};  /* k%16==0 (fast) + %16!=0 (floor) */
+    int DN[][3] = {{16,8,64},{32,16,128},{64,33,256},{17,5,48},{128,64,512},{40,7,80},{16,8,40},{33,9,24},{12,2,48},{12,6,40},
+                   {13,7,96},{13,2,64},{13,1,96},{19,21,64}};
+    /* k%16==0 (fast) + %16!=0 (floor); n < 8 with k%32==0 is the direct vdpbf16ps tile, and 19x21 the packed
+     * panel's single-row tail past its 16th column */
     for (unsigned s=0;s<sizeof DN/sizeof*DN;++s) suite_dense(JAM_F16,  "F16",  DN[s][0],DN[s][1],DN[s][2]);
     for (unsigned s=0;s<sizeof DN/sizeof*DN;++s) suite_dense(JAM_BF16, "BF16", DN[s][0],DN[s][1],DN[s][2]);
 
