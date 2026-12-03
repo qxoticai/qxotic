@@ -14,7 +14,6 @@ import com.qxotic.jinfer.Views;
 import com.qxotic.jota.DataType;
 import com.qxotic.jota.memory.MemoryAllocator;
 import com.qxotic.jota.memory.MemoryView;
-import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.ref.Reference;
@@ -37,18 +36,6 @@ public final class FlashAttention {
     static final int Br = 64;
 
     static final int Bc = 64;
-
-    /**
-     * Query-row tile width for the register-tiled QK^T / PV kernels: each key/value vector is
-     * loaded (and F16-decoded) once and reused across QT consecutive query rows. Kept at 4 (not 8)
-     * because native-image expands the Vector API per method only under a bounded op count: 8
-     * accumulators + per-key f16 decode overflow that budget and the whole tile compiles to BOXED
-     * vectors (~15x slower, measured) - slower than the per-position rolling fallback. The tiles
-     * are therefore @NeverInline: each is its own expansion unit, and the caller's size no longer
-     * counts against them. 4 live accumulators stay register-resident and intrinsified (same width
-     * as the rolling 4x4 tile), still giving 4x key/value decode reuse over the rolling path's 1x.
-     */
-    static final int QT = 4;
 
     /**
      * A K/V source: F32 or F16, extracted once at kernel entry (the old {@code instanceof
@@ -75,30 +62,57 @@ public final class FlashAttention {
     }
 
     /**
-     * Per-slot scratch: the Br×Bc score tile, per-row running max/sum, and per-block K/V offsets.
+     * Per-slot scratch: on-heap L1-friendly score, running softmax stats, packed Q/O, transposed K
+     * panel, and staged K/V block arrays.
      */
     static final class Buffers {
-        final float[] s = new float[Br * Bc];
-        final float[] m = new float[Br];
-        final double[] l = new double[Br];
-        final long[] kvOff = new long[Bc];
-        MemorySegment kDec, vDec; // F16-cache block decode scratch, grown to Bc*headSize
-        Raw kDecRaw, vDecRaw;
+        float[] s = new float[Br * Bc];
+        float[] m = new float[Br];
+        double[] l = new double[Br];
+        long[] kvOff = new long[Bc];
+        float[] qBuf = new float[0];
+        float[] oBuf = new float[0];
+        float[] kPanel = new float[0];
+        float[] kvTmp = new float[0];
 
-        Raw kDec(int capacity) {
-            if (kDec == null || kDec.byteSize() < (long) capacity * Float.BYTES) {
-                kDec = Arena.ofAuto().allocate((long) capacity * Float.BYTES, 64);
-                kDecRaw = new Raw(Segments.vectorSegment(kDec), Segments.vectorBase(kDec));
-            }
-            return kDecRaw;
+        float[] ensureS(int cap) {
+            if (s.length < cap) s = new float[cap];
+            return s;
         }
 
-        Raw vDec(int capacity) {
-            if (vDec == null || vDec.byteSize() < (long) capacity * Float.BYTES) {
-                vDec = Arena.ofAuto().allocate((long) capacity * Float.BYTES, 64);
-                vDecRaw = new Raw(Segments.vectorSegment(vDec), Segments.vectorBase(vDec));
-            }
-            return vDecRaw;
+        float[] ensureM(int cap) {
+            if (m.length < cap) m = new float[cap];
+            return m;
+        }
+
+        double[] ensureL(int cap) {
+            if (l.length < cap) l = new double[cap];
+            return l;
+        }
+
+        long[] ensureKvOff(int cap) {
+            if (kvOff.length < cap) kvOff = new long[cap];
+            return kvOff;
+        }
+
+        float[] ensureQBuf(int cap) {
+            if (qBuf.length < cap) qBuf = new float[cap];
+            return qBuf;
+        }
+
+        float[] ensureOBuf(int cap) {
+            if (oBuf.length < cap) oBuf = new float[cap];
+            return oBuf;
+        }
+
+        float[] ensureKPanel(int cap) {
+            if (kPanel.length < cap) kPanel = new float[cap];
+            return kPanel;
+        }
+
+        float[] ensureKvTmp(int cap) {
+            if (kvTmp.length < cap) kvTmp = new float[cap];
+            return kvTmp;
         }
     }
 
@@ -115,31 +129,31 @@ public final class FlashAttention {
         static final ThreadLocal<float[]> SOFTMAX_ROW = ThreadLocal.withInitial(() -> new float[0]);
     }
 
+    @AlwaysInline("hot scalar helper in attention inner loops")
     static Buffers buffers(int slot) {
         Buffers b = SlotBuffers.BUFFERS[slot];
         if (b == null) SlotBuffers.BUFFERS[slot] = b = new Buffers(); // one writer per slot
         return b;
     }
 
-    /**
-     * Decodes an F16 cache run into F32 scratch ONCE per kv-block. The F16 tile paths converted
-     * every key per row-tile (Br/QT times) through the castShape pipeline - the measured 15x
-     * cache-leg tax on F16-cache models. Decoding first runs the fast F32 tiles; f16->f32 uses the
-     * SAME vector converter (exact on every half), so results are bit-identical to the direct F16
-     * tiles.
-     */
+    /** Decodes {@code nKeys} strided F16 K/V rows into contiguous {@code float[]} scratch. */
     @NeverInline("a memory-in, memory-out decode: its own Vector API expansion unit in the image")
-    static void decodeF16Run(Src src, long[] kvOff, int count, int headSize, Raw dst) {
+    static void decodeF16LinearToArray(
+            Raw src,
+            long baseElemOff,
+            long rowStride,
+            int nKeys,
+            int headSize,
+            float[] dst,
+            int dstRow0) {
+        MemorySegment sSeg = src.vseg();
+        long sBase = src.vbase();
         if (!Segments.USE_VECTOR_API) {
-            for (int j = 0; j < count; j++) {
-                long so = kvOff[j];
-                long dstByte = dst.vbase() + (long) j * headSize * Float.BYTES;
+            for (int j = 0; j < nKeys; j++) {
+                long rowByte = sBase + (baseElemOff + (long) j * rowStride) * F16_BYTES;
+                int dstBase = (dstRow0 + j) * headSize;
                 for (int d = 0; d < headSize; d++) {
-                    writeFloat(
-                            dst.vseg(),
-                            dst.vbase() + ((long) j * headSize + d) * Float.BYTES,
-                            readFloat16(
-                                    src.raw().vseg(), src.raw().vbase() + (so + d) * F16_BYTES));
+                    dst[dstBase + d] = readFloat16(sSeg, rowByte + (long) d * F16_BYTES);
                 }
             }
             return;
@@ -147,22 +161,275 @@ public final class FlashAttention {
         var sp = Segments.F_SPECIES;
         int len = sp.length();
         int bound = sp.loopBound(headSize);
-        for (int j = 0; j < count; j++) {
-            long so = kvOff[j];
-            long dstByte = dst.vbase() + (long) j * headSize * Float.BYTES;
+        for (int j = 0; j < nKeys; j++) {
+            long rowByte = sBase + (baseElemOff + (long) j * rowStride) * F16_BYTES;
+            int dstBase = (dstRow0 + j) * headSize;
             for (int d = 0; d < bound; d += len) {
-                loadF16(src.raw(), so + d)
-                        .intoMemorySegment(
-                                dst.vseg(),
-                                dstByte + (long) d * Float.BYTES,
-                                ByteOrder.LITTLE_ENDIAN);
+                Convert.f16ToF32Vector(sSeg, rowByte + (long) d * F16_BYTES)
+                        .intoArray(dst, dstBase + d);
             }
             for (int d = bound; d < headSize; d++) {
-                writeFloat(
-                        dst.vseg(),
-                        dst.vbase() + ((long) j * headSize + d) * Float.BYTES,
-                        readFloat16(src.raw().vseg(), src.raw().vbase() + (so + d) * F16_BYTES));
+                dst[dstBase + d] = readFloat16(sSeg, rowByte + (long) d * F16_BYTES);
             }
+        }
+    }
+
+    /** Decodes {@code nKeys} indexed F16 K/V rows into contiguous {@code float[]} scratch. */
+    @NeverInline("a memory-in, memory-out decode: its own Vector API expansion unit in the image")
+    static void decodeF16ToArray(
+            Raw src,
+            long[] kvOff,
+            int runStart,
+            int nKeys,
+            int headSize,
+            float[] dst,
+            int dstRow0) {
+        MemorySegment sSeg = src.vseg();
+        long sBase = src.vbase();
+        if (!Segments.USE_VECTOR_API) {
+            for (int j = 0; j < nKeys; j++) {
+                long rowByte = sBase + kvOff[runStart + j] * F16_BYTES;
+                int dstBase = (dstRow0 + j) * headSize;
+                for (int d = 0; d < headSize; d++) {
+                    dst[dstBase + d] = readFloat16(sSeg, rowByte + (long) d * F16_BYTES);
+                }
+            }
+            return;
+        }
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int bound = sp.loopBound(headSize);
+        for (int j = 0; j < nKeys; j++) {
+            long rowByte = sBase + kvOff[runStart + j] * F16_BYTES;
+            int dstBase = (dstRow0 + j) * headSize;
+            for (int d = 0; d < bound; d += len) {
+                Convert.f16ToF32Vector(sSeg, rowByte + (long) d * F16_BYTES)
+                        .intoArray(dst, dstBase + d);
+            }
+            for (int d = bound; d < headSize; d++) {
+                dst[dstBase + d] = readFloat16(sSeg, rowByte + (long) d * F16_BYTES);
+            }
+        }
+    }
+
+    /** Copies {@code nKeys} strided F32 K/V rows into contiguous {@code float[]} scratch. */
+    private static void copyF32LinearToArray(
+            Raw src,
+            long baseElemOff,
+            long rowStride,
+            int nKeys,
+            int headSize,
+            float[] dst,
+            int dstRow0) {
+        MemorySegment sSeg = src.vseg();
+        long sBase = src.vbase();
+        for (int j = 0; j < nKeys; j++) {
+            long rowByte = sBase + (baseElemOff + (long) j * rowStride) * Float.BYTES;
+            MemorySegment.copy(sSeg, FLOAT_LE, rowByte, dst, (dstRow0 + j) * headSize, headSize);
+        }
+    }
+
+    /** Copies {@code nKeys} indexed F32 K/V rows into contiguous {@code float[]} scratch. */
+    private static void copyF32ToArray(
+            Raw src,
+            long[] kvOff,
+            int runStart,
+            int nKeys,
+            int headSize,
+            float[] dst,
+            int dstRow0) {
+        MemorySegment sSeg = src.vseg();
+        long sBase = src.vbase();
+        for (int j = 0; j < nKeys; j++) {
+            long rowByte = sBase + kvOff[runStart + j] * Float.BYTES;
+            MemorySegment.copy(sSeg, FLOAT_LE, rowByte, dst, (dstRow0 + j) * headSize, headSize);
+        }
+    }
+
+    /**
+     * Decodes {@code nKeys} strided F16 V rows into {@code d}-blocked {@code
+     * [headSize/64][totalRows][64]} scratch so each 64-dim block stays contiguous and
+     * L1d-conflict-free during PV.
+     */
+    @NeverInline("a memory-in, memory-out decode: its own Vector API expansion unit in the image")
+    static void decodeF16LinearToVBlocks(
+            Raw src,
+            long baseElemOff,
+            long rowStride,
+            int nKeys,
+            int headSize,
+            float[] dst,
+            int dstRow0,
+            int totalRows) {
+        MemorySegment sSeg = src.vseg();
+        long sBase = src.vbase();
+        int nBlocks = headSize >> 6;
+        int blockElems = totalRows * 64;
+        for (int j = 0; j < nKeys; j++) {
+            long rowByte = sBase + (baseElemOff + (long) j * rowStride) * F16_BYTES;
+            int rowOff = (dstRow0 + j) * 64;
+            for (int db = 0, d = 0; db < nBlocks; db++, d += 64) {
+                int dstIdx = db * blockElems + rowOff;
+                for (int off = 0; off < 64; off += 16) {
+                    Convert.f16ToF32Vector(sSeg, rowByte + (long) (d + off) * F16_BYTES)
+                            .intoArray(dst, dstIdx + off);
+                }
+            }
+        }
+    }
+
+    /** Indexed F16 decode into {@code [headSize/64][totalRows][64]} scratch. */
+    @NeverInline("a memory-in, memory-out decode: its own Vector API expansion unit in the image")
+    static void decodeF16ToVBlocks(
+            Raw src,
+            long[] kvOff,
+            int runStart,
+            int nKeys,
+            int headSize,
+            float[] dst,
+            int dstRow0,
+            int totalRows) {
+        MemorySegment sSeg = src.vseg();
+        long sBase = src.vbase();
+        int nBlocks = headSize >> 6;
+        int blockElems = totalRows * 64;
+        for (int j = 0; j < nKeys; j++) {
+            long rowByte = sBase + kvOff[runStart + j] * F16_BYTES;
+            int rowOff = (dstRow0 + j) * 64;
+            for (int db = 0, d = 0; db < nBlocks; db++, d += 64) {
+                int dstIdx = db * blockElems + rowOff;
+                for (int off = 0; off < 64; off += 16) {
+                    Convert.f16ToF32Vector(sSeg, rowByte + (long) (d + off) * F16_BYTES)
+                            .intoArray(dst, dstIdx + off);
+                }
+            }
+        }
+    }
+
+    /** Strided F32 copy into {@code [headSize/64][totalRows][64]} scratch. */
+    private static void copyF32LinearToVBlocks(
+            Raw src,
+            long baseElemOff,
+            long rowStride,
+            int nKeys,
+            int headSize,
+            float[] dst,
+            int dstRow0,
+            int totalRows) {
+        MemorySegment sSeg = src.vseg();
+        long sBase = src.vbase();
+        int nBlocks = headSize >> 6;
+        int blockElems = totalRows * 64;
+        for (int j = 0; j < nKeys; j++) {
+            long rowByte = sBase + (baseElemOff + (long) j * rowStride) * Float.BYTES;
+            int rowOff = (dstRow0 + j) * 64;
+            for (int db = 0, d = 0; db < nBlocks; db++, d += 64) {
+                MemorySegment.copy(
+                        sSeg,
+                        FLOAT_LE,
+                        rowByte + (long) d * Float.BYTES,
+                        dst,
+                        db * blockElems + rowOff,
+                        64);
+            }
+        }
+    }
+
+    /** Indexed F32 copy into {@code [headSize/64][totalRows][64]} scratch. */
+    private static void copyF32ToVBlocks(
+            Raw src,
+            long[] kvOff,
+            int runStart,
+            int nKeys,
+            int headSize,
+            float[] dst,
+            int dstRow0,
+            int totalRows) {
+        MemorySegment sSeg = src.vseg();
+        long sBase = src.vbase();
+        int nBlocks = headSize >> 6;
+        int blockElems = totalRows * 64;
+        for (int j = 0; j < nKeys; j++) {
+            long rowByte = sBase + kvOff[runStart + j] * Float.BYTES;
+            int rowOff = (dstRow0 + j) * 64;
+            for (int db = 0, d = 0; db < nBlocks; db++, d += 64) {
+                MemorySegment.copy(
+                        sSeg,
+                        FLOAT_LE,
+                        rowByte + (long) d * Float.BYTES,
+                        dst,
+                        db * blockElems + rowOff,
+                        64);
+            }
+        }
+    }
+
+    /**
+     * Packs {@code nRows} query rows into contiguous {@code dst}, pre-multiplied by {@code scale}.
+     */
+    @NeverInline("a memory-in, memory-out pack: its own Vector API expansion unit in the image")
+    static void packScaledQToArray(
+            Raw q,
+            int qRow0,
+            int qStride,
+            int hHead,
+            int nRows,
+            int headSize,
+            float scale,
+            float[] dst,
+            int dstRow0) {
+        MemorySegment qSeg = q.vseg();
+        long qBase = q.vbase();
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int bound = sp.loopBound(headSize);
+        FloatVector vScale = FloatVector.broadcast(sp, scale);
+        for (int i = 0; i < nRows; i++) {
+            long srcByte = qBase + ((long) (qRow0 + i) * qStride + hHead) * Float.BYTES;
+            int dstBase = (dstRow0 + i) * headSize;
+            for (int d = 0; d < bound; d += len) {
+                FloatVector.fromMemorySegment(sp, qSeg, srcByte + (long) d * Float.BYTES, LE)
+                        .mul(vScale)
+                        .intoArray(dst, dstBase + d);
+            }
+            for (int d = bound; d < headSize; d++) {
+                dst[dstBase + d] = readFloat(qSeg, srcByte + (long) d * Float.BYTES) * scale;
+            }
+        }
+    }
+
+    /** Scales {@code out[off, off + headSize)} in place by {@code scale}. */
+    @NeverInline("a memory-in, memory-out rescale: its own Vector API expansion unit in the image")
+    static void normalizeArray(float[] out, int off, int headSize, float scale) {
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int bound = sp.loopBound(headSize);
+        FloatVector vScale = FloatVector.broadcast(sp, scale);
+        for (int d = 0; d < bound; d += len) {
+            FloatVector.fromArray(sp, out, off + d).mul(vScale).intoArray(out, off + d);
+        }
+        for (int d = bound; d < headSize; d++) {
+            out[off + d] *= scale;
+        }
+    }
+
+    /** Writes {@code src[srcOff, srcOff + headSize) * scale} into {@code dst[dstElemOff, ...)}. */
+    @NeverInline("a memory-in, memory-out store: its own Vector API expansion unit in the image")
+    static void storeNormalized(
+            float[] src, int srcOff, Raw dst, long dstElemOff, int headSize, float scale) {
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int bound = sp.loopBound(headSize);
+        FloatVector vScale = FloatVector.broadcast(sp, scale);
+        MemorySegment dSeg = dst.vseg();
+        long dBase = dst.vbase() + dstElemOff * Float.BYTES;
+        for (int d = 0; d < bound; d += len) {
+            FloatVector.fromArray(sp, src, srcOff + d)
+                    .mul(vScale)
+                    .intoMemorySegment(dSeg, dBase + (long) d * Float.BYTES, LE);
+        }
+        for (int d = bound; d < headSize; d++) {
+            writeFloat(dSeg, dBase + (long) d * Float.BYTES, src[srcOff + d] * scale);
         }
     }
 
@@ -203,18 +470,30 @@ public final class FlashAttention {
     private static final ValueLayout.OfFloat FLOAT_LE = ValueLayout.JAVA_FLOAT_UNALIGNED;
 
     /** Max over {@code S[base, base+n)} - the block row max feeding the online rescale. */
+    @NeverInline("memory-in scalar-out vector reduction: its own expansion unit")
     static float rowMax(float[] S, int base, int n) {
         int j = 0;
         float max = Float.NEGATIVE_INFINITY;
         if (Segments.USE_VECTOR_API) {
             var sp = Segments.F_SPECIES;
+            int len = sp.length();
             int bound = sp.loopBound(n);
             if (bound > 0) {
-                FloatVector acc = FloatVector.broadcast(sp, Float.NEGATIVE_INFINITY);
-                for (; j < bound; j += sp.length()) {
-                    acc = acc.max(FloatVector.fromArray(sp, S, base + j));
+                FloatVector acc0 = FloatVector.broadcast(sp, Float.NEGATIVE_INFINITY);
+                int twoLen = 2 * len;
+                if (bound >= twoLen) {
+                    FloatVector acc1 = acc0;
+                    int bound2 = bound - len;
+                    for (; j < bound2; j += twoLen) {
+                        acc0 = acc0.max(FloatVector.fromArray(sp, S, base + j));
+                        acc1 = acc1.max(FloatVector.fromArray(sp, S, base + j + len));
+                    }
+                    acc0 = acc0.max(acc1);
                 }
-                max = acc.reduceLanes(VectorOperators.MAX);
+                for (; j < bound; j += len) {
+                    acc0 = acc0.max(FloatVector.fromArray(sp, S, base + j));
+                }
+                max = acc0.reduceLanes(VectorOperators.MAX);
             }
         }
         for (; j < n; j++) max = Math.max(max, S[base + j]);
@@ -227,6 +506,7 @@ public final class FlashAttention {
      * Math.exp} that used to dominate long-context prefill (measured 2.7ns per score; this is
      * ~0.3ns).
      */
+    @NeverInline("memory-in memory-out vector exp: its own expansion unit")
     static double expRowInPlace(float[] S, int base, int n, float max) {
         int j = 0;
         double sum = 0;
@@ -398,478 +678,13 @@ public final class FlashAttention {
         }
     }
 
-    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
-    private static void pvTileF16(
-            Raw out,
-            Raw value,
-            long[] kvOff,
-            int runStart,
-            int nKeys,
-            float[] P,
-            int bound,
-            int ob0,
-            int ob1,
-            int ob2,
-            int ob3,
-            int p0,
-            int p1,
-            int p2,
-            int p3) {
-        // The species is read from the constant here, NOT taken as a parameter: a species that
-        // arrives as an argument is only constant while this method is inlined, and the moment the
-        // JIT compiles the tile standalone every FloatVector.broadcast below de-intrinsifies into
-        // an allocating FloatSpecies.broadcastBits. Reading Segments.F_SPECIES keeps the broadcast
-        // a register splat whatever the inliner decides.
-        var sp = Segments.F_SPECIES;
-        int len = sp.length();
-        // Native image: the f16->f32 conversion chain fused into the fma accumulation defeats the
-        // AOT Vector API expansion for this graph (the whole component stays boxed; the same code
-        // expands fine in isolation). Routing the converted vector through a tiny L1-hot scratch
-        // array splits the dataflow into two independently-expandable components. JVM JIT expands
-        // the fused form fine, so this detour is image-only.
-        float[] conv = Segments.IN_NATIVE_IMAGE ? new float[len] : null;
-        for (int d = 0; d < bound; d += len) {
-            FloatVector o0 = loadF32(out, ob0 + d),
-                    o1 = loadF32(out, ob1 + d),
-                    o2 = loadF32(out, ob2 + d),
-                    o3 = loadF32(out, ob3 + d);
-            for (int k = 0; k < nKeys; k++) {
-                int col = runStart + k;
-                FloatVector v;
-                if (Segments.IN_NATIVE_IMAGE) {
-                    loadF16(value, kvOff[col] + d).intoArray(conv, 0);
-                    v = FloatVector.fromArray(sp, conv, 0);
-                } else {
-                    v = loadF16(value, kvOff[col] + d);
-                }
-                o0 = v.fma(FloatVector.broadcast(sp, P[p0 + col]), o0);
-                o1 = v.fma(FloatVector.broadcast(sp, P[p1 + col]), o1);
-                o2 = v.fma(FloatVector.broadcast(sp, P[p2 + col]), o2);
-                o3 = v.fma(FloatVector.broadcast(sp, P[p3 + col]), o3);
-            }
-            o0.intoMemorySegment(
-                    out.vseg(),
-                    out.vbase() + (long) (ob0 + d) * Float.BYTES,
-                    ByteOrder.LITTLE_ENDIAN);
-            o1.intoMemorySegment(
-                    out.vseg(),
-                    out.vbase() + (long) (ob1 + d) * Float.BYTES,
-                    ByteOrder.LITTLE_ENDIAN);
-            o2.intoMemorySegment(
-                    out.vseg(),
-                    out.vbase() + (long) (ob2 + d) * Float.BYTES,
-                    ByteOrder.LITTLE_ENDIAN);
-            o3.intoMemorySegment(
-                    out.vseg(),
-                    out.vbase() + (long) (ob3 + d) * Float.BYTES,
-                    ByteOrder.LITTLE_ENDIAN);
-        }
-    }
-
-    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
-    private static void pvTileF32(
-            Raw out,
-            Raw value,
-            long[] kvOff,
-            int runStart,
-            int nKeys,
-            float[] P,
-            int bound,
-            int ob0,
-            int ob1,
-            int ob2,
-            int ob3,
-            int p0,
-            int p1,
-            int p2,
-            int p3) {
-        // constant species, not a parameter - see pvTileF16
-        var sp = Segments.F_SPECIES;
-        int len = sp.length();
-        for (int d = 0; d < bound; d += len) {
-            FloatVector o0 = loadF32(out, ob0 + d),
-                    o1 = loadF32(out, ob1 + d),
-                    o2 = loadF32(out, ob2 + d),
-                    o3 = loadF32(out, ob3 + d);
-            for (int k = 0; k < nKeys; k++) {
-                int col = runStart + k;
-                FloatVector v = loadF32(value, kvOff[col] + d);
-                o0 = v.fma(FloatVector.broadcast(sp, P[p0 + col]), o0);
-                o1 = v.fma(FloatVector.broadcast(sp, P[p1 + col]), o1);
-                o2 = v.fma(FloatVector.broadcast(sp, P[p2 + col]), o2);
-                o3 = v.fma(FloatVector.broadcast(sp, P[p3 + col]), o3);
-            }
-            o0.intoMemorySegment(
-                    out.vseg(),
-                    out.vbase() + (long) (ob0 + d) * Float.BYTES,
-                    ByteOrder.LITTLE_ENDIAN);
-            o1.intoMemorySegment(
-                    out.vseg(),
-                    out.vbase() + (long) (ob1 + d) * Float.BYTES,
-                    ByteOrder.LITTLE_ENDIAN);
-            o2.intoMemorySegment(
-                    out.vseg(),
-                    out.vbase() + (long) (ob2 + d) * Float.BYTES,
-                    ByteOrder.LITTLE_ENDIAN);
-            o3.intoMemorySegment(
-                    out.vseg(),
-                    out.vbase() + (long) (ob3 + d) * Float.BYTES,
-                    ByteOrder.LITTLE_ENDIAN);
-        }
-    }
-
-    @AlwaysInline(
-            "hot Vector API helper: escaping FloatVector boxes per call (see"
-                    + " hotspot_compile_commands)")
-    private static FloatVector loadF32(Raw t, long off) {
-        return FloatVector.fromMemorySegment(
-                Segments.F_SPECIES,
-                t.vseg(),
-                t.vbase() + off * Float.BYTES,
-                ByteOrder.LITTLE_ENDIAN);
-    }
-
-    /** Decode F_SPECIES.length() consecutive F16 values to an F32 vector (IEEE half -> single). */
-    @AlwaysInline(
-            "hot Vector API helper: escaping FloatVector boxes per call (see"
-                    + " hotspot_compile_commands)")
-    private static FloatVector loadF16(Raw t, long off) {
-        return Convert.f16ToF32Vector(t.vseg(), t.vbase() + off * F16_BYTES);
-    }
-
-    /**
-     * Fully-unrolled QK^T for the ubiquitous headSize=64 on 512-bit lanes. The generic path's
-     * dimension loop runs only FOUR iterations per key, so compare/branch/addressing bookkeeping
-     * rivals its 16 FMAs (perf: the two hottest instructions in the prefill lambda were a cmp and a
-     * mov, not FMAs). Here the query vectors are hoisted across the key loop and the key body is
-     * branch-free. F32 keys only: the prefill decodes its F16 cache to F32 scratch before QK
-     * (decodeF16Run, its own expansion unit), so this tile never carries the conversion chain.
-     * Accumulation order matches the generic path exactly - scores are bit-identical.
-     */
-    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
-    private static void qkTile64F32(
-            Raw q,
-            int qb0,
-            int qStride,
-            Raw key,
-            long[] kvOff,
-            int runStart,
-            int nKeys,
-            float scale,
-            float[] S,
-            int sRow0,
-            int BcRows) {
-        int qb1 = qb0 + qStride, qb2 = qb0 + 2 * qStride, qb3 = qb0 + 3 * qStride;
-        FloatVector q00 = loadF32(q, qb0),
-                q01 = loadF32(q, qb0 + 16),
-                q02 = loadF32(q, qb0 + 32),
-                q03 = loadF32(q, qb0 + 48);
-        FloatVector q10 = loadF32(q, qb1),
-                q11 = loadF32(q, qb1 + 16),
-                q12 = loadF32(q, qb1 + 32),
-                q13 = loadF32(q, qb1 + 48);
-        FloatVector q20 = loadF32(q, qb2),
-                q21 = loadF32(q, qb2 + 16),
-                q22 = loadF32(q, qb2 + 32),
-                q23 = loadF32(q, qb2 + 48);
-        FloatVector q30 = loadF32(q, qb3),
-                q31 = loadF32(q, qb3 + 16),
-                q32 = loadF32(q, qb3 + 32),
-                q33 = loadF32(q, qb3 + 48);
-        for (int k = 0; k < nKeys; k++) {
-            long ko = kvOff[runStart + k];
-            FloatVector k0 = loadF32(key, ko),
-                    k1 = loadF32(key, ko + 16),
-                    k2 = loadF32(key, ko + 32),
-                    k3 = loadF32(key, ko + 48);
-            FloatVector a0 = q00.mul(k0);
-            a0 = q01.fma(k1, a0);
-            a0 = q02.fma(k2, a0);
-            a0 = q03.fma(k3, a0);
-            FloatVector a1 = q10.mul(k0);
-            a1 = q11.fma(k1, a1);
-            a1 = q12.fma(k2, a1);
-            a1 = q13.fma(k3, a1);
-            FloatVector a2 = q20.mul(k0);
-            a2 = q21.fma(k1, a2);
-            a2 = q22.fma(k2, a2);
-            a2 = q23.fma(k3, a2);
-            FloatVector a3 = q30.mul(k0);
-            a3 = q31.fma(k1, a3);
-            a3 = q32.fma(k2, a3);
-            a3 = q33.fma(k3, a3);
-            int col = runStart + k;
-            S[sRow0 + col] = a0.reduceLanes(VectorOperators.ADD) * scale;
-            S[sRow0 + BcRows + col] = a1.reduceLanes(VectorOperators.ADD) * scale;
-            S[sRow0 + 2 * BcRows + col] = a2.reduceLanes(VectorOperators.ADD) * scale;
-            S[sRow0 + 3 * BcRows + col] = a3.reduceLanes(VectorOperators.ADD) * scale;
-        }
-    }
-
-    /**
-     * ONE query row of the tile's exact math (single accumulator, ascending chunks, reduce, scalar
-     * tail) - the partial row-group fallback ({@code qr < QT}). It must be BIT-IDENTICAL to a tile
-     * row: rows land in full or partial groups depending on the chunk shape, and a fallback that
-     * rounds differently (q.dot's multi-accumulator order) leaks the chunk shape into the scores -
-     * caught by Qwen35CacheRun's cached-vs-uncached reply gate when the F16 caches moved to
-     * decode-first.
-     */
-    @AlwaysInline(
-            "hot Vector API helper: escaping FloatVector boxes per call (see"
-                    + " hotspot_compile_commands)")
-    private static void qkRowF32(
-            Raw q,
-            int qOffset,
-            Raw key,
-            long[] kvOff,
-            int runStart,
-            int nKeys,
-            int headSize,
-            float scale,
-            float[] S,
-            int sRowBase) {
-        var sp = Segments.F_SPECIES;
-        int len = sp.length();
-        int bound = sp.loopBound(headSize);
-        for (int k = 0; k < nKeys; k++) {
-            long ko = kvOff[runStart + k];
-            FloatVector a = FloatVector.zero(sp);
-            for (int d = 0; d < bound; d += len) {
-                a = loadF32(q, qOffset + d).fma(loadF32(key, ko + d), a);
-            }
-            float s = a.reduceLanes(VectorOperators.ADD);
-            for (int d = bound; d < headSize; d++) {
-                s +=
-                        readFloat(q.vseg(), q.vbase() + (long) (qOffset + d) * Float.BYTES)
-                                * readFloat(key.vseg(), key.vbase() + (ko + d) * Float.BYTES);
-            }
-            S[sRowBase + runStart + k] = s * scale;
-        }
-    }
-
-    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
-    private static void qkTileWideF32(
-            Raw q,
-            int qb0,
-            int qStride,
-            Raw key,
-            long[] kvOff,
-            int runStart,
-            int nKeys,
-            int headSize,
-            float scale,
-            float[] S,
-            int sRow0,
-            int BcRows) {
-        // The loads call the Vector API directly, not loadF32. The JIT inlines this tile into the
-        // attention loop, where each helper call draws on one inlining budget, and a call left out
-        // returns its vector boxed on every step (GraalVM 25.5 left four out here: the tile ran 7x
-        // slower). Vector API methods are inlined as they are parsed, outside that budget.
-        var F = Segments.F_SPECIES;
-        MemorySegment qs = q.vseg(), ks = key.vseg();
-        long v = 16L * Float.BYTES; // one vector: the caller runs this tile at 16 lanes only
-        long q0 = q.vbase() + (long) qb0 * Float.BYTES, qStep = (long) qStride * Float.BYTES;
-        long q1 = q0 + qStep, q2 = q1 + qStep, q3 = q2 + qStep;
-        for (int k = 0; k < nKeys; k++) {
-            long kRow = key.vbase() + kvOff[runStart + k] * Float.BYTES;
-            FloatVector a0 = FloatVector.zero(F), a1 = a0, a2 = a0, a3 = a0;
-            for (int d = 0; d < headSize; d += 64) {
-                long o = (long) d * Float.BYTES;
-                FloatVector k0 = FloatVector.fromMemorySegment(F, ks, kRow + o, LE),
-                        k1 = FloatVector.fromMemorySegment(F, ks, kRow + o + v, LE),
-                        k2 = FloatVector.fromMemorySegment(F, ks, kRow + o + 2 * v, LE),
-                        k3 = FloatVector.fromMemorySegment(F, ks, kRow + o + 3 * v, LE);
-                a0 = FloatVector.fromMemorySegment(F, qs, q0 + o, LE).fma(k0, a0);
-                a0 = FloatVector.fromMemorySegment(F, qs, q0 + o + v, LE).fma(k1, a0);
-                a0 = FloatVector.fromMemorySegment(F, qs, q0 + o + 2 * v, LE).fma(k2, a0);
-                a0 = FloatVector.fromMemorySegment(F, qs, q0 + o + 3 * v, LE).fma(k3, a0);
-                a1 = FloatVector.fromMemorySegment(F, qs, q1 + o, LE).fma(k0, a1);
-                a1 = FloatVector.fromMemorySegment(F, qs, q1 + o + v, LE).fma(k1, a1);
-                a1 = FloatVector.fromMemorySegment(F, qs, q1 + o + 2 * v, LE).fma(k2, a1);
-                a1 = FloatVector.fromMemorySegment(F, qs, q1 + o + 3 * v, LE).fma(k3, a1);
-                a2 = FloatVector.fromMemorySegment(F, qs, q2 + o, LE).fma(k0, a2);
-                a2 = FloatVector.fromMemorySegment(F, qs, q2 + o + v, LE).fma(k1, a2);
-                a2 = FloatVector.fromMemorySegment(F, qs, q2 + o + 2 * v, LE).fma(k2, a2);
-                a2 = FloatVector.fromMemorySegment(F, qs, q2 + o + 3 * v, LE).fma(k3, a2);
-                a3 = FloatVector.fromMemorySegment(F, qs, q3 + o, LE).fma(k0, a3);
-                a3 = FloatVector.fromMemorySegment(F, qs, q3 + o + v, LE).fma(k1, a3);
-                a3 = FloatVector.fromMemorySegment(F, qs, q3 + o + 2 * v, LE).fma(k2, a3);
-                a3 = FloatVector.fromMemorySegment(F, qs, q3 + o + 3 * v, LE).fma(k3, a3);
-            }
-            int col = runStart + k;
-            S[sRow0 + col] = a0.reduceLanes(VectorOperators.ADD) * scale;
-            S[sRow0 + BcRows + col] = a1.reduceLanes(VectorOperators.ADD) * scale;
-            S[sRow0 + 2 * BcRows + col] = a2.reduceLanes(VectorOperators.ADD) * scale;
-            S[sRow0 + 3 * BcRows + col] = a3.reduceLanes(VectorOperators.ADD) * scale;
-        }
-    }
-
-    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
-    static void qkTile(
-            Raw q,
-            int qBase,
-            int qStride,
-            Src key,
-            long[] kvOff,
-            int runStart,
-            int nKeys,
-            int headSize,
-            float scale,
-            float[] S,
-            int sRow0,
-            int BcRows) {
-        var sp = Segments.F_SPECIES;
-        int len = sp.length();
-        if (len == 16 && !key.f16()) {
-            if (headSize == 64) {
-                qkTile64F32(
-                        q, qBase, qStride, key.raw(), kvOff, runStart, nKeys, scale, S, sRow0,
-                        BcRows);
-                return;
-            }
-            if ((headSize & 63) == 0) {
-                qkTileWideF32(
-                        q, qBase, qStride, key.raw(), kvOff, runStart, nKeys, headSize, scale, S,
-                        sRow0, BcRows);
-                return;
-            }
-        }
-        int bound = sp.loopBound(headSize);
-        int qb0 = qBase,
-                qb1 = qBase + qStride,
-                qb2 = qBase + 2 * qStride,
-                qb3 = qBase + 3 * qStride;
-        boolean f16 = key.f16();
-        Raw kRaw = key.raw();
-        for (int k = 0; k < nKeys; k++) {
-            long ko = kvOff[runStart + k];
-            FloatVector a0 = FloatVector.zero(sp),
-                    a1 = FloatVector.zero(sp),
-                    a2 = FloatVector.zero(sp),
-                    a3 = FloatVector.zero(sp);
-            if (f16) {
-                for (int d = 0; d < bound; d += len) {
-                    FloatVector kv = loadF16(kRaw, ko + d);
-                    a0 = loadF32(q, qb0 + d).fma(kv, a0);
-                    a1 = loadF32(q, qb1 + d).fma(kv, a1);
-                    a2 = loadF32(q, qb2 + d).fma(kv, a2);
-                    a3 = loadF32(q, qb3 + d).fma(kv, a3);
-                }
-            } else {
-                for (int d = 0; d < bound; d += len) {
-                    FloatVector kv = loadF32(kRaw, ko + d);
-                    a0 = loadF32(q, qb0 + d).fma(kv, a0);
-                    a1 = loadF32(q, qb1 + d).fma(kv, a1);
-                    a2 = loadF32(q, qb2 + d).fma(kv, a2);
-                    a3 = loadF32(q, qb3 + d).fma(kv, a3);
-                }
-            }
-            float s0 = a0.reduceLanes(VectorOperators.ADD),
-                    s1 = a1.reduceLanes(VectorOperators.ADD);
-            float s2 = a2.reduceLanes(VectorOperators.ADD),
-                    s3 = a3.reduceLanes(VectorOperators.ADD);
-            for (int d = bound; d < headSize; d++) {
-                float kvf = srcFloat(key, ko + d);
-                s0 += readFloat(q.vseg(), q.vbase() + (long) (qb0 + d) * Float.BYTES) * kvf;
-                s1 += readFloat(q.vseg(), q.vbase() + (long) (qb1 + d) * Float.BYTES) * kvf;
-                s2 += readFloat(q.vseg(), q.vbase() + (long) (qb2 + d) * Float.BYTES) * kvf;
-                s3 += readFloat(q.vseg(), q.vbase() + (long) (qb3 + d) * Float.BYTES) * kvf;
-            }
-            int col = runStart + k;
-            S[sRow0 + col] = s0 * scale;
-            S[sRow0 + BcRows + col] = s1 * scale;
-            S[sRow0 + 2 * BcRows + col] = s2 * scale;
-            S[sRow0 + 3 * BcRows + col] = s3 * scale;
-        }
-    }
-
-    /**
-     * Register-tiled PV for QT consecutive query rows over a run of {@code nKeys} values from a
-     * single source (F32 batch or F16 cache). Each value vector is loaded once per chunk and reused
-     * across the QT rows; each row's output is read+written once per chunk. Adds {@code sum_k
-     * P[t][k]*V_k} into {@code out} for query row {@code t}; probabilities come from {@code
-     * P[(t)*BcRows + runStart+k]}.
-     */
-    @AlwaysInline(
-            "hot Vector API helper: escaping FloatVector boxes per call (see"
-                    + " hotspot_compile_commands)")
-    static void pvTile(
-            Raw out,
-            int oBase,
-            int oStride,
-            Src value,
-            long[] kvOff,
-            int runStart,
-            int nKeys,
-            int headSize,
-            float[] P,
-            int pRow0,
-            int BcRows) {
-        var sp = Segments.F_SPECIES;
-        int bound = sp.loopBound(headSize);
-        int ob0 = oBase,
-                ob1 = oBase + oStride,
-                ob2 = oBase + 2 * oStride,
-                ob3 = oBase + 3 * oStride;
-        int p0 = pRow0, p1 = pRow0 + BcRows, p2 = pRow0 + 2 * BcRows, p3 = pRow0 + 3 * BcRows;
-        // The vectorized body is specialized per element type in SEPARATE methods: a per-iteration
-        // f16/f32 select feeding the loop-carried o0..o3 phis defeats native-image Vector API
-        // expansion, and even as two loops in one body the method exceeds what the AOT expansion
-        // phase converts (one loop stayed boxed; measured). One method per element type keeps each
-        // compilation unit small enough to expand fully. HotSpot JIT is indifferent to the split.
-        if (value.f16()) {
-            pvTileF16(
-                    out,
-                    value.raw(),
-                    kvOff,
-                    runStart,
-                    nKeys,
-                    P,
-                    bound,
-                    ob0,
-                    ob1,
-                    ob2,
-                    ob3,
-                    p0,
-                    p1,
-                    p2,
-                    p3);
-        } else {
-            pvTileF32(
-                    out,
-                    value.raw(),
-                    kvOff,
-                    runStart,
-                    nKeys,
-                    P,
-                    bound,
-                    ob0,
-                    ob1,
-                    ob2,
-                    ob3,
-                    p0,
-                    p1,
-                    p2,
-                    p3);
-        }
-        for (int d = bound; d < headSize; d++) {
-            float r0 = readFloat(out.vseg(), out.vbase() + (long) (ob0 + d) * Float.BYTES),
-                    r1 = readFloat(out.vseg(), out.vbase() + (long) (ob1 + d) * Float.BYTES),
-                    r2 = readFloat(out.vseg(), out.vbase() + (long) (ob2 + d) * Float.BYTES),
-                    r3 = readFloat(out.vseg(), out.vbase() + (long) (ob3 + d) * Float.BYTES);
-            for (int k = 0; k < nKeys; k++) {
-                int col = runStart + k;
-                float vf = srcFloat(value, kvOff[col] + d);
-                r0 += P[p0 + col] * vf;
-                r1 += P[p1 + col] * vf;
-                r2 += P[p2 + col] * vf;
-                r3 += P[p3 + col] * vf;
-            }
-            writeFloat(out.vseg(), out.vbase() + (long) (ob0 + d) * Float.BYTES, r0);
-            writeFloat(out.vseg(), out.vbase() + (long) (ob1 + d) * Float.BYTES, r1);
-            writeFloat(out.vseg(), out.vbase() + (long) (ob2 + d) * Float.BYTES, r2);
-            writeFloat(out.vseg(), out.vbase() + (long) (ob3 + d) * Float.BYTES, r3);
-        }
+    @AlwaysInline("hot scalar helper in attention inner loops")
+    private static float sinkInvDenom(float m, double l, Raw sinks, long idx) {
+        float sink = readFloat(sinks.vseg(), sinks.vbase() + idx * Float.BYTES);
+        float newM = Math.max(m, sink);
+        float factor = m == Float.NEGATIVE_INFINITY ? 0f : (float) Math.exp(m - newM);
+        double denom = l * factor + Math.exp(sink - newM);
+        return denom == 0.0 ? 0f : (float) (factor / denom);
     }
 
     // ---- score dots: the decode/rolling paths' q·k (old virtual FloatTensor.dot) -------------
@@ -943,6 +758,750 @@ public final class FlashAttention {
         return sum;
     }
 
+    // ---- array-backed QK^T panel & PV microkernels ------------------------------------------
+
+    /**
+     * Transposes {@code nKeys} rows of {@code src[nKeys, headSize]} into {@code panel} laid out as
+     * {@code [nStrips][headSize][F_SPECIES.length()]} with zero-padding past {@code nKeys}.
+     */
+    @NeverInline("a memory-in, memory-out transpose: its own compilation unit")
+    static void transposeKToPanel(float[] src, int nKeys, int headSize, float[] panel) {
+        int len = Segments.F_SPECIES.length();
+        int fullStrips = nKeys / len;
+        if (len == 16) {
+            for (int ks = 0; ks < fullStrips; ks++) {
+                int k0 = ks * 16 * headSize;
+                int k1 = k0 + headSize, k2 = k1 + headSize, k3 = k2 + headSize;
+                int k4 = k3 + headSize, k5 = k4 + headSize, k6 = k5 + headSize, k7 = k6 + headSize;
+                int k8 = k7 + headSize,
+                        k9 = k8 + headSize,
+                        k10 = k9 + headSize,
+                        k11 = k10 + headSize;
+                int k12 = k11 + headSize,
+                        k13 = k12 + headSize,
+                        k14 = k13 + headSize,
+                        k15 = k14 + headSize;
+                int p = ks * headSize * 16;
+                for (int d = 0; d < headSize; d++, p += 16) {
+                    panel[p] = src[k0 + d];
+                    panel[p + 1] = src[k1 + d];
+                    panel[p + 2] = src[k2 + d];
+                    panel[p + 3] = src[k3 + d];
+                    panel[p + 4] = src[k4 + d];
+                    panel[p + 5] = src[k5 + d];
+                    panel[p + 6] = src[k6 + d];
+                    panel[p + 7] = src[k7 + d];
+                    panel[p + 8] = src[k8 + d];
+                    panel[p + 9] = src[k9 + d];
+                    panel[p + 10] = src[k10 + d];
+                    panel[p + 11] = src[k11 + d];
+                    panel[p + 12] = src[k12 + d];
+                    panel[p + 13] = src[k13 + d];
+                    panel[p + 14] = src[k14 + d];
+                    panel[p + 15] = src[k15 + d];
+                }
+            }
+        } else if (len == 8) {
+            for (int ks = 0; ks < fullStrips; ks++) {
+                int k0 = ks * 8 * headSize;
+                int k1 = k0 + headSize, k2 = k1 + headSize, k3 = k2 + headSize;
+                int k4 = k3 + headSize, k5 = k4 + headSize, k6 = k5 + headSize, k7 = k6 + headSize;
+                int p = ks * headSize * 8;
+                for (int d = 0; d < headSize; d++, p += 8) {
+                    panel[p] = src[k0 + d];
+                    panel[p + 1] = src[k1 + d];
+                    panel[p + 2] = src[k2 + d];
+                    panel[p + 3] = src[k3 + d];
+                    panel[p + 4] = src[k4 + d];
+                    panel[p + 5] = src[k5 + d];
+                    panel[p + 6] = src[k6 + d];
+                    panel[p + 7] = src[k7 + d];
+                }
+            }
+        } else {
+            for (int ks = 0; ks < fullStrips; ks++) {
+                int kBase = ks * len;
+                int p = ks * headSize * len;
+                for (int d = 0; d < headSize; d++, p += len) {
+                    for (int j = 0; j < len; j++) {
+                        panel[p + j] = src[(kBase + j) * headSize + d];
+                    }
+                }
+            }
+        }
+        int rem = nKeys - fullStrips * len;
+        if (rem > 0) {
+            int kBase = fullStrips * len;
+            int p = fullStrips * headSize * len;
+            for (int d = 0; d < headSize; d++, p += len) {
+                int j = 0;
+                for (; j < rem; j++) {
+                    panel[p + j] = src[(kBase + j) * headSize + d];
+                }
+                for (; j < len; j++) {
+                    panel[p + j] = 0f;
+                }
+            }
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void qkPanel8x2(
+            float[] qBuf,
+            int qRow0,
+            int headSize,
+            float[] kPanel,
+            int nStrips,
+            float[] S,
+            int sRow0,
+            int sStride) {
+        var sp = Segments.F_SPECIES;
+        int qb0 = qRow0 * headSize,
+                qb1 = qb0 + headSize,
+                qb2 = qb1 + headSize,
+                qb3 = qb2 + headSize;
+        int qb4 = qb3 + headSize, qb5 = qb4 + headSize, qb6 = qb5 + headSize, qb7 = qb6 + headSize;
+        int sr0 = sRow0, sr1 = sr0 + sStride, sr2 = sr1 + sStride, sr3 = sr2 + sStride;
+        int sr4 = sr3 + sStride, sr5 = sr4 + sStride, sr6 = sr5 + sStride, sr7 = sr6 + sStride;
+        int stripElems = headSize * 16;
+        for (int ks = 0; ks + 1 < nStrips; ks += 2) {
+            int kp0 = ks * stripElems;
+            int kp1 = kp0 + stripElems;
+            FloatVector c00 = FloatVector.zero(sp), c01 = c00;
+            FloatVector c10 = c00, c11 = c00;
+            FloatVector c20 = c00, c21 = c00;
+            FloatVector c30 = c00, c31 = c00;
+            FloatVector c40 = c00, c41 = c00;
+            FloatVector c50 = c00, c51 = c00;
+            FloatVector c60 = c00, c61 = c00;
+            FloatVector c70 = c00, c71 = c00;
+            for (int d = 0; d < headSize; d++, kp0 += 16, kp1 += 16) {
+                FloatVector kv0 = FloatVector.fromArray(sp, kPanel, kp0);
+                FloatVector kv1 = FloatVector.fromArray(sp, kPanel, kp1);
+                FloatVector qv = FloatVector.broadcast(sp, qBuf[qb0 + d]);
+                c00 = qv.fma(kv0, c00);
+                c01 = qv.fma(kv1, c01);
+                qv = FloatVector.broadcast(sp, qBuf[qb1 + d]);
+                c10 = qv.fma(kv0, c10);
+                c11 = qv.fma(kv1, c11);
+                qv = FloatVector.broadcast(sp, qBuf[qb2 + d]);
+                c20 = qv.fma(kv0, c20);
+                c21 = qv.fma(kv1, c21);
+                qv = FloatVector.broadcast(sp, qBuf[qb3 + d]);
+                c30 = qv.fma(kv0, c30);
+                c31 = qv.fma(kv1, c31);
+                qv = FloatVector.broadcast(sp, qBuf[qb4 + d]);
+                c40 = qv.fma(kv0, c40);
+                c41 = qv.fma(kv1, c41);
+                qv = FloatVector.broadcast(sp, qBuf[qb5 + d]);
+                c50 = qv.fma(kv0, c50);
+                c51 = qv.fma(kv1, c51);
+                qv = FloatVector.broadcast(sp, qBuf[qb6 + d]);
+                c60 = qv.fma(kv0, c60);
+                c61 = qv.fma(kv1, c61);
+                qv = FloatVector.broadcast(sp, qBuf[qb7 + d]);
+                c70 = qv.fma(kv0, c70);
+                c71 = qv.fma(kv1, c71);
+            }
+            int col0 = ks * 16;
+            int col1 = col0 + 16;
+            c00.intoArray(S, sr0 + col0);
+            c01.intoArray(S, sr0 + col1);
+            c10.intoArray(S, sr1 + col0);
+            c11.intoArray(S, sr1 + col1);
+            c20.intoArray(S, sr2 + col0);
+            c21.intoArray(S, sr2 + col1);
+            c30.intoArray(S, sr3 + col0);
+            c31.intoArray(S, sr3 + col1);
+            c40.intoArray(S, sr4 + col0);
+            c41.intoArray(S, sr4 + col1);
+            c50.intoArray(S, sr5 + col0);
+            c51.intoArray(S, sr5 + col1);
+            c60.intoArray(S, sr6 + col0);
+            c61.intoArray(S, sr6 + col1);
+            c70.intoArray(S, sr7 + col0);
+            c71.intoArray(S, sr7 + col1);
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void qkPanel4x2(
+            float[] qBuf,
+            int qRow0,
+            int headSize,
+            float[] kPanel,
+            int nStrips,
+            float[] S,
+            int sRow0,
+            int sStride) {
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int qb0 = qRow0 * headSize,
+                qb1 = qb0 + headSize,
+                qb2 = qb1 + headSize,
+                qb3 = qb2 + headSize;
+        int sr0 = sRow0, sr1 = sr0 + sStride, sr2 = sr1 + sStride, sr3 = sr2 + sStride;
+        int stripElems = headSize * len;
+        for (int ks = 0; ks + 1 < nStrips; ks += 2) {
+            int kp0 = ks * stripElems;
+            int kp1 = kp0 + stripElems;
+            FloatVector c00 = FloatVector.zero(sp), c01 = c00;
+            FloatVector c10 = c00, c11 = c00;
+            FloatVector c20 = c00, c21 = c00;
+            FloatVector c30 = c00, c31 = c00;
+            for (int d = 0; d < headSize; d++, kp0 += len, kp1 += len) {
+                FloatVector kv0 = FloatVector.fromArray(sp, kPanel, kp0);
+                FloatVector kv1 = FloatVector.fromArray(sp, kPanel, kp1);
+                FloatVector qv = FloatVector.broadcast(sp, qBuf[qb0 + d]);
+                c00 = qv.fma(kv0, c00);
+                c01 = qv.fma(kv1, c01);
+                qv = FloatVector.broadcast(sp, qBuf[qb1 + d]);
+                c10 = qv.fma(kv0, c10);
+                c11 = qv.fma(kv1, c11);
+                qv = FloatVector.broadcast(sp, qBuf[qb2 + d]);
+                c20 = qv.fma(kv0, c20);
+                c21 = qv.fma(kv1, c21);
+                qv = FloatVector.broadcast(sp, qBuf[qb3 + d]);
+                c30 = qv.fma(kv0, c30);
+                c31 = qv.fma(kv1, c31);
+            }
+            int col0 = ks * len;
+            int col1 = col0 + len;
+            c00.intoArray(S, sr0 + col0);
+            c01.intoArray(S, sr0 + col1);
+            c10.intoArray(S, sr1 + col0);
+            c11.intoArray(S, sr1 + col1);
+            c20.intoArray(S, sr2 + col0);
+            c21.intoArray(S, sr2 + col1);
+            c30.intoArray(S, sr3 + col0);
+            c31.intoArray(S, sr3 + col1);
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void qkPanel4x1(
+            float[] qBuf,
+            int qRow0,
+            int headSize,
+            float[] kPanel,
+            int stripIdx,
+            float[] S,
+            int sRow0,
+            int sStride) {
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int qb0 = qRow0 * headSize,
+                qb1 = qb0 + headSize,
+                qb2 = qb1 + headSize,
+                qb3 = qb2 + headSize;
+        int kp = stripIdx * headSize * len;
+        FloatVector c0 = FloatVector.zero(sp), c1 = c0, c2 = c0, c3 = c0;
+        for (int d = 0; d < headSize; d++, kp += len) {
+            FloatVector kv = FloatVector.fromArray(sp, kPanel, kp);
+            c0 = FloatVector.broadcast(sp, qBuf[qb0 + d]).fma(kv, c0);
+            c1 = FloatVector.broadcast(sp, qBuf[qb1 + d]).fma(kv, c1);
+            c2 = FloatVector.broadcast(sp, qBuf[qb2 + d]).fma(kv, c2);
+            c3 = FloatVector.broadcast(sp, qBuf[qb3 + d]).fma(kv, c3);
+        }
+        int sr = sRow0 + stripIdx * len;
+        c0.intoArray(S, sr);
+        c1.intoArray(S, sr + sStride);
+        c2.intoArray(S, sr + 2 * sStride);
+        c3.intoArray(S, sr + 3 * sStride);
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void qkPanel1x1(
+            float[] qBuf,
+            int qRow0,
+            int headSize,
+            float[] kPanel,
+            int stripIdx,
+            float[] S,
+            int sRow0) {
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int qb = qRow0 * headSize;
+        int kp = stripIdx * headSize * len;
+        FloatVector c = FloatVector.zero(sp);
+        for (int d = 0; d < headSize; d++, kp += len) {
+            c =
+                    FloatVector.broadcast(sp, qBuf[qb + d])
+                            .fma(FloatVector.fromArray(sp, kPanel, kp), c);
+        }
+        c.intoArray(S, sRow0 + stripIdx * len);
+    }
+
+    static void qkPanel(
+            float[] qBuf,
+            int qRow0,
+            int nRows,
+            int headSize,
+            float[] kPanel,
+            int nStrips,
+            float[] S,
+            int sRow0,
+            int sStride) {
+        int len = Segments.F_SPECIES.length();
+        int r = 0;
+        if (len == 16) {
+            for (; r + 7 < nRows; r += 8) {
+                int qBase = qRow0 + r;
+                int sBase = sRow0 + r * sStride;
+                if (nStrips >= 2) {
+                    qkPanel8x2(qBuf, qBase, headSize, kPanel, nStrips, S, sBase, sStride);
+                }
+                if ((nStrips & 1) != 0) {
+                    qkPanel4x1(qBuf, qBase, headSize, kPanel, nStrips - 1, S, sBase, sStride);
+                    qkPanel4x1(
+                            qBuf,
+                            qBase + 4,
+                            headSize,
+                            kPanel,
+                            nStrips - 1,
+                            S,
+                            sBase + 4 * sStride,
+                            sStride);
+                }
+            }
+        }
+        for (; r + 3 < nRows; r += 4) {
+            int qBase = qRow0 + r;
+            int sBase = sRow0 + r * sStride;
+            if (nStrips >= 2) {
+                qkPanel4x2(qBuf, qBase, headSize, kPanel, nStrips, S, sBase, sStride);
+            }
+            if ((nStrips & 1) != 0) {
+                qkPanel4x1(qBuf, qBase, headSize, kPanel, nStrips - 1, S, sBase, sStride);
+            }
+        }
+        for (; r < nRows; r++) {
+            int qBase = qRow0 + r;
+            int sBase = sRow0 + r * sStride;
+            for (int s = 0; s < nStrips; s++) {
+                qkPanel1x1(qBuf, qBase, headSize, kPanel, s, S, sBase);
+            }
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void pvTile4x64Block(
+            float[] oBuf,
+            int oRow0,
+            int headSize,
+            int dOff,
+            float[] vBuf,
+            int vBlockBase,
+            int nKeys,
+            float[] P,
+            int pRow0,
+            int pStride) {
+        var sp = Segments.F_SPECIES;
+        int ob0 = oRow0 * headSize + dOff,
+                ob1 = ob0 + headSize,
+                ob2 = ob1 + headSize,
+                ob3 = ob2 + headSize;
+        int p0 = pRow0, p1 = p0 + pStride, p2 = p1 + pStride, p3 = p2 + pStride;
+        FloatVector o00 = FloatVector.fromArray(sp, oBuf, ob0);
+        FloatVector o01 = FloatVector.fromArray(sp, oBuf, ob0 + 16);
+        FloatVector o02 = FloatVector.fromArray(sp, oBuf, ob0 + 32);
+        FloatVector o03 = FloatVector.fromArray(sp, oBuf, ob0 + 48);
+        FloatVector o10 = FloatVector.fromArray(sp, oBuf, ob1);
+        FloatVector o11 = FloatVector.fromArray(sp, oBuf, ob1 + 16);
+        FloatVector o12 = FloatVector.fromArray(sp, oBuf, ob1 + 32);
+        FloatVector o13 = FloatVector.fromArray(sp, oBuf, ob1 + 48);
+        FloatVector o20 = FloatVector.fromArray(sp, oBuf, ob2);
+        FloatVector o21 = FloatVector.fromArray(sp, oBuf, ob2 + 16);
+        FloatVector o22 = FloatVector.fromArray(sp, oBuf, ob2 + 32);
+        FloatVector o23 = FloatVector.fromArray(sp, oBuf, ob2 + 48);
+        FloatVector o30 = FloatVector.fromArray(sp, oBuf, ob3);
+        FloatVector o31 = FloatVector.fromArray(sp, oBuf, ob3 + 16);
+        FloatVector o32 = FloatVector.fromArray(sp, oBuf, ob3 + 32);
+        FloatVector o33 = FloatVector.fromArray(sp, oBuf, ob3 + 48);
+        for (int k = 0, vBase = vBlockBase; k < nKeys; k++, vBase += 64) {
+            FloatVector v0 = FloatVector.fromArray(sp, vBuf, vBase);
+            FloatVector v1 = FloatVector.fromArray(sp, vBuf, vBase + 16);
+            FloatVector v2 = FloatVector.fromArray(sp, vBuf, vBase + 32);
+            FloatVector v3 = FloatVector.fromArray(sp, vBuf, vBase + 48);
+            FloatVector w = FloatVector.broadcast(sp, P[p0 + k]);
+            o00 = v0.fma(w, o00);
+            o01 = v1.fma(w, o01);
+            o02 = v2.fma(w, o02);
+            o03 = v3.fma(w, o03);
+            w = FloatVector.broadcast(sp, P[p1 + k]);
+            o10 = v0.fma(w, o10);
+            o11 = v1.fma(w, o11);
+            o12 = v2.fma(w, o12);
+            o13 = v3.fma(w, o13);
+            w = FloatVector.broadcast(sp, P[p2 + k]);
+            o20 = v0.fma(w, o20);
+            o21 = v1.fma(w, o21);
+            o22 = v2.fma(w, o22);
+            o23 = v3.fma(w, o23);
+            w = FloatVector.broadcast(sp, P[p3 + k]);
+            o30 = v0.fma(w, o30);
+            o31 = v1.fma(w, o31);
+            o32 = v2.fma(w, o32);
+            o33 = v3.fma(w, o33);
+        }
+        o00.intoArray(oBuf, ob0);
+        o01.intoArray(oBuf, ob0 + 16);
+        o02.intoArray(oBuf, ob0 + 32);
+        o03.intoArray(oBuf, ob0 + 48);
+        o10.intoArray(oBuf, ob1);
+        o11.intoArray(oBuf, ob1 + 16);
+        o12.intoArray(oBuf, ob1 + 32);
+        o13.intoArray(oBuf, ob1 + 48);
+        o20.intoArray(oBuf, ob2);
+        o21.intoArray(oBuf, ob2 + 16);
+        o22.intoArray(oBuf, ob2 + 32);
+        o23.intoArray(oBuf, ob2 + 48);
+        o30.intoArray(oBuf, ob3);
+        o31.intoArray(oBuf, ob3 + 16);
+        o32.intoArray(oBuf, ob3 + 32);
+        o33.intoArray(oBuf, ob3 + 48);
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void pvTile2x64Block(
+            float[] oBuf,
+            int oRow0,
+            int headSize,
+            int dOff,
+            float[] vBuf,
+            int vBlockBase,
+            int nKeys,
+            float[] P,
+            int pRow0,
+            int pStride) {
+        var sp = Segments.F_SPECIES;
+        int ob0 = oRow0 * headSize + dOff, ob1 = ob0 + headSize;
+        int p0 = pRow0, p1 = p0 + pStride;
+        FloatVector o00 = FloatVector.fromArray(sp, oBuf, ob0);
+        FloatVector o01 = FloatVector.fromArray(sp, oBuf, ob0 + 16);
+        FloatVector o02 = FloatVector.fromArray(sp, oBuf, ob0 + 32);
+        FloatVector o03 = FloatVector.fromArray(sp, oBuf, ob0 + 48);
+        FloatVector o10 = FloatVector.fromArray(sp, oBuf, ob1);
+        FloatVector o11 = FloatVector.fromArray(sp, oBuf, ob1 + 16);
+        FloatVector o12 = FloatVector.fromArray(sp, oBuf, ob1 + 32);
+        FloatVector o13 = FloatVector.fromArray(sp, oBuf, ob1 + 48);
+        for (int k = 0, vBase = vBlockBase; k < nKeys; k++, vBase += 64) {
+            FloatVector v0 = FloatVector.fromArray(sp, vBuf, vBase);
+            FloatVector v1 = FloatVector.fromArray(sp, vBuf, vBase + 16);
+            FloatVector v2 = FloatVector.fromArray(sp, vBuf, vBase + 32);
+            FloatVector v3 = FloatVector.fromArray(sp, vBuf, vBase + 48);
+            FloatVector w = FloatVector.broadcast(sp, P[p0 + k]);
+            o00 = v0.fma(w, o00);
+            o01 = v1.fma(w, o01);
+            o02 = v2.fma(w, o02);
+            o03 = v3.fma(w, o03);
+            w = FloatVector.broadcast(sp, P[p1 + k]);
+            o10 = v0.fma(w, o10);
+            o11 = v1.fma(w, o11);
+            o12 = v2.fma(w, o12);
+            o13 = v3.fma(w, o13);
+        }
+        o00.intoArray(oBuf, ob0);
+        o01.intoArray(oBuf, ob0 + 16);
+        o02.intoArray(oBuf, ob0 + 32);
+        o03.intoArray(oBuf, ob0 + 48);
+        o10.intoArray(oBuf, ob1);
+        o11.intoArray(oBuf, ob1 + 16);
+        o12.intoArray(oBuf, ob1 + 32);
+        o13.intoArray(oBuf, ob1 + 48);
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void pvTile1x64Block(
+            float[] oBuf,
+            int oRow0,
+            int headSize,
+            int dOff,
+            float[] vBuf,
+            int vBlockBase,
+            int nKeys,
+            float[] P,
+            int pRow0) {
+        var sp = Segments.F_SPECIES;
+        int ob0 = oRow0 * headSize + dOff;
+        FloatVector o0 = FloatVector.fromArray(sp, oBuf, ob0);
+        FloatVector o1 = FloatVector.fromArray(sp, oBuf, ob0 + 16);
+        FloatVector o2 = FloatVector.fromArray(sp, oBuf, ob0 + 32);
+        FloatVector o3 = FloatVector.fromArray(sp, oBuf, ob0 + 48);
+        for (int k = 0, vBase = vBlockBase; k < nKeys; k++, vBase += 64) {
+            FloatVector w = FloatVector.broadcast(sp, P[pRow0 + k]);
+            o0 = FloatVector.fromArray(sp, vBuf, vBase).fma(w, o0);
+            o1 = FloatVector.fromArray(sp, vBuf, vBase + 16).fma(w, o1);
+            o2 = FloatVector.fromArray(sp, vBuf, vBase + 32).fma(w, o2);
+            o3 = FloatVector.fromArray(sp, vBuf, vBase + 48).fma(w, o3);
+        }
+        o0.intoArray(oBuf, ob0);
+        o1.intoArray(oBuf, ob0 + 16);
+        o2.intoArray(oBuf, ob0 + 32);
+        o3.intoArray(oBuf, ob0 + 48);
+    }
+
+    static void pvArrayBlock64(
+            float[] oBuf,
+            int oRow0,
+            int nRows,
+            int headSize,
+            int dOff,
+            float[] vBuf,
+            int vBlockBase,
+            int nKeys,
+            float[] P,
+            int pRow0,
+            int pStride) {
+        int r = 0;
+        for (; r + 3 < nRows; r += 4) {
+            pvTile4x64Block(
+                    oBuf,
+                    oRow0 + r,
+                    headSize,
+                    dOff,
+                    vBuf,
+                    vBlockBase,
+                    nKeys,
+                    P,
+                    pRow0 + r * pStride,
+                    pStride);
+        }
+        if (r + 1 < nRows) {
+            pvTile2x64Block(
+                    oBuf,
+                    oRow0 + r,
+                    headSize,
+                    dOff,
+                    vBuf,
+                    vBlockBase,
+                    nKeys,
+                    P,
+                    pRow0 + r * pStride,
+                    pStride);
+            r += 2;
+        }
+        if (r < nRows) {
+            pvTile1x64Block(
+                    oBuf,
+                    oRow0 + r,
+                    headSize,
+                    dOff,
+                    vBuf,
+                    vBlockBase,
+                    nKeys,
+                    P,
+                    pRow0 + r * pStride);
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void pvTile4VecArray(
+            float[] oBuf,
+            int oRow0,
+            int headSize,
+            int bound,
+            float[] vBuf,
+            int nKeys,
+            float[] P,
+            int pRow0,
+            int pStride) {
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int ob0 = oRow0 * headSize,
+                ob1 = ob0 + headSize,
+                ob2 = ob1 + headSize,
+                ob3 = ob2 + headSize;
+        int p0 = pRow0, p1 = p0 + pStride, p2 = p1 + pStride, p3 = p2 + pStride;
+        for (int d = 0; d < bound; d += len) {
+            FloatVector o0 = FloatVector.fromArray(sp, oBuf, ob0 + d);
+            FloatVector o1 = FloatVector.fromArray(sp, oBuf, ob1 + d);
+            FloatVector o2 = FloatVector.fromArray(sp, oBuf, ob2 + d);
+            FloatVector o3 = FloatVector.fromArray(sp, oBuf, ob3 + d);
+            for (int k = 0, vBase = d; k < nKeys; k++, vBase += headSize) {
+                FloatVector v = FloatVector.fromArray(sp, vBuf, vBase);
+                o0 = v.fma(FloatVector.broadcast(sp, P[p0 + k]), o0);
+                o1 = v.fma(FloatVector.broadcast(sp, P[p1 + k]), o1);
+                o2 = v.fma(FloatVector.broadcast(sp, P[p2 + k]), o2);
+                o3 = v.fma(FloatVector.broadcast(sp, P[p3 + k]), o3);
+            }
+            o0.intoArray(oBuf, ob0 + d);
+            o1.intoArray(oBuf, ob1 + d);
+            o2.intoArray(oBuf, ob2 + d);
+            o3.intoArray(oBuf, ob3 + d);
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void pvTile2VecArray(
+            float[] oBuf,
+            int oRow0,
+            int headSize,
+            int bound,
+            float[] vBuf,
+            int nKeys,
+            float[] P,
+            int pRow0,
+            int pStride) {
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int ob0 = oRow0 * headSize, ob1 = ob0 + headSize;
+        int p0 = pRow0, p1 = p0 + pStride;
+        for (int d = 0; d < bound; d += len) {
+            FloatVector o0 = FloatVector.fromArray(sp, oBuf, ob0 + d);
+            FloatVector o1 = FloatVector.fromArray(sp, oBuf, ob1 + d);
+            for (int k = 0, vBase = d; k < nKeys; k++, vBase += headSize) {
+                FloatVector v = FloatVector.fromArray(sp, vBuf, vBase);
+                o0 = v.fma(FloatVector.broadcast(sp, P[p0 + k]), o0);
+                o1 = v.fma(FloatVector.broadcast(sp, P[p1 + k]), o1);
+            }
+            o0.intoArray(oBuf, ob0 + d);
+            o1.intoArray(oBuf, ob1 + d);
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void pvTile1VecArray(
+            float[] oBuf,
+            int oRow0,
+            int headSize,
+            int bound,
+            float[] vBuf,
+            int nKeys,
+            float[] P,
+            int pRow0) {
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int ob0 = oRow0 * headSize;
+        for (int d = 0; d < bound; d += len) {
+            FloatVector o0 = FloatVector.fromArray(sp, oBuf, ob0 + d);
+            for (int k = 0, vBase = d; k < nKeys; k++, vBase += headSize) {
+                o0 =
+                        FloatVector.fromArray(sp, vBuf, vBase)
+                                .fma(FloatVector.broadcast(sp, P[pRow0 + k]), o0);
+            }
+            o0.intoArray(oBuf, ob0 + d);
+        }
+    }
+
+    private static void pvScalarTail(
+            float[] oBuf,
+            int oRow0,
+            int nRows,
+            int headSize,
+            int bound,
+            float[] vBuf,
+            int nKeys,
+            float[] P,
+            int pRow0,
+            int pStride) {
+        for (int r = 0; r < nRows; r++) {
+            int ob = (oRow0 + r) * headSize;
+            int pr = pRow0 + r * pStride;
+            for (int d = bound; d < headSize; d++) {
+                float acc = oBuf[ob + d];
+                for (int k = 0, vBase = d; k < nKeys; k++, vBase += headSize) {
+                    acc += P[pr + k] * vBuf[vBase];
+                }
+                oBuf[ob + d] = acc;
+            }
+        }
+    }
+
+    static void pvArray(
+            float[] oBuf,
+            int oRow0,
+            int nRows,
+            int headSize,
+            float[] vBuf,
+            int nKeys,
+            float[] P,
+            int pRow0,
+            int pStride) {
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        if (len == 16 && headSize == 64) {
+            pvArrayBlock64(oBuf, oRow0, nRows, 64, 0, vBuf, 0, nKeys, P, pRow0, pStride);
+            return;
+        }
+        int bound = sp.loopBound(headSize);
+        int r = 0;
+        for (; r + 3 < nRows; r += 4) {
+            if (bound > 0) {
+                pvTile4VecArray(
+                        oBuf,
+                        oRow0 + r,
+                        headSize,
+                        bound,
+                        vBuf,
+                        nKeys,
+                        P,
+                        pRow0 + r * pStride,
+                        pStride);
+            }
+            if (bound < headSize) {
+                pvScalarTail(
+                        oBuf,
+                        oRow0 + r,
+                        4,
+                        headSize,
+                        bound,
+                        vBuf,
+                        nKeys,
+                        P,
+                        pRow0 + r * pStride,
+                        pStride);
+            }
+        }
+        if (r + 1 < nRows) {
+            if (bound > 0) {
+                pvTile2VecArray(
+                        oBuf,
+                        oRow0 + r,
+                        headSize,
+                        bound,
+                        vBuf,
+                        nKeys,
+                        P,
+                        pRow0 + r * pStride,
+                        pStride);
+            }
+            if (bound < headSize) {
+                pvScalarTail(
+                        oBuf,
+                        oRow0 + r,
+                        2,
+                        headSize,
+                        bound,
+                        vBuf,
+                        nKeys,
+                        P,
+                        pRow0 + r * pStride,
+                        pStride);
+            }
+            r += 2;
+        }
+        if (r < nRows) {
+            if (bound > 0) {
+                pvTile1VecArray(
+                        oBuf, oRow0 + r, headSize, bound, vBuf, nKeys, P, pRow0 + r * pStride);
+            }
+            if (bound < headSize) {
+                pvScalarTail(
+                        oBuf,
+                        oRow0 + r,
+                        1,
+                        headSize,
+                        bound,
+                        vBuf,
+                        nKeys,
+                        P,
+                        pRow0 + r * pStride,
+                        pStride);
+            }
+        }
+    }
+
     // ---- prefill -----------------------------------------------------------------------------
 
     /**
@@ -1003,191 +1562,16 @@ public final class FlashAttention {
         if (ck.f16() != cv.f16()) {
             throw new IllegalArgumentException("cK and cV must have the same data type");
         }
-        boolean vec = Segments.USE_VECTOR_API; // qkTile/pvTile handle both F32 and F16 caches
-        int nQBlocks = (seqLen + Br - 1) / Br;
-
         try {
-            Parallel.shared()
-                    .run( // one (head, query block) tile per job: big and uneven, balanced one by
-                            // one
-                            nHeads * nQBlocks,
-                            (idx, slot) -> {
-                                int h = idx / nQBlocks;
-                                int qStart = (idx % nQBlocks) * Br;
-                                Buffers buf = buffers(slot);
-                                float[] S = buf.s;
-                                float[] M = buf.m;
-                                double[] L = buf.l;
-                                long[] kvOff = buf.kvOff;
-                                int hHead = h * headSize;
-                                int kvHeadOffset = (h / kvMul) * headSize;
-
-                                int qEnd = Math.min(seqLen, qStart + Br);
-                                int BrRows = qEnd - qStart;
-                                for (int i = 0; i < BrRows; i++) {
-                                    M[i] = Float.NEGATIVE_INFINITY;
-                                    L[i] = 0.0;
-                                    fillF32(
-                                            outRaw,
-                                            (long) (qStart + i) * queryDim + hHead,
-                                            headSize,
-                                            0f);
-                                }
-
-                                int blockMaxQ = startPos + qEnd - 1;
-                                for (int kvStart = 0; kvStart <= blockMaxQ; kvStart += Bc) {
-                                    int kvEnd = Math.min(seqLen + startPos, kvStart + Bc);
-                                    int BcRows = kvEnd - kvStart;
-                                    if (BcRows <= 0) continue;
-                                    for (int j = 0; j < BcRows; j++) {
-                                        kvOff[j] = (long) (kvStart + j) * kvDim + kvHeadOffset;
-                                    }
-                                    // an F16 cache decodes to F32 scratch ONCE per block, exactly
-                                    // like
-                                    // the
-                                    // split prefill: 16x fewer conversions than the direct-F16
-                                    // tiles
-                                    // (once
-                                    // per block instead of once per QT-group), and the F32 tiles
-                                    // unlock
-                                    // the
-                                    // unrolled qkTile64/Wide specializations. Bit-identical either
-                                    // way
-                                    // - the
-                                    // decoder is the same converter the direct tiles use.
-                                    Src blockK = ck;
-                                    Src blockV = cv;
-                                    if (ck.f16()) {
-                                        Raw kd = buf.kDec(Bc * headSize);
-                                        Raw vd = buf.vDec(Bc * headSize);
-                                        decodeF16Run(ck, kvOff, BcRows, headSize, kd);
-                                        decodeF16Run(cv, kvOff, BcRows, headSize, vd);
-                                        for (int j = 0; j < BcRows; j++) kvOff[j] = j * headSize;
-                                        blockK = new Src(kd, false);
-                                        blockV = new Src(vd, false);
-                                    }
-
-                                    for (int i0 = 0; i0 < BrRows; i0 += QT) {
-                                        int qr = Math.min(QT, BrRows - i0);
-                                        int qBase = (qStart + i0) * queryDim + hHead;
-                                        if (vec && qr == QT) {
-                                            qkTile(
-                                                    qRaw,
-                                                    qBase,
-                                                    queryDim,
-                                                    blockK,
-                                                    kvOff,
-                                                    0,
-                                                    BcRows,
-                                                    headSize,
-                                                    scale,
-                                                    S,
-                                                    i0 * BcRows,
-                                                    BcRows);
-                                        } else {
-                                            for (int t = 0; t < qr; t++) {
-                                                int qOffset = (qStart + i0 + t) * queryDim + hHead;
-                                                if (vec && !blockK.f16()) {
-                                                    // tile-order math: chunk shape must not leak
-                                                    // into
-                                                    // scores
-                                                    qkRowF32(
-                                                            qRaw,
-                                                            qOffset,
-                                                            blockK.raw(),
-                                                            kvOff,
-                                                            0,
-                                                            BcRows,
-                                                            headSize,
-                                                            scale,
-                                                            S,
-                                                            (i0 + t) * BcRows);
-                                                    continue;
-                                                }
-                                                for (int j = 0; j < BcRows; j++) {
-                                                    S[(i0 + t) * BcRows + j] =
-                                                            dotQK(
-                                                                            qRaw, qOffset, blockK,
-                                                                            kvOff[j], headSize)
-                                                                    * scale;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    for (int i = 0; i < BrRows; i++) {
-                                        int globalQ = qStart + i + startPos;
-                                        int rowBase = i * BcRows;
-                                        // causal masking is a SUFFIX of the row (columns past
-                                        // globalQ):
-                                        // zeroing it directly replaces the -inf pass, and every
-                                        // live
-                                        // score
-                                        // stays finite - which is what lets the exp pass vectorize
-                                        int live = Math.min(BcRows, globalQ - kvStart + 1);
-                                        if (live <= 0) {
-                                            Arrays.fill(S, rowBase, rowBase + BcRows, 0f);
-                                            continue;
-                                        }
-                                        Arrays.fill(S, rowBase + live, rowBase + BcRows, 0f);
-                                        float blockMax = rowMax(S, rowBase, live);
-                                        float rowM = M[i];
-                                        double rowL = L[i];
-                                        float newMax = Math.max(rowM, blockMax);
-                                        if (newMax > rowM) {
-                                            float rst = FastMath.expNeg(rowM - newMax);
-                                            normalize(
-                                                    outRaw,
-                                                    (qStart + i) * queryDim + hHead,
-                                                    headSize,
-                                                    rst);
-                                            rowL *= rst;
-                                            rowM = newMax;
-                                        }
-                                        M[i] = rowM;
-                                        L[i] = rowL + expRowInPlace(S, rowBase, live, rowM);
-                                    }
-
-                                    for (int i0 = 0; i0 < BrRows; i0 += QT) {
-                                        int qr = Math.min(QT, BrRows - i0);
-                                        int oBase = (qStart + i0) * queryDim + hHead;
-                                        if (vec && qr == QT) {
-                                            pvTile(
-                                                    outRaw,
-                                                    oBase,
-                                                    queryDim,
-                                                    blockV,
-                                                    kvOff,
-                                                    0,
-                                                    BcRows,
-                                                    headSize,
-                                                    S,
-                                                    i0 * BcRows,
-                                                    BcRows);
-                                        } else {
-                                            for (int t = 0; t < qr; t++) {
-                                                int oOffset = (qStart + i0 + t) * queryDim + hHead;
-                                                int rowBase = (i0 + t) * BcRows;
-                                                for (int j = 0; j < BcRows; j++) {
-                                                    float p = S[rowBase + j];
-                                                    if (p != 0f)
-                                                        accumulate(
-                                                                outRaw, oOffset, blockV, kvOff[j],
-                                                                headSize, p);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                for (int i = 0; i < BrRows; i++) {
-                                    normalize(
-                                            outRaw,
-                                            (qStart + i) * queryDim + hHead,
-                                            headSize,
-                                            (float) (1.0 / L[i]));
-                                }
-                            });
+            if (Segments.USE_VECTOR_API) {
+                prefillVector(
+                        qRaw, outRaw, ck, cv, ck, cv, false, nHeads, startPos, seqLen, headSize,
+                        kvDim, queryDim, kvDim, kvMul, scale, 0, 0, null, false, null, 0);
+            } else {
+                prefillScalar(
+                        qRaw, outRaw, ck, cv, ck, cv, false, nHeads, startPos, seqLen, headSize,
+                        kvDim, queryDim, kvDim, kvMul, scale, 0, 0, null, false, null, 0);
+            }
         } finally {
             Reference.reachabilityFence(q);
             Reference.reachabilityFence(out);
@@ -1381,6 +1765,126 @@ public final class FlashAttention {
                 scale, 0, 0, null, true, null, 0);
     }
 
+    private static void loadKvToArray(
+            Src cache,
+            Src batch,
+            boolean splitKv,
+            int startPos,
+            int kvStart,
+            int cacheCount,
+            int batchCount,
+            int kvDim,
+            int batchKvStride,
+            int kvHeadOffset,
+            int ringMask,
+            long[] kvOff,
+            int headSize,
+            float[] dst) {
+        if (cacheCount > 0) {
+            if (ringMask == 0 || !splitKv) {
+                long baseOff = (long) kvStart * kvDim + kvHeadOffset;
+                if (cache.f16()) {
+                    decodeF16LinearToArray(
+                            cache.raw(), baseOff, kvDim, cacheCount, headSize, dst, 0);
+                } else {
+                    copyF32LinearToArray(cache.raw(), baseOff, kvDim, cacheCount, headSize, dst, 0);
+                }
+            } else {
+                if (cache.f16()) {
+                    decodeF16ToArray(cache.raw(), kvOff, 0, cacheCount, headSize, dst, 0);
+                } else {
+                    copyF32ToArray(cache.raw(), kvOff, 0, cacheCount, headSize, dst, 0);
+                }
+            }
+        }
+        if (batchCount > 0) {
+            long batchBase =
+                    (long) (kvStart + cacheCount - startPos) * batchKvStride + kvHeadOffset;
+            if (batch.f16()) {
+                decodeF16LinearToArray(
+                        batch.raw(),
+                        batchBase,
+                        batchKvStride,
+                        batchCount,
+                        headSize,
+                        dst,
+                        cacheCount);
+            } else {
+                copyF32LinearToArray(
+                        batch.raw(),
+                        batchBase,
+                        batchKvStride,
+                        batchCount,
+                        headSize,
+                        dst,
+                        cacheCount);
+            }
+        }
+    }
+
+    private static void loadVBlocksToArray(
+            Src cache,
+            Src batch,
+            boolean splitKv,
+            int startPos,
+            int kvStart,
+            int cacheCount,
+            int batchCount,
+            int kvDim,
+            int batchKvStride,
+            int kvHeadOffset,
+            int ringMask,
+            long[] kvOff,
+            int headSize,
+            float[] dst,
+            int totalRows) {
+        if (cacheCount > 0) {
+            if (ringMask == 0 || !splitKv) {
+                long baseOff = (long) kvStart * kvDim + kvHeadOffset;
+                if (cache.f16()) {
+                    decodeF16LinearToVBlocks(
+                            cache.raw(), baseOff, kvDim, cacheCount, headSize, dst, 0, totalRows);
+                } else {
+                    copyF32LinearToVBlocks(
+                            cache.raw(), baseOff, kvDim, cacheCount, headSize, dst, 0, totalRows);
+                }
+            } else {
+                if (cache.f16()) {
+                    decodeF16ToVBlocks(
+                            cache.raw(), kvOff, 0, cacheCount, headSize, dst, 0, totalRows);
+                } else {
+                    copyF32ToVBlocks(
+                            cache.raw(), kvOff, 0, cacheCount, headSize, dst, 0, totalRows);
+                }
+            }
+        }
+        if (batchCount > 0) {
+            long batchBase =
+                    (long) (kvStart + cacheCount - startPos) * batchKvStride + kvHeadOffset;
+            if (batch.f16()) {
+                decodeF16LinearToVBlocks(
+                        batch.raw(),
+                        batchBase,
+                        batchKvStride,
+                        batchCount,
+                        headSize,
+                        dst,
+                        cacheCount,
+                        totalRows);
+            } else {
+                copyF32LinearToVBlocks(
+                        batch.raw(),
+                        batchBase,
+                        batchKvStride,
+                        batchCount,
+                        headSize,
+                        dst,
+                        cacheCount,
+                        totalRows);
+            }
+        }
+    }
+
     private static void prefill(
             MemoryView<MemorySegment> q,
             MemoryView<MemorySegment> out,
@@ -1421,300 +1925,57 @@ public final class FlashAttention {
         Src bv = src(bV, "bV");
         Raw sinksRaw = sinks != null ? Raw.f32(sinks, "sinks") : null;
         Raw biasRaw = bias != null ? Raw.f32(bias, "bias") : null;
-        boolean vec = Segments.USE_VECTOR_API;
-        int attStart = window > 0 ? Math.max(0, startPos - window + 1) : 0;
-        int nQBlocks = (seqLen + Br - 1) / Br;
 
         try {
-            Parallel.shared()
-                    .run( // one (head, query block) tile per job: big and uneven, balanced one by
-                            // one
-                            nHeads * nQBlocks,
-                            (idx, slot) -> {
-                                int h = idx / nQBlocks;
-                                int qStart = (idx % nQBlocks) * Br;
-                                Buffers buffers = buffers(slot);
-                                float[] S = buffers.s;
-                                float[] M = buffers.m;
-                                double[] L = buffers.l;
-                                long[] kvOff = buffers.kvOff;
-                                int hHead = h * headSize;
-                                int kvHeadOffset = (h / kvMul) * headSize;
-
-                                int qEnd = Math.min(seqLen, qStart + Br);
-                                int BrRows = qEnd - qStart;
-                                for (int i = 0; i < BrRows; i++) {
-                                    M[i] = Float.NEGATIVE_INFINITY;
-                                    L[i] = 0.0;
-                                    fillF32(
-                                            outRaw,
-                                            (long) (qStart + i) * queryStride + hHead,
-                                            headSize,
-                                            0f);
-                                }
-
-                                int blockMaxQ =
-                                        bidir
-                                                ? startPos + seqLen - 1
-                                                : startPos + qEnd
-                                                        - 1; // bidir: every query sees all keys
-                                // a window leaves the key blocks wholly before this query block's
-                                // first
-                                // row unseen: skipped, on the same block boundaries, they add
-                                // exactly
-                                // the zeros they scored (a batch far longer than the window is
-                                // otherwise quadratic in its length)
-                                int firstKv = attStart;
-                                if (window > 0) {
-                                    int lowest = Math.max(attStart, startPos + qStart - window + 1);
-                                    firstKv = attStart + (lowest - attStart) / Bc * Bc;
-                                }
-                                for (int kvStart = firstKv; kvStart <= blockMaxQ; kvStart += Bc) {
-                                    int kvEnd = Math.min(seqLen + startPos, kvStart + Bc);
-                                    int BcRows = kvEnd - kvStart;
-                                    if (BcRows <= 0) continue;
-
-                                    // cache keys (stride kvDim, ring-addressed) come first, then
-                                    // this
-                                    // chunk's
-                                    // batch keys (stride batchKvStride)
-                                    int cacheCount =
-                                            Math.max(0, Math.min(BcRows, startPos - kvStart));
-                                    for (int j = 0; j < BcRows; j++) {
-                                        int kvPos = kvStart + j;
-                                        kvOff[j] =
-                                                kvPos < startPos
-                                                        ? (long)
-                                                                                (ringMask != 0
-                                                                                        ? (kvPos
-                                                                                                & ringMask)
-                                                                                        : kvPos)
-                                                                        * kvDim
-                                                                + kvHeadOffset
-                                                        : (long) (kvPos - startPos) * batchKvStride
-                                                                + kvHeadOffset;
-                                    }
-                                    Src cacheK = ck;
-                                    Src cacheV = cv;
-                                    if (cacheCount > 0 && ck.f16()) {
-                                        Raw kd = buffers.kDec(Bc * headSize);
-                                        Raw vd = buffers.vDec(Bc * headSize);
-                                        decodeF16Run(ck, kvOff, cacheCount, headSize, kd);
-                                        decodeF16Run(cv, kvOff, cacheCount, headSize, vd);
-                                        for (int j = 0; j < cacheCount; j++)
-                                            kvOff[j] = j * headSize;
-                                        cacheK = new Src(kd, false);
-                                        cacheV = new Src(vd, false);
-                                    }
-
-                                    for (int i0 = 0; i0 < BrRows; i0 += QT) {
-                                        int qr = Math.min(QT, BrRows - i0);
-                                        int qBase = (qStart + i0) * queryStride + hHead;
-                                        if (vec && qr == QT) {
-                                            if (cacheCount > 0)
-                                                qkTile(
-                                                        qRaw,
-                                                        qBase,
-                                                        queryStride,
-                                                        cacheK,
-                                                        kvOff,
-                                                        0,
-                                                        cacheCount,
-                                                        headSize,
-                                                        scale,
-                                                        S,
-                                                        i0 * BcRows,
-                                                        BcRows);
-                                            if (cacheCount < BcRows)
-                                                qkTile(
-                                                        qRaw,
-                                                        qBase,
-                                                        queryStride,
-                                                        bk,
-                                                        kvOff,
-                                                        cacheCount,
-                                                        BcRows - cacheCount,
-                                                        headSize,
-                                                        scale,
-                                                        S,
-                                                        i0 * BcRows,
-                                                        BcRows);
-                                        } else {
-                                            for (int t = 0; t < qr; t++) {
-                                                int qOffset =
-                                                        (qStart + i0 + t) * queryStride + hHead;
-                                                // deliberately NOT qkRowF32: this path's models
-                                                // (lfm2,
-                                                // gptoss, llama chunked) hold their behavior gates
-                                                // against
-                                                // the historical dot fallback - swapping it flipped
-                                                // LFM2.5's
-                                                // borderline multi-turn tool loop. The causal path
-                                                // DOES
-                                                // use
-                                                // qkRowF32 (its byte gate demands tile-consistent
-                                                // rows);
-                                                // aligning this one belongs to the chunk-shape
-                                                // golden
-                                                // item.
-                                                for (int j = 0; j < BcRows; j++) {
-                                                    S[(i0 + t) * BcRows + j] =
-                                                            dotQK(
-                                                                            qRaw,
-                                                                            qOffset,
-                                                                            j < cacheCount
-                                                                                    ? cacheK
-                                                                                    : bk,
-                                                                            kvOff[j],
-                                                                            headSize)
-                                                                    * scale;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    for (int i = 0; i < BrRows; i++) {
-                                        int globalQ = qStart + i + startPos;
-                                        int qAttStart =
-                                                window > 0 ? Math.max(0, globalQ - window + 1) : 0;
-                                        int rowBase = i * BcRows;
-                                        // masking is a PREFIX (window) plus a SUFFIX (causal) of
-                                        // the
-                                        // row:
-                                        // zeroing them directly keeps every live score finite,
-                                        // which is
-                                        // what
-                                        // lets the exp pass vectorize (see expRowInPlace)
-                                        int lo = Math.min(BcRows, Math.max(0, qAttStart - kvStart));
-                                        int hi =
-                                                bidir
-                                                        ? BcRows
-                                                        : Math.min(BcRows, globalQ - kvStart + 1);
-                                        if (hi <= lo) {
-                                            Arrays.fill(S, rowBase, rowBase + BcRows, 0f);
-                                            continue;
-                                        }
-                                        Arrays.fill(S, rowBase, rowBase + lo, 0f);
-                                        Arrays.fill(S, rowBase + hi, rowBase + BcRows, 0f);
-                                        if (biasRaw != null) {
-                                            // the live keys within extent, nearest last
-                                            int nearest = globalQ - kvStart;
-                                            long row = ((long) (qStart + i) * nHeads + h) * extent;
-                                            for (int j = Math.max(lo, nearest - extent + 1);
-                                                    j < hi;
-                                                    j++)
-                                                S[rowBase + j] +=
-                                                        readFloat(
-                                                                biasRaw.vseg(),
-                                                                biasRaw.vbase()
-                                                                        + (row + nearest - j)
-                                                                                * Float.BYTES);
-                                        }
-                                        float blockMax = rowMax(S, rowBase + lo, hi - lo);
-                                        float rowM = M[i];
-                                        double rowL = L[i];
-                                        float newMax = Math.max(rowM, blockMax);
-                                        if (newMax > rowM) {
-                                            float rst = FastMath.expNeg(rowM - newMax);
-                                            normalize(
-                                                    outRaw,
-                                                    (qStart + i) * queryStride + hHead,
-                                                    headSize,
-                                                    rst);
-                                            rowL *= rst;
-                                            rowM = newMax;
-                                        }
-                                        M[i] = rowM;
-                                        L[i] = rowL + expRowInPlace(S, rowBase + lo, hi - lo, rowM);
-                                    }
-
-                                    for (int i0 = 0; i0 < BrRows; i0 += QT) {
-                                        int qr = Math.min(QT, BrRows - i0);
-                                        int oBase = (qStart + i0) * queryStride + hHead;
-                                        if (vec && qr == QT) {
-                                            if (cacheCount > 0)
-                                                pvTile(
-                                                        outRaw,
-                                                        oBase,
-                                                        queryStride,
-                                                        cacheV,
-                                                        kvOff,
-                                                        0,
-                                                        cacheCount,
-                                                        headSize,
-                                                        S,
-                                                        i0 * BcRows,
-                                                        BcRows);
-                                            if (cacheCount < BcRows)
-                                                pvTile(
-                                                        outRaw,
-                                                        oBase,
-                                                        queryStride,
-                                                        bv,
-                                                        kvOff,
-                                                        cacheCount,
-                                                        BcRows - cacheCount,
-                                                        headSize,
-                                                        S,
-                                                        i0 * BcRows,
-                                                        BcRows);
-                                        } else {
-                                            for (int t = 0; t < qr; t++) {
-                                                int oOffset =
-                                                        (qStart + i0 + t) * queryStride + hHead;
-                                                int rowBase = (i0 + t) * BcRows;
-                                                for (int j = 0; j < BcRows; j++) {
-                                                    float p = S[rowBase + j];
-                                                    if (p != 0f)
-                                                        accumulate(
-                                                                outRaw,
-                                                                oOffset,
-                                                                j < cacheCount ? cacheV : bv,
-                                                                kvOff[j],
-                                                                headSize,
-                                                                p);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (sinksRaw == null) {
-                                    for (int i = 0; i < BrRows; i++) {
-                                        normalize(
-                                                outRaw,
-                                                (qStart + i) * queryStride + hHead,
-                                                headSize,
-                                                (float) (1.0 / L[i]));
-                                    }
-                                } else {
-                                    // Fold the per-head sink: a virtual key (score=sink, value=0)
-                                    // adds exp(sink-newM) to the denominator only; out_i, currently
-                                    // scaled to running max M[i], rescales by exp(M[i]-newM).
-                                    for (int i = 0; i < BrRows; i++) {
-                                        // with a bias the sinks are per query row
-                                        long sinkRow =
-                                                biasRaw != null ? (long) (qStart + i) * nHeads : 0;
-                                        float sink =
-                                                readFloat(
-                                                        sinksRaw.vseg(),
-                                                        sinksRaw.vbase()
-                                                                + (sinkRow + h) * Float.BYTES);
-                                        float newM = Math.max(M[i], sink);
-                                        float factor =
-                                                M[i] == Float.NEGATIVE_INFINITY
-                                                        ? 0f
-                                                        : (float) Math.exp(M[i] - newM);
-                                        double Lf = L[i] * factor + Math.exp(sink - newM);
-                                        float inv = Lf == 0.0 ? 0f : (float) (factor / Lf);
-                                        normalize(
-                                                outRaw,
-                                                (qStart + i) * queryStride + hHead,
-                                                headSize,
-                                                inv);
-                                    }
-                                }
-                            });
+            if (Segments.USE_VECTOR_API) {
+                prefillVector(
+                        qRaw,
+                        outRaw,
+                        ck,
+                        cv,
+                        bk,
+                        bv,
+                        true,
+                        nHeads,
+                        startPos,
+                        seqLen,
+                        headSize,
+                        kvDim,
+                        queryStride,
+                        batchKvStride,
+                        kvMul,
+                        scale,
+                        window,
+                        ringMask,
+                        sinksRaw,
+                        bidir,
+                        biasRaw,
+                        extent);
+            } else {
+                prefillScalar(
+                        qRaw,
+                        outRaw,
+                        ck,
+                        cv,
+                        bk,
+                        bv,
+                        true,
+                        nHeads,
+                        startPos,
+                        seqLen,
+                        headSize,
+                        kvDim,
+                        queryStride,
+                        batchKvStride,
+                        kvMul,
+                        scale,
+                        window,
+                        ringMask,
+                        sinksRaw,
+                        bidir,
+                        biasRaw,
+                        extent);
+            }
         } finally {
             Reference.reachabilityFence(q);
             Reference.reachabilityFence(out);
@@ -1725,6 +1986,520 @@ public final class FlashAttention {
             Reference.reachabilityFence(sinks);
             Reference.reachabilityFence(bias);
         }
+    }
+
+    private static void prefillVector(
+            Raw qRaw,
+            Raw outRaw,
+            Src ck,
+            Src cv,
+            Src bk,
+            Src bv,
+            boolean splitKv,
+            int nHeads,
+            int startPos,
+            int seqLen,
+            int headSize,
+            int kvDim,
+            int queryStride,
+            int batchKvStride,
+            int kvMul,
+            float scale,
+            int window,
+            int ringMask,
+            Raw sinksRaw,
+            boolean bidir,
+            Raw biasRaw,
+            int extent) {
+        if (seqLen <= 0) return;
+        int bc = headSize <= 64 ? 128 : 64;
+        int nKvHeads = Math.max(1, nHeads / kvMul);
+        int threads = Parallel.threads();
+        int qBlocks128 = (seqLen + 127) / 128;
+        int qBlocks64 = (seqLen + 63) / 64;
+        int qBlocks32 = (seqLen + 31) / 32;
+        final int br;
+        final int groupSize;
+        if (nKvHeads * qBlocks128 >= 2 * threads) {
+            br = 128;
+            groupSize = kvMul;
+        } else if (nKvHeads * qBlocks64 >= 2 * threads) {
+            br = 64;
+            groupSize = kvMul;
+        } else if (startPos < seqLen && nKvHeads * qBlocks32 >= 2 * threads) {
+            br = 32;
+            groupSize = kvMul;
+        } else {
+            br = 64;
+            int chosen = 1;
+            for (int g = kvMul; g >= 1; g--) {
+                if (kvMul % g == 0 && (nHeads / g) * qBlocks64 >= threads) {
+                    chosen = g;
+                    break;
+                }
+            }
+            groupSize = chosen;
+        }
+
+        int attStart = window > 0 ? Math.max(0, startPos - window + 1) : 0;
+        int nQBlocks = (seqLen + br - 1) / br;
+        int nGroups = nHeads / groupSize;
+        int len = Segments.F_SPECIES.length();
+        boolean vBlocked = len == 16 && headSize > 64 && (headSize & 63) == 0;
+        int nStripsMax = (bc + len - 1) / len;
+        int sStrideMax = nStripsMax * len;
+
+        Parallel.shared()
+                .run(
+                        nGroups * nQBlocks,
+                        (idx, slot) -> {
+                            int qb = (nQBlocks - 1) - (idx / nGroups);
+                            int gIdx = idx % nGroups;
+                            int qStart = qb * br;
+                            int qEnd = Math.min(seqLen, qStart + br);
+                            int brRows = qEnd - qStart;
+                            int h0 = gIdx * groupSize;
+                            int kvHeadOffset = (h0 / kvMul) * headSize;
+
+                            Buffers buffers = buffers(slot);
+                            float[] qBuf = buffers.ensureQBuf(groupSize * brRows * headSize);
+                            float[] oBuf = buffers.ensureOBuf(groupSize * brRows * headSize);
+                            float[] M = buffers.ensureM(groupSize * brRows);
+                            double[] L = buffers.ensureL(groupSize * brRows);
+                            float[] S = buffers.ensureS(groupSize * brRows * sStrideMax);
+                            float[] kPanel = buffers.ensureKPanel(nStripsMax * headSize * len);
+                            float[] kvTmp = buffers.ensureKvTmp(bc * headSize);
+                            long[] kvOff =
+                                    (splitKv && ringMask != 0) ? buffers.ensureKvOff(bc) : null;
+
+                            for (int g = 0; g < groupSize; g++) {
+                                int row0 = g * brRows;
+                                packScaledQToArray(
+                                        qRaw,
+                                        qStart,
+                                        queryStride,
+                                        (h0 + g) * headSize,
+                                        brRows,
+                                        headSize,
+                                        scale,
+                                        qBuf,
+                                        row0);
+                            }
+                            Arrays.fill(oBuf, 0, groupSize * brRows * headSize, 0f);
+                            Arrays.fill(M, 0, groupSize * brRows, Float.NEGATIVE_INFINITY);
+                            Arrays.fill(L, 0, groupSize * brRows, 0.0);
+
+                            int blockMaxQ = bidir ? startPos + seqLen - 1 : startPos + qEnd - 1;
+                            int firstKv = attStart;
+                            if (window > 0) {
+                                int lowest = Math.max(attStart, startPos + qStart - window + 1);
+                                firstKv = attStart + (lowest - attStart) / bc * bc;
+                            }
+                            for (int kvStart = firstKv; kvStart <= blockMaxQ; kvStart += bc) {
+                                int kvEnd = Math.min(seqLen + startPos, kvStart + bc);
+                                int bcRows = kvEnd - kvStart;
+                                if (bcRows <= 0) continue;
+
+                                int nStrips = (bcRows + len - 1) / len;
+                                int sStride = nStrips * len;
+                                int cacheCount =
+                                        splitKv
+                                                ? Math.max(0, Math.min(bcRows, startPos - kvStart))
+                                                : bcRows;
+                                int batchCount = bcRows - cacheCount;
+                                if (kvOff != null && cacheCount > 0) {
+                                    for (int j = 0; j < cacheCount; j++) {
+                                        int kvPos = kvStart + j;
+                                        kvOff[j] = (long) (kvPos & ringMask) * kvDim + kvHeadOffset;
+                                    }
+                                }
+
+                                // K phase: stage K into kvTmp, transpose to kPanel, run QK^T +
+                                // softmax for each head in the group
+                                loadKvToArray(
+                                        ck,
+                                        bk,
+                                        splitKv,
+                                        startPos,
+                                        kvStart,
+                                        cacheCount,
+                                        batchCount,
+                                        kvDim,
+                                        batchKvStride,
+                                        kvHeadOffset,
+                                        ringMask,
+                                        kvOff,
+                                        headSize,
+                                        kvTmp);
+                                transposeKToPanel(kvTmp, bcRows, headSize, kPanel);
+
+                                for (int g = 0; g < groupSize; g++) {
+                                    int h = h0 + g;
+                                    int qRow0 = g * brRows;
+                                    int sGroupBase = qRow0 * sStride;
+                                    for (int i0 = 0; i0 < brRows; i0 += 8) {
+                                        int subRows = Math.min(8, brRows - i0);
+                                        qkPanel(
+                                                qBuf,
+                                                qRow0 + i0,
+                                                subRows,
+                                                headSize,
+                                                kPanel,
+                                                nStrips,
+                                                S,
+                                                sGroupBase + i0 * sStride,
+                                                sStride);
+
+                                        for (int i = i0; i < i0 + subRows; i++) {
+                                            int globalQ = qStart + i + startPos;
+                                            int qAttStart =
+                                                    window > 0
+                                                            ? Math.max(0, globalQ - window + 1)
+                                                            : 0;
+                                            int rowBase = sGroupBase + i * sStride;
+                                            int lo =
+                                                    Math.min(
+                                                            bcRows,
+                                                            Math.max(0, qAttStart - kvStart));
+                                            int hi =
+                                                    bidir
+                                                            ? bcRows
+                                                            : Math.min(
+                                                                    bcRows, globalQ - kvStart + 1);
+                                            if (hi <= lo) {
+                                                Arrays.fill(S, rowBase, rowBase + bcRows, 0f);
+                                                continue;
+                                            }
+                                            if (lo > 0) Arrays.fill(S, rowBase, rowBase + lo, 0f);
+                                            if (hi < bcRows)
+                                                Arrays.fill(S, rowBase + hi, rowBase + bcRows, 0f);
+                                            if (biasRaw != null) {
+                                                int nearest = globalQ - kvStart;
+                                                long row =
+                                                        ((long) (qStart + i) * nHeads + h) * extent;
+                                                for (int j = Math.max(lo, nearest - extent + 1);
+                                                        j < hi;
+                                                        j++) {
+                                                    S[rowBase + j] +=
+                                                            readFloat(
+                                                                    biasRaw.vseg(),
+                                                                    biasRaw.vbase()
+                                                                            + (row + nearest - j)
+                                                                                    * Float.BYTES);
+                                                }
+                                            }
+                                            float blockMax = rowMax(S, rowBase + lo, hi - lo);
+                                            int mlIdx = qRow0 + i;
+                                            float rowM = M[mlIdx];
+                                            double rowL = L[mlIdx];
+                                            float newMax = Math.max(rowM, blockMax);
+                                            if (newMax > rowM) {
+                                                float rst = FastMath.expNeg(rowM - newMax);
+                                                if (rowM != Float.NEGATIVE_INFINITY) {
+                                                    normalizeArray(
+                                                            oBuf, mlIdx * headSize, headSize, rst);
+                                                }
+                                                rowL *= rst;
+                                                rowM = newMax;
+                                            }
+                                            M[mlIdx] = rowM;
+                                            L[mlIdx] =
+                                                    rowL
+                                                            + expRowInPlace(
+                                                                    S, rowBase + lo, hi - lo, rowM);
+                                        }
+                                    }
+                                }
+
+                                // V phase: reuse kvTmp for V so K and V never evict each other
+                                if (vBlocked) {
+                                    loadVBlocksToArray(
+                                            cv,
+                                            bv,
+                                            splitKv,
+                                            startPos,
+                                            kvStart,
+                                            cacheCount,
+                                            batchCount,
+                                            kvDim,
+                                            batchKvStride,
+                                            kvHeadOffset,
+                                            ringMask,
+                                            kvOff,
+                                            headSize,
+                                            kvTmp,
+                                            bcRows);
+                                    int blockElems = bcRows * 64;
+                                    for (int db = 0, dOff = 0; dOff < headSize; db++, dOff += 64) {
+                                        int vBlockBase = db * blockElems;
+                                        for (int g = 0; g < groupSize; g++) {
+                                            int qRow0 = g * brRows;
+                                            pvArrayBlock64(
+                                                    oBuf,
+                                                    qRow0,
+                                                    brRows,
+                                                    headSize,
+                                                    dOff,
+                                                    kvTmp,
+                                                    vBlockBase,
+                                                    bcRows,
+                                                    S,
+                                                    qRow0 * sStride,
+                                                    sStride);
+                                        }
+                                    }
+                                } else {
+                                    loadKvToArray(
+                                            cv,
+                                            bv,
+                                            splitKv,
+                                            startPos,
+                                            kvStart,
+                                            cacheCount,
+                                            batchCount,
+                                            kvDim,
+                                            batchKvStride,
+                                            kvHeadOffset,
+                                            ringMask,
+                                            kvOff,
+                                            headSize,
+                                            kvTmp);
+                                    for (int g = 0; g < groupSize; g++) {
+                                        int qRow0 = g * brRows;
+                                        pvArray(
+                                                oBuf,
+                                                qRow0,
+                                                brRows,
+                                                headSize,
+                                                kvTmp,
+                                                bcRows,
+                                                S,
+                                                qRow0 * sStride,
+                                                sStride);
+                                    }
+                                }
+                            }
+
+                            if (sinksRaw == null) {
+                                for (int g = 0; g < groupSize; g++) {
+                                    int hHead = (h0 + g) * headSize;
+                                    int qRow0 = g * brRows;
+                                    for (int i = 0; i < brRows; i++) {
+                                        int mlIdx = qRow0 + i;
+                                        float inv = L[mlIdx] == 0.0 ? 0f : (float) (1.0 / L[mlIdx]);
+                                        storeNormalized(
+                                                oBuf,
+                                                mlIdx * headSize,
+                                                outRaw,
+                                                (long) (qStart + i) * queryStride + hHead,
+                                                headSize,
+                                                inv);
+                                    }
+                                }
+                            } else {
+                                for (int g = 0; g < groupSize; g++) {
+                                    int h = h0 + g;
+                                    int hHead = h * headSize;
+                                    int qRow0 = g * brRows;
+                                    for (int i = 0; i < brRows; i++) {
+                                        int mlIdx = qRow0 + i;
+                                        long sinkRow =
+                                                biasRaw != null ? (long) (qStart + i) * nHeads : 0;
+                                        float inv =
+                                                sinkInvDenom(
+                                                        M[mlIdx], L[mlIdx], sinksRaw, sinkRow + h);
+                                        storeNormalized(
+                                                oBuf,
+                                                mlIdx * headSize,
+                                                outRaw,
+                                                (long) (qStart + i) * queryStride + hHead,
+                                                headSize,
+                                                inv);
+                                    }
+                                }
+                            }
+                        });
+    }
+
+    private static void prefillScalar(
+            Raw qRaw,
+            Raw outRaw,
+            Src ck,
+            Src cv,
+            Src bk,
+            Src bv,
+            boolean splitKv,
+            int nHeads,
+            int startPos,
+            int seqLen,
+            int headSize,
+            int kvDim,
+            int queryStride,
+            int batchKvStride,
+            int kvMul,
+            float scale,
+            int window,
+            int ringMask,
+            Raw sinksRaw,
+            boolean bidir,
+            Raw biasRaw,
+            int extent) {
+        int attStart = window > 0 ? Math.max(0, startPos - window + 1) : 0;
+        int nQBlocks = (seqLen + Br - 1) / Br;
+        Parallel.shared()
+                .run(
+                        nHeads * nQBlocks,
+                        (idx, slot) -> {
+                            int h = idx / nQBlocks;
+                            int qStart = (idx % nQBlocks) * Br;
+                            Buffers buffers = buffers(slot);
+                            float[] S = buffers.ensureS(Br * Bc);
+                            float[] M = buffers.ensureM(Br);
+                            double[] L = buffers.ensureL(Br);
+                            long[] kvOff = buffers.ensureKvOff(Bc);
+                            int hHead = h * headSize;
+                            int kvHeadOffset = (h / kvMul) * headSize;
+
+                            int qEnd = Math.min(seqLen, qStart + Br);
+                            int BrRows = qEnd - qStart;
+                            for (int i = 0; i < BrRows; i++) {
+                                M[i] = Float.NEGATIVE_INFINITY;
+                                L[i] = 0.0;
+                                fillF32(
+                                        outRaw,
+                                        (long) (qStart + i) * queryStride + hHead,
+                                        headSize,
+                                        0f);
+                            }
+
+                            int blockMaxQ = bidir ? startPos + seqLen - 1 : startPos + qEnd - 1;
+                            int firstKv = attStart;
+                            if (window > 0) {
+                                int lowest = Math.max(attStart, startPos + qStart - window + 1);
+                                firstKv = attStart + (lowest - attStart) / Bc * Bc;
+                            }
+                            for (int kvStart = firstKv; kvStart <= blockMaxQ; kvStart += Bc) {
+                                int kvEnd = Math.min(seqLen + startPos, kvStart + Bc);
+                                int BcRows = kvEnd - kvStart;
+                                if (BcRows <= 0) continue;
+
+                                int cacheCount =
+                                        splitKv
+                                                ? Math.max(0, Math.min(BcRows, startPos - kvStart))
+                                                : BcRows;
+                                for (int j = 0; j < BcRows; j++) {
+                                    int kvPos = kvStart + j;
+                                    kvOff[j] =
+                                            (!splitKv || kvPos < startPos)
+                                                    ? (long)
+                                                                            (ringMask != 0
+                                                                                            && splitKv
+                                                                                    ? (kvPos
+                                                                                            & ringMask)
+                                                                                    : kvPos)
+                                                                    * kvDim
+                                                            + kvHeadOffset
+                                                    : (long) (kvPos - startPos) * batchKvStride
+                                                            + kvHeadOffset;
+                                }
+
+                                for (int i = 0; i < BrRows; i++) {
+                                    int qOffset = (qStart + i) * queryStride + hHead;
+                                    int rowBase = i * BcRows;
+                                    for (int j = 0; j < BcRows; j++) {
+                                        S[rowBase + j] =
+                                                dotQK(
+                                                                qRaw,
+                                                                qOffset,
+                                                                j < cacheCount ? ck : bk,
+                                                                kvOff[j],
+                                                                headSize)
+                                                        * scale;
+                                    }
+                                    int globalQ = qStart + i + startPos;
+                                    int qAttStart =
+                                            window > 0 ? Math.max(0, globalQ - window + 1) : 0;
+                                    int lo = Math.min(BcRows, Math.max(0, qAttStart - kvStart));
+                                    int hi =
+                                            bidir
+                                                    ? BcRows
+                                                    : Math.min(BcRows, globalQ - kvStart + 1);
+                                    if (hi <= lo) {
+                                        Arrays.fill(S, rowBase, rowBase + BcRows, 0f);
+                                        continue;
+                                    }
+                                    Arrays.fill(S, rowBase, rowBase + lo, 0f);
+                                    Arrays.fill(S, rowBase + hi, rowBase + BcRows, 0f);
+                                    if (biasRaw != null) {
+                                        int nearest = globalQ - kvStart;
+                                        long row = ((long) (qStart + i) * nHeads + h) * extent;
+                                        for (int j = Math.max(lo, nearest - extent + 1);
+                                                j < hi;
+                                                j++) {
+                                            S[rowBase + j] +=
+                                                    readFloat(
+                                                            biasRaw.vseg(),
+                                                            biasRaw.vbase()
+                                                                    + (row + nearest - j)
+                                                                            * Float.BYTES);
+                                        }
+                                    }
+                                    float blockMax = rowMax(S, rowBase + lo, hi - lo);
+                                    float rowM = M[i];
+                                    double rowL = L[i];
+                                    float newMax = Math.max(rowM, blockMax);
+                                    if (newMax > rowM) {
+                                        float rst = FastMath.expNeg(rowM - newMax);
+                                        normalize(
+                                                outRaw,
+                                                (qStart + i) * queryStride + hHead,
+                                                headSize,
+                                                rst);
+                                        rowL *= rst;
+                                        rowM = newMax;
+                                    }
+                                    M[i] = rowM;
+                                    L[i] = rowL + expRowInPlace(S, rowBase + lo, hi - lo, rowM);
+                                }
+
+                                for (int i = 0; i < BrRows; i++) {
+                                    int oOffset = (qStart + i) * queryStride + hHead;
+                                    int rowBase = i * BcRows;
+                                    for (int j = 0; j < BcRows; j++) {
+                                        float p = S[rowBase + j];
+                                        if (p != 0f)
+                                            accumulate(
+                                                    outRaw,
+                                                    oOffset,
+                                                    j < cacheCount ? cv : bv,
+                                                    kvOff[j],
+                                                    headSize,
+                                                    p);
+                                    }
+                                }
+                            }
+
+                            if (sinksRaw == null) {
+                                for (int i = 0; i < BrRows; i++) {
+                                    normalize(
+                                            outRaw,
+                                            (qStart + i) * queryStride + hHead,
+                                            headSize,
+                                            (float) (1.0 / L[i]));
+                                }
+                            } else {
+                                for (int i = 0; i < BrRows; i++) {
+                                    long sinkRow =
+                                            biasRaw != null ? (long) (qStart + i) * nHeads : 0;
+                                    float inv = sinkInvDenom(M[i], L[i], sinksRaw, sinkRow + h);
+                                    normalize(
+                                            outRaw,
+                                            (qStart + i) * queryStride + hHead,
+                                            headSize,
+                                            inv);
+                                }
+                            }
+                        });
     }
 
     /**
@@ -1791,18 +2566,13 @@ public final class FlashAttention {
                     if (sinks == null) {
                         normalize(out, qOff, headSize, (float) (1.0 / l));
                     } else { // fold the per-head sink into the denominator
-                        float sink = readFloat(sinks.vseg(), sinks.vbase() + h * Float.BYTES);
-                        float newM = Math.max(m, sink);
-                        float factor =
-                                m == Float.NEGATIVE_INFINITY ? 0f : (float) Math.exp(m - newM);
-                        double denom = l * factor + Math.exp(sink - newM);
-                        normalize(
-                                out, qOff, headSize, denom == 0.0 ? 0f : (float) (factor / denom));
+                        normalize(out, qOff, headSize, sinkInvDenom(m, l, sinks, h));
                     }
                 });
     }
 
     /** Head {@code h}'s bias for a key {@code distance} behind the one decode query. */
+    @AlwaysInline("hot scalar helper in attention inner loops")
     private static float relativeBias(Raw bias, int h, int distance, int extent) {
         return distance < extent
                 ? readFloat(
@@ -1873,6 +2643,307 @@ public final class FlashAttention {
      * {@link #flashDecode} with the relative-position bias of {@link #relativePrefill}: {@code
      * bias} is {@code [nHeads][extent]} for the one query.
      */
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void qkDecode64G2(
+            float[] qBuf, int qRow0, float[] kBuf, int nKeys, float[] S, int s0, int s1) {
+        var sp = Segments.F_SPECIES;
+        int qb0 = qRow0 * 64, qb1 = qb0 + 64;
+        FloatVector q00 = FloatVector.fromArray(sp, qBuf, qb0);
+        FloatVector q01 = FloatVector.fromArray(sp, qBuf, qb0 + 16);
+        FloatVector q02 = FloatVector.fromArray(sp, qBuf, qb0 + 32);
+        FloatVector q03 = FloatVector.fromArray(sp, qBuf, qb0 + 48);
+        FloatVector q10 = FloatVector.fromArray(sp, qBuf, qb1);
+        FloatVector q11 = FloatVector.fromArray(sp, qBuf, qb1 + 16);
+        FloatVector q12 = FloatVector.fromArray(sp, qBuf, qb1 + 32);
+        FloatVector q13 = FloatVector.fromArray(sp, qBuf, qb1 + 48);
+        int k = 0;
+        int kb = 0;
+        for (; k + 1 < nKeys; k += 2, kb += 128) {
+            FloatVector k00 = FloatVector.fromArray(sp, kBuf, kb);
+            FloatVector k01 = FloatVector.fromArray(sp, kBuf, kb + 16);
+            FloatVector k02 = FloatVector.fromArray(sp, kBuf, kb + 32);
+            FloatVector k03 = FloatVector.fromArray(sp, kBuf, kb + 48);
+            FloatVector a00 = q00.mul(k00);
+            a00 = q01.fma(k01, a00);
+            a00 = q02.fma(k02, a00);
+            a00 = q03.fma(k03, a00);
+            FloatVector a10 = q10.mul(k00);
+            a10 = q11.fma(k01, a10);
+            a10 = q12.fma(k02, a10);
+            a10 = q13.fma(k03, a10);
+            FloatVector k10 = FloatVector.fromArray(sp, kBuf, kb + 64);
+            FloatVector k11 = FloatVector.fromArray(sp, kBuf, kb + 80);
+            FloatVector k12 = FloatVector.fromArray(sp, kBuf, kb + 96);
+            FloatVector k13 = FloatVector.fromArray(sp, kBuf, kb + 112);
+            FloatVector a01 = q00.mul(k10);
+            a01 = q01.fma(k11, a01);
+            a01 = q02.fma(k12, a01);
+            a01 = q03.fma(k13, a01);
+            FloatVector a11 = q10.mul(k10);
+            a11 = q11.fma(k11, a11);
+            a11 = q12.fma(k12, a11);
+            a11 = q13.fma(k13, a11);
+            S[s0 + k] = a00.reduceLanes(VectorOperators.ADD);
+            S[s0 + k + 1] = a01.reduceLanes(VectorOperators.ADD);
+            S[s1 + k] = a10.reduceLanes(VectorOperators.ADD);
+            S[s1 + k + 1] = a11.reduceLanes(VectorOperators.ADD);
+        }
+        for (; k < nKeys; k++, kb += 64) {
+            FloatVector k0 = FloatVector.fromArray(sp, kBuf, kb);
+            FloatVector k1 = FloatVector.fromArray(sp, kBuf, kb + 16);
+            FloatVector k2 = FloatVector.fromArray(sp, kBuf, kb + 32);
+            FloatVector k3 = FloatVector.fromArray(sp, kBuf, kb + 48);
+            FloatVector a0 = q00.mul(k0);
+            a0 = q01.fma(k1, a0);
+            a0 = q02.fma(k2, a0);
+            a0 = q03.fma(k3, a0);
+            FloatVector a1 = q10.mul(k0);
+            a1 = q11.fma(k1, a1);
+            a1 = q12.fma(k2, a1);
+            a1 = q13.fma(k3, a1);
+            S[s0 + k] = a0.reduceLanes(VectorOperators.ADD);
+            S[s1 + k] = a1.reduceLanes(VectorOperators.ADD);
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void qkDecode64G4(
+            float[] qBuf, int qRow0, float[] kBuf, int nKeys, float[] S, int sRow0, int sStride) {
+        var sp = Segments.F_SPECIES;
+        int qb0 = qRow0 * 64, qb1 = qb0 + 64, qb2 = qb1 + 64, qb3 = qb2 + 64;
+        FloatVector q00 = FloatVector.fromArray(sp, qBuf, qb0);
+        FloatVector q01 = FloatVector.fromArray(sp, qBuf, qb0 + 16);
+        FloatVector q02 = FloatVector.fromArray(sp, qBuf, qb0 + 32);
+        FloatVector q03 = FloatVector.fromArray(sp, qBuf, qb0 + 48);
+        FloatVector q10 = FloatVector.fromArray(sp, qBuf, qb1);
+        FloatVector q11 = FloatVector.fromArray(sp, qBuf, qb1 + 16);
+        FloatVector q12 = FloatVector.fromArray(sp, qBuf, qb1 + 32);
+        FloatVector q13 = FloatVector.fromArray(sp, qBuf, qb1 + 48);
+        FloatVector q20 = FloatVector.fromArray(sp, qBuf, qb2);
+        FloatVector q21 = FloatVector.fromArray(sp, qBuf, qb2 + 16);
+        FloatVector q22 = FloatVector.fromArray(sp, qBuf, qb2 + 32);
+        FloatVector q23 = FloatVector.fromArray(sp, qBuf, qb2 + 48);
+        FloatVector q30 = FloatVector.fromArray(sp, qBuf, qb3);
+        FloatVector q31 = FloatVector.fromArray(sp, qBuf, qb3 + 16);
+        FloatVector q32 = FloatVector.fromArray(sp, qBuf, qb3 + 32);
+        FloatVector q33 = FloatVector.fromArray(sp, qBuf, qb3 + 48);
+        int sr0 = sRow0, sr1 = sr0 + sStride, sr2 = sr1 + sStride, sr3 = sr2 + sStride;
+        for (int k = 0, kb = 0; k < nKeys; k++, kb += 64) {
+            FloatVector k0 = FloatVector.fromArray(sp, kBuf, kb);
+            FloatVector k1 = FloatVector.fromArray(sp, kBuf, kb + 16);
+            FloatVector k2 = FloatVector.fromArray(sp, kBuf, kb + 32);
+            FloatVector k3 = FloatVector.fromArray(sp, kBuf, kb + 48);
+            FloatVector a0 = q00.mul(k0);
+            a0 = q01.fma(k1, a0);
+            a0 = q02.fma(k2, a0);
+            a0 = q03.fma(k3, a0);
+            FloatVector a1 = q10.mul(k0);
+            a1 = q11.fma(k1, a1);
+            a1 = q12.fma(k2, a1);
+            a1 = q13.fma(k3, a1);
+            FloatVector a2 = q20.mul(k0);
+            a2 = q21.fma(k1, a2);
+            a2 = q22.fma(k2, a2);
+            a2 = q23.fma(k3, a2);
+            FloatVector a3 = q30.mul(k0);
+            a3 = q31.fma(k1, a3);
+            a3 = q32.fma(k2, a3);
+            a3 = q33.fma(k3, a3);
+            S[sr0 + k] = a0.reduceLanes(VectorOperators.ADD);
+            S[sr1 + k] = a1.reduceLanes(VectorOperators.ADD);
+            S[sr2 + k] = a2.reduceLanes(VectorOperators.ADD);
+            S[sr3 + k] = a3.reduceLanes(VectorOperators.ADD);
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void qkDecode64G1(
+            float[] qBuf, int qRow0, float[] kBuf, int nKeys, float[] S, int s0) {
+        var sp = Segments.F_SPECIES;
+        int qb = qRow0 * 64;
+        FloatVector q0 = FloatVector.fromArray(sp, qBuf, qb);
+        FloatVector q1 = FloatVector.fromArray(sp, qBuf, qb + 16);
+        FloatVector q2 = FloatVector.fromArray(sp, qBuf, qb + 32);
+        FloatVector q3 = FloatVector.fromArray(sp, qBuf, qb + 48);
+        int k = 0;
+        int kb = 0;
+        for (; k + 3 < nKeys; k += 4, kb += 256) {
+            FloatVector a0 = q0.mul(FloatVector.fromArray(sp, kBuf, kb));
+            a0 = q1.fma(FloatVector.fromArray(sp, kBuf, kb + 16), a0);
+            a0 = q2.fma(FloatVector.fromArray(sp, kBuf, kb + 32), a0);
+            a0 = q3.fma(FloatVector.fromArray(sp, kBuf, kb + 48), a0);
+
+            FloatVector a1 = q0.mul(FloatVector.fromArray(sp, kBuf, kb + 64));
+            a1 = q1.fma(FloatVector.fromArray(sp, kBuf, kb + 80), a1);
+            a1 = q2.fma(FloatVector.fromArray(sp, kBuf, kb + 96), a1);
+            a1 = q3.fma(FloatVector.fromArray(sp, kBuf, kb + 112), a1);
+
+            FloatVector a2 = q0.mul(FloatVector.fromArray(sp, kBuf, kb + 128));
+            a2 = q1.fma(FloatVector.fromArray(sp, kBuf, kb + 144), a2);
+            a2 = q2.fma(FloatVector.fromArray(sp, kBuf, kb + 160), a2);
+            a2 = q3.fma(FloatVector.fromArray(sp, kBuf, kb + 176), a2);
+
+            FloatVector a3 = q0.mul(FloatVector.fromArray(sp, kBuf, kb + 192));
+            a3 = q1.fma(FloatVector.fromArray(sp, kBuf, kb + 208), a3);
+            a3 = q2.fma(FloatVector.fromArray(sp, kBuf, kb + 224), a3);
+            a3 = q3.fma(FloatVector.fromArray(sp, kBuf, kb + 240), a3);
+
+            S[s0 + k] = a0.reduceLanes(VectorOperators.ADD);
+            S[s0 + k + 1] = a1.reduceLanes(VectorOperators.ADD);
+            S[s0 + k + 2] = a2.reduceLanes(VectorOperators.ADD);
+            S[s0 + k + 3] = a3.reduceLanes(VectorOperators.ADD);
+        }
+        for (; k < nKeys; k++, kb += 64) {
+            FloatVector a = q0.mul(FloatVector.fromArray(sp, kBuf, kb));
+            a = q1.fma(FloatVector.fromArray(sp, kBuf, kb + 16), a);
+            a = q2.fma(FloatVector.fromArray(sp, kBuf, kb + 32), a);
+            a = q3.fma(FloatVector.fromArray(sp, kBuf, kb + 48), a);
+            S[s0 + k] = a.reduceLanes(VectorOperators.ADD);
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void qkDecodeGenericG2(
+            float[] qBuf,
+            int qRow0,
+            int headSize,
+            float[] kBuf,
+            int nKeys,
+            float[] S,
+            int s0,
+            int s1) {
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int bound = sp.loopBound(headSize);
+        int qb0 = qRow0 * headSize, qb1 = qb0 + headSize;
+        for (int k = 0, kb = 0; k < nKeys; k++, kb += headSize) {
+            FloatVector a0 = FloatVector.zero(sp), a1 = a0;
+            for (int d = 0; d < bound; d += len) {
+                FloatVector kv = FloatVector.fromArray(sp, kBuf, kb + d);
+                a0 = FloatVector.fromArray(sp, qBuf, qb0 + d).fma(kv, a0);
+                a1 = FloatVector.fromArray(sp, qBuf, qb1 + d).fma(kv, a1);
+            }
+            float r0 = a0.reduceLanes(VectorOperators.ADD);
+            float r1 = a1.reduceLanes(VectorOperators.ADD);
+            for (int d = bound; d < headSize; d++) {
+                float kv = kBuf[kb + d];
+                r0 += qBuf[qb0 + d] * kv;
+                r1 += qBuf[qb1 + d] * kv;
+            }
+            S[s0 + k] = r0;
+            S[s1 + k] = r1;
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void qkDecodeGenericG1(
+            float[] qBuf, int qRow0, int headSize, float[] kBuf, int nKeys, float[] S, int s0) {
+        var sp = Segments.F_SPECIES;
+        int len = sp.length();
+        int bound = sp.loopBound(headSize);
+        int qb = qRow0 * headSize;
+        for (int k = 0, kb = 0; k < nKeys; k++, kb += headSize) {
+            FloatVector a = FloatVector.zero(sp);
+            for (int d = 0; d < bound; d += len) {
+                a =
+                        FloatVector.fromArray(sp, qBuf, qb + d)
+                                .fma(FloatVector.fromArray(sp, kBuf, kb + d), a);
+            }
+            float r = a.reduceLanes(VectorOperators.ADD);
+            for (int d = bound; d < headSize; d++) {
+                r += qBuf[qb + d] * kBuf[kb + d];
+            }
+            S[s0 + k] = r;
+        }
+    }
+
+    @NeverInline("a memory-in, memory-out tile: its own Vector API expansion unit in the image")
+    private static void qkDecodeWideG4(
+            float[] qBuf,
+            int qRow0,
+            int headSize,
+            float[] kBuf,
+            int nKeys,
+            float[] S,
+            int sRow0,
+            int sStride) {
+        var sp = Segments.F_SPECIES;
+        int qb0 = qRow0 * headSize,
+                qb1 = qb0 + headSize,
+                qb2 = qb1 + headSize,
+                qb3 = qb2 + headSize;
+        int sr0 = sRow0, sr1 = sr0 + sStride, sr2 = sr1 + sStride, sr3 = sr2 + sStride;
+        for (int k = 0, kb = 0; k < nKeys; k++, kb += headSize) {
+            FloatVector a0 = FloatVector.zero(sp), a1 = a0, a2 = a0, a3 = a0;
+            for (int d = 0; d < headSize; d += 64) {
+                FloatVector k0 = FloatVector.fromArray(sp, kBuf, kb + d);
+                FloatVector k1 = FloatVector.fromArray(sp, kBuf, kb + d + 16);
+                FloatVector k2 = FloatVector.fromArray(sp, kBuf, kb + d + 32);
+                FloatVector k3 = FloatVector.fromArray(sp, kBuf, kb + d + 48);
+                a0 = FloatVector.fromArray(sp, qBuf, qb0 + d).fma(k0, a0);
+                a0 = FloatVector.fromArray(sp, qBuf, qb0 + d + 16).fma(k1, a0);
+                a0 = FloatVector.fromArray(sp, qBuf, qb0 + d + 32).fma(k2, a0);
+                a0 = FloatVector.fromArray(sp, qBuf, qb0 + d + 48).fma(k3, a0);
+                a1 = FloatVector.fromArray(sp, qBuf, qb1 + d).fma(k0, a1);
+                a1 = FloatVector.fromArray(sp, qBuf, qb1 + d + 16).fma(k1, a1);
+                a1 = FloatVector.fromArray(sp, qBuf, qb1 + d + 32).fma(k2, a1);
+                a1 = FloatVector.fromArray(sp, qBuf, qb1 + d + 48).fma(k3, a1);
+                a2 = FloatVector.fromArray(sp, qBuf, qb2 + d).fma(k0, a2);
+                a2 = FloatVector.fromArray(sp, qBuf, qb2 + d + 16).fma(k1, a2);
+                a2 = FloatVector.fromArray(sp, qBuf, qb2 + d + 32).fma(k2, a2);
+                a2 = FloatVector.fromArray(sp, qBuf, qb2 + d + 48).fma(k3, a2);
+                a3 = FloatVector.fromArray(sp, qBuf, qb3 + d).fma(k0, a3);
+                a3 = FloatVector.fromArray(sp, qBuf, qb3 + d + 16).fma(k1, a3);
+                a3 = FloatVector.fromArray(sp, qBuf, qb3 + d + 32).fma(k2, a3);
+                a3 = FloatVector.fromArray(sp, qBuf, qb3 + d + 48).fma(k3, a3);
+            }
+            S[sr0 + k] = a0.reduceLanes(VectorOperators.ADD);
+            S[sr1 + k] = a1.reduceLanes(VectorOperators.ADD);
+            S[sr2 + k] = a2.reduceLanes(VectorOperators.ADD);
+            S[sr3 + k] = a3.reduceLanes(VectorOperators.ADD);
+        }
+    }
+
+    static void qkDecode(
+            float[] qBuf,
+            int nHeadsGroup,
+            int headSize,
+            float[] kBuf,
+            int nKeys,
+            float[] S,
+            int sStride) {
+        int len = Segments.F_SPECIES.length();
+        boolean fast64 = len == 16 && headSize == 64;
+        boolean wide64 = len == 16 && headSize > 64 && (headSize & 63) == 0;
+        int g = 0;
+        if (fast64) {
+            for (; g + 3 < nHeadsGroup; g += 4) {
+                qkDecode64G4(qBuf, g, kBuf, nKeys, S, g * sStride, sStride);
+            }
+        } else if (wide64) {
+            for (; g + 3 < nHeadsGroup; g += 4) {
+                qkDecodeWideG4(qBuf, g, headSize, kBuf, nKeys, S, g * sStride, sStride);
+            }
+        }
+        for (; g + 1 < nHeadsGroup; g += 2) {
+            int s0 = g * sStride;
+            int s1 = s0 + sStride;
+            if (fast64) {
+                qkDecode64G2(qBuf, g, kBuf, nKeys, S, s0, s1);
+            } else {
+                qkDecodeGenericG2(qBuf, g, headSize, kBuf, nKeys, S, s0, s1);
+            }
+        }
+        for (; g < nHeadsGroup; g++) {
+            int s0 = g * sStride;
+            if (fast64) {
+                qkDecode64G1(qBuf, g, kBuf, nKeys, S, s0);
+            } else {
+                qkDecodeGenericG1(qBuf, g, headSize, kBuf, nKeys, S, s0);
+            }
+        }
+    }
+
     public static void flashDecode(
             MemoryView<MemorySegment> q,
             MemoryView<MemorySegment> out,
@@ -1901,107 +2972,304 @@ public final class FlashAttention {
         Raw sinksRaw = sinks != null ? Raw.f32(sinks, "sinks") : null;
         Raw biasRaw = bias != null ? Raw.f32(bias, "bias") : null;
         int range = position - attStart + 1;
-        int nParts =
-                Math.max(
-                        1,
-                        Math.min(RuntimeFlags.THREADS, range / RuntimeFlags.DECODE_BLOCK_SIZE + 1));
         try {
-            if (nParts == 1) {
-                rollingDecode(
-                        qRaw, outRaw, ck, cv, bk, bv, nHeads, position, attStart, headSize, kvDim,
-                        kvMul, scale, ringMask, sinksRaw, biasRaw, extent);
+            if (!Segments.USE_VECTOR_API || range < 32) {
+                int nParts =
+                        Math.max(
+                                1,
+                                Math.min(
+                                        RuntimeFlags.THREADS,
+                                        range / RuntimeFlags.DECODE_BLOCK_SIZE + 1));
+                if (nParts == 1) {
+                    rollingDecode(
+                            qRaw, outRaw, ck, cv, bk, bv, nHeads, position, attStart, headSize,
+                            kvDim, kvMul, scale, ringMask, sinksRaw, biasRaw, extent);
+                    return;
+                }
+                int blockSize = range / nParts;
+                int totalPartials = nParts * nHeads;
+                scratch.ensure(totalPartials, headSize);
+                Raw pO = scratch.oRaw();
+                float[] pM = scratch.m;
+                double[] pL = scratch.l;
+                Parallel.shared()
+                        .run(
+                                totalPartials,
+                                (task, slot) -> {
+                                    int p = task / nHeads, h = task - p * nHeads;
+                                    int tStart = attStart + p * blockSize;
+                                    int tEnd =
+                                            (p + 1 == nParts)
+                                                    ? position + 1
+                                                    : attStart + (p + 1) * blockSize;
+                                    int kvHeadOffset = (h / kvMul) * headSize;
+                                    int qOff = h * headSize;
+                                    int oOff = task * headSize;
+                                    fillF32(pO, oOff, headSize, 0f);
+                                    float m = Float.NEGATIVE_INFINITY;
+                                    double l = 0.0;
+                                    for (int t = tStart; t < tEnd; t++) {
+                                        boolean cur = bk != null && t >= position;
+                                        long off =
+                                                cur
+                                                        ? kvHeadOffset
+                                                        : ((long)
+                                                                                (ringMask != 0
+                                                                                        ? (t
+                                                                                                & ringMask)
+                                                                                        : t)
+                                                                        * kvDim
+                                                                + kvHeadOffset);
+                                        float score =
+                                                dotQK(qRaw, qOff, cur ? bk : ck, off, headSize)
+                                                        * scale;
+                                        if (biasRaw != null)
+                                            score += relativeBias(biasRaw, h, position - t, extent);
+                                        if (score > m) {
+                                            float rescale = (float) Math.exp(m - score);
+                                            normalize(pO, oOff, headSize, rescale);
+                                            l *= rescale;
+                                            m = score;
+                                        }
+                                        float prob = (float) Math.exp(score - m);
+                                        accumulate(pO, oOff, cur ? bv : cv, off, headSize, prob);
+                                        l += prob;
+                                    }
+                                    pM[task] = m;
+                                    pL[task] = l;
+                                });
+                Src pOSrc = new Src(pO, false);
+                Parallel.forLoop(
+                        0,
+                        nHeads,
+                        h ->
+                                mergeDecodeHead(
+                                        h, nHeads, nParts, headSize, outRaw, pOSrc, pM, pL,
+                                        sinksRaw));
                 return;
             }
-            int blockSize = range / nParts;
-            int totalPartials = nParts * nHeads;
-            scratch.ensure(totalPartials, headSize);
-            Raw pO = scratch.oRaw();
-            float[] pM = scratch.m;
-            double[] pL = scratch.l;
 
-            // Each (partition, head) does an independent online softmax over its key slice into a
-            // partial.
+            int nKvHeads = Math.max(1, nHeads / kvMul);
+            int threads = RuntimeFlags.THREADS;
+            final int nParts;
+            final int gSize;
+            if (range < RuntimeFlags.DECODE_BLOCK_SIZE) {
+                if (nKvHeads >= threads) {
+                    nParts = 1;
+                    gSize = kvMul;
+                } else if (range >= 256) {
+                    gSize = kvMul;
+                    nParts =
+                            Math.max(1, Math.min(range / 128, (threads + nKvHeads - 1) / nKvHeads));
+                } else {
+                    nParts = 1;
+                    int chosen = 1;
+                    for (int g = kvMul; g >= 1; g--) {
+                        if (kvMul % g == 0 && (nHeads / g) >= threads) {
+                            chosen = g;
+                            break;
+                        }
+                    }
+                    gSize = chosen;
+                }
+            } else {
+                gSize = kvMul;
+                int targetTasks = threads * 4;
+                int maxParts = Math.max(1, range / RuntimeFlags.DECODE_BLOCK_SIZE);
+                nParts = Math.max(1, Math.min(maxParts, (targetTasks + nKvHeads - 1) / nKvHeads));
+            }
+
+            int nGroups = nHeads / gSize;
+            int totalTasks = nParts * nGroups;
+            int blockSize = range / nParts;
+            int decodeBc = headSize <= 64 ? 128 : 64;
+
+            final Raw pO;
+            final float[] pM;
+            final double[] pL;
+            if (nParts > 1) {
+                scratch.ensure(nParts * nHeads, headSize);
+                pO = scratch.oRaw();
+                pM = scratch.m;
+                pL = scratch.l;
+            } else {
+                pO = null;
+                pM = null;
+                pL = null;
+            }
+
             Parallel.shared()
-                    .run( // one (partition, head) per job
-                            totalPartials,
-                            (task, slot) -> {
-                                int p = task / nHeads, h = task - p * nHeads;
+                    .run(
+                            totalTasks,
+                            (taskIdx, slot) -> {
+                                int p = taskIdx / nGroups;
+                                int gIdx = taskIdx - p * nGroups;
                                 int tStart = attStart + p * blockSize;
                                 int tEnd =
                                         (p + 1 == nParts)
                                                 ? position + 1
                                                 : attStart + (p + 1) * blockSize;
-                                int kvHeadOffset = (h / kvMul) * headSize;
-                                int qOff = h * headSize;
-                                int oOff = task * headSize;
-                                fillF32(pO, oOff, headSize, 0f);
-                                float m = Float.NEGATIVE_INFINITY;
-                                double l = 0.0;
-                                for (int t = tStart; t < tEnd; t++) {
-                                    boolean cur = bk != null && t >= position;
-                                    long off =
-                                            cur
-                                                    ? kvHeadOffset
-                                                    : ((long) (ringMask != 0 ? (t & ringMask) : t)
-                                                                    * kvDim
-                                                            + kvHeadOffset);
-                                    float score =
-                                            dotQK(qRaw, qOff, cur ? bk : ck, off, headSize) * scale;
-                                    if (biasRaw != null)
-                                        score += relativeBias(biasRaw, h, position - t, extent);
-                                    if (score > m) {
-                                        float rescale = (float) Math.exp(m - score);
-                                        normalize(pO, oOff, headSize, rescale);
-                                        l *= rescale;
-                                        m = score;
+                                int h0 = gIdx * gSize;
+                                int kvHeadOffset = (h0 / kvMul) * headSize;
+
+                                Buffers buf = buffers(slot);
+                                float[] qBuf = buf.ensureQBuf(gSize * headSize);
+                                float[] oBuf = buf.ensureOBuf(gSize * headSize);
+                                float[] M = buf.ensureM(gSize);
+                                double[] L = buf.ensureL(gSize);
+                                float[] S = buf.ensureS(gSize * decodeBc);
+                                float[] kvTmp = buf.ensureKvTmp(decodeBc * headSize);
+                                long[] kvOff = ringMask != 0 ? buf.ensureKvOff(decodeBc) : null;
+
+                                packScaledQToArray(
+                                        qRaw,
+                                        0,
+                                        headSize,
+                                        h0 * headSize,
+                                        gSize,
+                                        headSize,
+                                        scale,
+                                        qBuf,
+                                        0);
+                                Arrays.fill(oBuf, 0, gSize * headSize, 0f);
+                                Arrays.fill(M, 0, gSize, Float.NEGATIVE_INFINITY);
+                                Arrays.fill(L, 0, gSize, 0.0);
+
+                                for (int tb = tStart; tb < tEnd; tb += decodeBc) {
+                                    int nKeys = Math.min(decodeBc, tEnd - tb);
+                                    int cacheKeys =
+                                            (bk != null && tb + nKeys > position)
+                                                    ? Math.max(0, position - tb)
+                                                    : nKeys;
+                                    int batchKeys = nKeys - cacheKeys;
+
+                                    if (ringMask != 0 && cacheKeys > 0) {
+                                        for (int j = 0; j < cacheKeys; j++) {
+                                            kvOff[j] =
+                                                    (long) ((tb + j) & ringMask) * kvDim
+                                                            + kvHeadOffset;
+                                        }
                                     }
-                                    float prob = (float) Math.exp(score - m);
-                                    accumulate(pO, oOff, cur ? bv : cv, off, headSize, prob);
-                                    l += prob;
+                                    loadKvToArray(
+                                            ck,
+                                            bk,
+                                            true,
+                                            position,
+                                            tb,
+                                            cacheKeys,
+                                            batchKeys,
+                                            kvDim,
+                                            0,
+                                            kvHeadOffset,
+                                            ringMask,
+                                            kvOff,
+                                            headSize,
+                                            kvTmp);
+
+                                    qkDecode(qBuf, gSize, headSize, kvTmp, nKeys, S, nKeys);
+
+                                    for (int g = 0; g < gSize; g++) {
+                                        int rowBase = g * nKeys;
+                                        if (biasRaw != null) {
+                                            int h = h0 + g;
+                                            int maxDist = position - tb;
+                                            int kFrom = Math.max(0, maxDist - extent + 1);
+                                            long biasBase = (long) h * extent;
+                                            for (int k = kFrom; k < nKeys; k++) {
+                                                S[rowBase + k] +=
+                                                        readFloat(
+                                                                biasRaw.vseg(),
+                                                                biasRaw.vbase()
+                                                                        + (biasBase + (maxDist - k))
+                                                                                * Float.BYTES);
+                                            }
+                                        }
+                                        float blockMax = rowMax(S, rowBase, nKeys);
+                                        float rowM = M[g];
+                                        double rowL = L[g];
+                                        float newMax = Math.max(rowM, blockMax);
+                                        if (newMax > rowM) {
+                                            float rst = FastMath.expNeg(rowM - newMax);
+                                            if (rowM != Float.NEGATIVE_INFINITY) {
+                                                normalizeArray(oBuf, g * headSize, headSize, rst);
+                                            }
+                                            rowL *= rst;
+                                            rowM = newMax;
+                                        }
+                                        M[g] = rowM;
+                                        L[g] = rowL + expRowInPlace(S, rowBase, nKeys, rowM);
+                                    }
+
+                                    loadKvToArray(
+                                            cv,
+                                            bv,
+                                            true,
+                                            position,
+                                            tb,
+                                            cacheKeys,
+                                            batchKeys,
+                                            kvDim,
+                                            0,
+                                            kvHeadOffset,
+                                            ringMask,
+                                            kvOff,
+                                            headSize,
+                                            kvTmp);
+
+                                    pvArray(oBuf, 0, gSize, headSize, kvTmp, nKeys, S, 0, nKeys);
                                 }
-                                pM[task] = m;
-                                pL[task] = l;
+
+                                if (nParts == 1) {
+                                    for (int g = 0; g < gSize; g++) {
+                                        int h = h0 + g;
+                                        float inv =
+                                                sinksRaw == null
+                                                        ? (L[g] == 0.0 ? 0f : (float) (1.0 / L[g]))
+                                                        : sinkInvDenom(M[g], L[g], sinksRaw, h);
+                                        storeNormalized(
+                                                oBuf,
+                                                g * headSize,
+                                                outRaw,
+                                                (long) h * headSize,
+                                                headSize,
+                                                inv);
+                                    }
+                                } else {
+                                    for (int g = 0; g < gSize; g++) {
+                                        int partialIdx = p * nHeads + (h0 + g);
+                                        MemorySegment.copy(
+                                                oBuf,
+                                                g * headSize,
+                                                pO.vseg(),
+                                                FLOAT_LE,
+                                                pO.vbase()
+                                                        + (long) partialIdx
+                                                                * headSize
+                                                                * Float.BYTES,
+                                                headSize);
+                                        pM[partialIdx] = M[g];
+                                        pL[partialIdx] = L[g];
+                                    }
+                                }
                             });
 
-            // Merge the partitions' partials per head (two-pass online softmax), folding an
-            // optional
-            // sink.
-            Src pOSrc = new Src(pO, false);
-            Parallel.forLoop(
-                    0,
-                    nHeads,
-                    h -> {
-                        int qOff = h * headSize;
-                        float gM = Float.NEGATIVE_INFINITY;
-                        for (int p = 0; p < nParts; p++) gM = Math.max(gM, pM[p * nHeads + h]);
-                        fillF32(outRaw, qOff, headSize, 0f);
-                        double gL = 0.0;
-                        for (int p = 0; p < nParts; p++) {
-                            int task = p * nHeads + h;
-                            float pm = pM[task];
-                            if (pm == Float.NEGATIVE_INFINITY) continue;
-                            float w = (float) Math.exp(pm - gM);
-                            accumulate(outRaw, qOff, pOSrc, task * headSize, headSize, w);
-                            gL += pL[task] * w;
-                        }
-                        if (sinksRaw == null) {
-                            normalize(outRaw, qOff, headSize, gL == 0.0 ? 0f : (float) (1.0 / gL));
-                        } else {
-                            float sink =
-                                    readFloat(sinksRaw.vseg(), sinksRaw.vbase() + h * Float.BYTES);
-                            float newM = Math.max(gM, sink);
-                            float factor =
-                                    gM == Float.NEGATIVE_INFINITY
-                                            ? 0f
-                                            : (float) Math.exp(gM - newM);
-                            double denom = gL * factor + Math.exp(sink - newM);
-                            normalize(
-                                    outRaw,
-                                    qOff,
-                                    headSize,
-                                    denom == 0.0 ? 0f : (float) (factor / denom));
-                        }
-                    });
+            if (nParts > 1) {
+                Src pOSrc = new Src(pO, false);
+                if ((long) nHeads * nParts * headSize <= 16384) {
+                    for (int h = 0; h < nHeads; h++) {
+                        mergeDecodeHead(
+                                h, nHeads, nParts, headSize, outRaw, pOSrc, pM, pL, sinksRaw);
+                    }
+                } else {
+                    Parallel.forLoop(
+                            0,
+                            nHeads,
+                            h ->
+                                    mergeDecodeHead(
+                                            h, nHeads, nParts, headSize, outRaw, pOSrc, pM, pL,
+                                            sinksRaw));
+                }
+            }
         } finally {
             Reference.reachabilityFence(q);
             Reference.reachabilityFence(out);
@@ -2013,6 +3281,36 @@ public final class FlashAttention {
             Reference.reachabilityFence(bias);
             Reference.reachabilityFence(scratch);
         }
+    }
+
+    private static void mergeDecodeHead(
+            int h,
+            int nHeads,
+            int nParts,
+            int headSize,
+            Raw outRaw,
+            Src pOSrc,
+            float[] pM,
+            double[] pL,
+            Raw sinksRaw) {
+        int qOff = h * headSize;
+        float gM = Float.NEGATIVE_INFINITY;
+        for (int p = 0; p < nParts; p++) gM = Math.max(gM, pM[p * nHeads + h]);
+        fillF32(outRaw, qOff, headSize, 0f);
+        double gL = 0.0;
+        for (int p = 0; p < nParts; p++) {
+            int task = p * nHeads + h;
+            float pm = pM[task];
+            if (pm == Float.NEGATIVE_INFINITY) continue;
+            float w = (float) Math.exp(pm - gM);
+            accumulate(outRaw, qOff, pOSrc, (long) task * headSize, headSize, w);
+            gL += pL[task] * w;
+        }
+        float inv =
+                sinksRaw == null
+                        ? (gL == 0.0 ? 0f : (float) (1.0 / gL))
+                        : sinkInvDenom(gM, gL, sinksRaw, h);
+        normalize(outRaw, qOff, headSize, inv);
     }
 
     private FlashAttention() {}

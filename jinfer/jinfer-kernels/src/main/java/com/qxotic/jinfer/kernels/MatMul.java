@@ -745,11 +745,14 @@ public final class MatMul {
     // vectorDot / q8BlockFma (Tensors.java), byte-addressed (block-aligned always).
     // ------------------------------------------------------------------
 
+    @AlwaysInline("thin constant-species dispatcher in Native Image AOT")
     static float dotQ8(MemorySegment w, long wByte, MemorySegment x, long xByte, int k) {
-        if (F_SPECIES.vectorBitSize() == 512) {
-            return dotQ8_512(w, wByte, x, xByte, k);
-        }
-        return dotQ8Generic(w, wByte, x, xByte, k);
+        return switch (F_SPECIES.vectorBitSize()) {
+            case 512 -> dotQ8_512(w, wByte, x, xByte, k);
+            case 256 -> dotQ8_256(w, wByte, x, xByte, k);
+            case 128 -> dotQ8_128(w, wByte, x, xByte, k);
+            default -> throw new UnsupportedOperationException(F_SPECIES.toString());
+        };
     }
 
     private static float dotQ8_512(
@@ -795,92 +798,79 @@ public final class MatMul {
         return result;
     }
 
-    private static float dotQ8Generic(
+    private static float dotQ8_256(
             MemorySegment w, long wByte, MemorySegment x, long xByte, int k) {
-        float result = 0f;
         int upperBound = k / Q8_BLOCK * Q8_BLOCK;
         FloatVector val = FloatVector.zero(F_SPECIES);
         long bo = wByte;
         int j = 0;
         for (; j < upperBound; j += Q8_BLOCK, bo += Q8_BLOCK_BYTES) {
-            val = blockFma(w, bo, x, xByte + 4L * j, val);
+            long xOff = xByte + 4L * j;
+            var wScale = FloatVector.broadcast(F_SPECIES, readFloat16(w, bo));
+            var wBytes =
+                    ByteVector.fromMemorySegment(
+                            ByteVector.SPECIES_256, w, bo + 2, ByteOrder.LITTLE_ENDIAN);
+            var s0 =
+                    FloatVector.fromMemorySegment(F_SPECIES, x, xOff, ByteOrder.LITTLE_ENDIAN)
+                            .mul(wBytes.castShape(F_SPECIES, 0));
+            var s1 =
+                    FloatVector.fromMemorySegment(F_SPECIES, x, xOff + 64, ByteOrder.LITTLE_ENDIAN)
+                            .mul(wBytes.castShape(F_SPECIES, 2));
+            s0 =
+                    FloatVector.fromMemorySegment(F_SPECIES, x, xOff + 32, ByteOrder.LITTLE_ENDIAN)
+                            .fma(wBytes.castShape(F_SPECIES, 1), s0);
+            s1 =
+                    FloatVector.fromMemorySegment(F_SPECIES, x, xOff + 96, ByteOrder.LITTLE_ENDIAN)
+                            .fma(wBytes.castShape(F_SPECIES, 3), s1);
+            val = s0.add(s1).fma(wScale, val);
         }
-        result += val.reduceLanes(VectorOperators.ADD);
+        float result = val.reduceLanes(VectorOperators.ADD);
         if (j < k) {
             result += scalarTailQ8(w, bo, x, xByte + 4L * j, k - j);
         }
         return result;
     }
 
-    @AlwaysInline("hot Vector API leaf: an escaping FloatVector is materialized per call")
-    private static FloatVector blockFma(
-            MemorySegment w, long blockOffset, MemorySegment x, long xByte, FloatVector acc) {
-        var wScale = FloatVector.broadcast(F_SPECIES, readFloat16(w, blockOffset));
-        return switch (F_SPECIES.vectorBitSize()) {
-            case 512 -> {
-                var w0 =
-                        ByteVector.fromMemorySegment(
-                                ByteVector.SPECIES_128,
-                                w,
-                                blockOffset + 2,
-                                ByteOrder.LITTLE_ENDIAN);
-                var w1 =
-                        ByteVector.fromMemorySegment(
-                                ByteVector.SPECIES_128,
-                                w,
-                                blockOffset + 2 + 16,
-                                ByteOrder.LITTLE_ENDIAN);
-                var s0 = floatsAt(x, xByte).mul(w0.castShape(F_SPECIES, 0));
-                var s1 =
-                        floatsAt(x, xByte + 4L * F_SPECIES.length())
-                                .mul(w1.castShape(F_SPECIES, 0));
-                yield s0.add(s1).fma(wScale, acc);
-            }
-            case 256 -> {
+    private static float dotQ8_128(
+            MemorySegment w, long wByte, MemorySegment x, long xByte, int k) {
+        int upperBound = k / Q8_BLOCK * Q8_BLOCK;
+        FloatVector val = FloatVector.zero(F_SPECIES);
+        long bo = wByte;
+        int j = 0;
+        for (; j < upperBound; j += Q8_BLOCK, bo += Q8_BLOCK_BYTES) {
+            long xOff = xByte + 4L * j;
+            var wScale = FloatVector.broadcast(F_SPECIES, readFloat16(w, bo));
+            for (int i = 0; i < 2; ++i) {
+                long xBase = xOff + 64L * i;
                 var wBytes =
                         ByteVector.fromMemorySegment(
-                                ByteVector.SPECIES_256,
+                                ByteVector.SPECIES_128,
                                 w,
-                                blockOffset + 2,
+                                bo + 2 + 16L * i,
                                 ByteOrder.LITTLE_ENDIAN);
-                var s0 = floatsAt(x, xByte).mul(wBytes.castShape(F_SPECIES, 0));
+                var s0 =
+                        FloatVector.fromMemorySegment(F_SPECIES, x, xBase, ByteOrder.LITTLE_ENDIAN)
+                                .mul(wBytes.castShape(F_SPECIES, 0));
                 var s1 =
-                        floatsAt(x, xByte + 4L * 2 * F_SPECIES.length())
+                        FloatVector.fromMemorySegment(
+                                        F_SPECIES, x, xBase + 32, ByteOrder.LITTLE_ENDIAN)
                                 .mul(wBytes.castShape(F_SPECIES, 2));
                 s0 =
-                        floatsAt(x, xByte + 4L * F_SPECIES.length())
+                        FloatVector.fromMemorySegment(
+                                        F_SPECIES, x, xBase + 16, ByteOrder.LITTLE_ENDIAN)
                                 .fma(wBytes.castShape(F_SPECIES, 1), s0);
                 s1 =
-                        floatsAt(x, xByte + 4L * 3 * F_SPECIES.length())
+                        FloatVector.fromMemorySegment(
+                                        F_SPECIES, x, xBase + 48, ByteOrder.LITTLE_ENDIAN)
                                 .fma(wBytes.castShape(F_SPECIES, 3), s1);
-                yield s0.add(s1).fma(wScale, acc);
+                val = s0.add(s1).fma(wScale, val);
             }
-            case 128 -> {
-                FloatVector val = acc;
-                for (int i = 0; i < 2; ++i) {
-                    int off = i * 16;
-                    var wBytes =
-                            ByteVector.fromMemorySegment(
-                                    ByteVector.SPECIES_128,
-                                    w,
-                                    blockOffset + 2 + i * ByteVector.SPECIES_128.vectorByteSize(),
-                                    ByteOrder.LITTLE_ENDIAN);
-                    var s0 = floatsAt(x, xByte + 4L * off).mul(wBytes.castShape(F_SPECIES, 0));
-                    var s1 =
-                            floatsAt(x, xByte + 4L * (off + 2 * F_SPECIES.length()))
-                                    .mul(wBytes.castShape(F_SPECIES, 2));
-                    s0 =
-                            floatsAt(x, xByte + 4L * (off + F_SPECIES.length()))
-                                    .fma(wBytes.castShape(F_SPECIES, 1), s0);
-                    s1 =
-                            floatsAt(x, xByte + 4L * (off + 3 * F_SPECIES.length()))
-                                    .fma(wBytes.castShape(F_SPECIES, 3), s1);
-                    val = s0.add(s1).fma(wScale, val);
-                }
-                yield val;
-            }
-            default -> throw new UnsupportedOperationException(F_SPECIES.toString());
-        };
+        }
+        float result = val.reduceLanes(VectorOperators.ADD);
+        if (j < k) {
+            result += scalarTailQ8(w, bo, x, xByte + 4L * j, k - j);
+        }
+        return result;
     }
 
     // 512-path helper: 16 sign-extended bytes widened to a float vector (part-0 cast).

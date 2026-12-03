@@ -16,18 +16,18 @@ import org.junit.jupiter.api.Test;
 
 class GatedDeltaNetTest {
     /**
-     * The scalar-geometry cliff blames the geometry only: on a slow Vector API JIT (stock C2, or
-     * {@code -Djinfer.vector.jit=slow}) every geometry runs scalar and that is SLOW_JIT's report.
+     * The scalar-geometry cliff blames the geometry only: with Vector API disabled every geometry
+     * runs scalar; on any Vector API JIT (Graal or C2) covered geometries run on {@link
+     * VectorGatedDeltaNet}.
      */
     @Test
     void geometryCliffOnlyWhereTheVectorPathIsAvailable() {
-        boolean available = Segments.FAST_VECTOR_JIT && VectorGatedDeltaNet.enabled();
+        boolean available = Segments.USE_VECTOR_API && VectorGatedDeltaNet.enabled();
         assertFalse(GatedDeltaNet.geometryUncovered(256), "a covered geometry");
         assertEquals(
                 available,
                 GatedDeltaNet.geometryUncovered(F_SPECIES == null ? 3 : F_SPECIES.length() + 1));
-        if (!Segments.FAST_VECTOR_JIT)
-            assertFalse(GatedDeltaNet.geometryUncovered(3), "a slow JIT");
+        if (!Segments.USE_VECTOR_API) assertFalse(GatedDeltaNet.geometryUncovered(3), "scalar");
     }
 
     @Test

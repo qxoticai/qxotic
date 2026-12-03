@@ -75,18 +75,12 @@
 # 83 GB to 712 GB allocated. Leave it out.
 inline com/qxotic/jinfer/kernels/Ops.siluVec
 inline com/qxotic/jinfer/kernels/Ops.tanhVec
-inline com/qxotic/jinfer/kernels/VectorGatedDeltaNet.load
-inline com/qxotic/jinfer/kernels/VectorGatedDeltaNet.store
 inline com/qxotic/jinfer/kernels/VectorMamba2.load
 inline com/qxotic/jinfer/kernels/VectorMamba2.store
-inline com/qxotic/jinfer/kernels/FlashAttention.loadF32
-inline com/qxotic/jinfer/kernels/FlashAttention.loadF16
 inline com/qxotic/jinfer/kernels/FlashAttention.accumulate
-inline com/qxotic/jinfer/kernels/FlashAttention.qkRowF32
 inline com/qxotic/jinfer/kernels/FlashAttention.normalize
 inline com/qxotic/jinfer/kernels/MatMul.bytesAt
 inline com/qxotic/jinfer/kernels/MatMul.floatsAt
-inline com/qxotic/jinfer/kernels/MatMul.blockFma
 inline com/qxotic/jinfer/kernels/KimiDeltaAttention.load
 inline com/qxotic/jinfer/kernels/KimiDeltaAttention.store
 inline com/qxotic/jinfer/kernels/KimiDeltaAttention.update
