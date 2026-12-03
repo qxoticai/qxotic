@@ -58,6 +58,7 @@
     <module>jinfer-spring-ai</module>
     <module>jinfer-spring-ai-autoconfigure</module>
     <module>jinfer-spring-ai-spring-boot-starter</module>
+    <module>jinfer-isolated</module>
   </modules>
 
   <properties>

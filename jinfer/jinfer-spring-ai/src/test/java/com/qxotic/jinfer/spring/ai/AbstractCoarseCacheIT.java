@@ -74,7 +74,7 @@ abstract class AbstractCoarseCacheIT {
             assertTrue(cacheRead > 0, "restored nothing: " + cacheRead);
 
             // coarse: exactly ONE block per defined prompt (one residue, not one per turn)
-            Assertions.assertEquals(1, base.engine.cacheSample().blocks());
+            Assertions.assertEquals(1, base.localEngine().cacheSample().blocks());
         } finally {
             base.close();
         }

@@ -1,6 +1,7 @@
 package com.qxotic.jinfer.langchain4j;
 
 import com.qxotic.jinfer.chat.Channel;
+import com.qxotic.jinfer.chat.ChatBackend;
 import com.qxotic.jinfer.chat.ChatEngine;
 import com.qxotic.jinfer.chat.ReplyParser;
 import com.qxotic.jinfer.chat.TextStops;
@@ -114,7 +115,7 @@ public final class JinferStreamingChatModel implements StreamingChatModel, AutoC
     public void doChat(ChatRequest request, StreamingChatResponseHandler handler) {
         // the WHOLE preparation is synchronous: every request-shape rejection (unsupported
         // params, media the model cannot frame, remote URLs) throws raw from chat(), unwrapped
-        ChatEngine.Prepared p = model.prepare(request);
+        ChatBackend.PreparedRequest p = model.prepare(request);
         List<Tool> offered = model.offeredTools(request);
         try {
             model.engine.stream(
@@ -237,8 +238,10 @@ public final class JinferStreamingChatModel implements StreamingChatModel, AutoC
     }
 
     private void stream(
-            ChatEngine.Prepared p, List<Tool> offered, StreamingChatResponseHandler handler) {
-        ChatEngine engine = model.engine;
+            ChatBackend.PreparedRequest p,
+            List<Tool> offered,
+            StreamingChatResponseHandler handler) {
+        ChatBackend engine = model.engine;
         AtomicBoolean cancelled = new AtomicBoolean();
         StreamingHandle handle =
                 new StreamingHandle() {

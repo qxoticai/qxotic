@@ -104,45 +104,59 @@ final class Metrics {
         type(sb, "jinfer_prompt_cache_tokens_total", "counter");
         labeled(sb, "jinfer_prompt_cache_tokens_total", "source", "session", sessionCachedTokens);
         labeled(sb, "jinfer_prompt_cache_tokens_total", "source", "block", blockCachedTokens);
-        metric(sb, "jinfer_prompt_cache_session_count", "gauge", cache.retainedSessions());
-        metric(sb, "jinfer_prompt_cache_session_limit", "gauge", cache.retainedSessionLimit());
-        metric(
-                sb,
-                "jinfer_prompt_cache_state_allocations_total",
-                "counter",
-                cache.stateAllocations());
-        metric(sb, "jinfer_prompt_cache_block_count", "gauge", cache.blocks());
-        metric(sb, "jinfer_prompt_cache_memory_usage_bytes", "gauge", cache.bytes());
-        metric(sb, "jinfer_prompt_cache_memory_limit_bytes", "gauge", cache.budgetBytes());
-        type(sb, "jinfer_prompt_cache_block_lookups_total", "counter");
-        labeled(sb, "jinfer_prompt_cache_block_lookups_total", "result", "hit", cache.blockHits());
-        labeled(
-                sb,
-                "jinfer_prompt_cache_block_lookups_total",
-                "result",
-                "miss",
-                cache.blockMisses());
-        type(sb, "jinfer_prompt_cache_block_removals_total", "counter");
-        labeled(
-                sb,
-                "jinfer_prompt_cache_block_removals_total",
-                "reason",
-                "evicted",
-                cache.blockEvictions());
-        labeled(
-                sb,
-                "jinfer_prompt_cache_block_removals_total",
-                "reason",
-                "discarded",
-                cache.blockDiscards());
-        metric(sb, "jinfer_prompt_cache_block_refusals_total", "counter", cache.blockRefusals());
-        metric(sb, "jinfer_media_cache_entry_count", "gauge", mediaCache.entries());
-        metric(sb, "jinfer_media_cache_memory_usage_bytes", "gauge", mediaCache.bytes());
-        metric(sb, "jinfer_media_cache_memory_limit_bytes", "gauge", mediaCache.budgetBytes());
-        type(sb, "jinfer_media_cache_lookups_total", "counter");
-        labeled(sb, "jinfer_media_cache_lookups_total", "result", "hit", mediaCache.hits());
-        labeled(sb, "jinfer_media_cache_lookups_total", "result", "miss", mediaCache.misses());
-        metric(sb, "jinfer_media_cache_refusals_total", "counter", mediaCache.refusals());
+        // null: the backend does not report its caches (not a ServingBackend)
+        if (cache != null) {
+            metric(sb, "jinfer_prompt_cache_session_count", "gauge", cache.retainedSessions());
+            metric(sb, "jinfer_prompt_cache_session_limit", "gauge", cache.retainedSessionLimit());
+            metric(
+                    sb,
+                    "jinfer_prompt_cache_state_allocations_total",
+                    "counter",
+                    cache.stateAllocations());
+            metric(sb, "jinfer_prompt_cache_block_count", "gauge", cache.blocks());
+            metric(sb, "jinfer_prompt_cache_memory_usage_bytes", "gauge", cache.bytes());
+            metric(sb, "jinfer_prompt_cache_memory_limit_bytes", "gauge", cache.budgetBytes());
+            type(sb, "jinfer_prompt_cache_block_lookups_total", "counter");
+            labeled(
+                    sb,
+                    "jinfer_prompt_cache_block_lookups_total",
+                    "result",
+                    "hit",
+                    cache.blockHits());
+            labeled(
+                    sb,
+                    "jinfer_prompt_cache_block_lookups_total",
+                    "result",
+                    "miss",
+                    cache.blockMisses());
+            type(sb, "jinfer_prompt_cache_block_removals_total", "counter");
+            labeled(
+                    sb,
+                    "jinfer_prompt_cache_block_removals_total",
+                    "reason",
+                    "evicted",
+                    cache.blockEvictions());
+            labeled(
+                    sb,
+                    "jinfer_prompt_cache_block_removals_total",
+                    "reason",
+                    "discarded",
+                    cache.blockDiscards());
+            metric(
+                    sb,
+                    "jinfer_prompt_cache_block_refusals_total",
+                    "counter",
+                    cache.blockRefusals());
+        }
+        if (mediaCache != null) {
+            metric(sb, "jinfer_media_cache_entry_count", "gauge", mediaCache.entries());
+            metric(sb, "jinfer_media_cache_memory_usage_bytes", "gauge", mediaCache.bytes());
+            metric(sb, "jinfer_media_cache_memory_limit_bytes", "gauge", mediaCache.budgetBytes());
+            type(sb, "jinfer_media_cache_lookups_total", "counter");
+            labeled(sb, "jinfer_media_cache_lookups_total", "result", "hit", mediaCache.hits());
+            labeled(sb, "jinfer_media_cache_lookups_total", "result", "miss", mediaCache.misses());
+            metric(sb, "jinfer_media_cache_refusals_total", "counter", mediaCache.refusals());
+        }
         metric(sb, "jinfer_speculation_requests_total", "counter", speculationRequests);
         metric(sb, "jinfer_speculation_drafted_tokens_total", "counter", draftedTokens);
         metric(sb, "jinfer_speculation_accepted_tokens_total", "counter", acceptedTokens);

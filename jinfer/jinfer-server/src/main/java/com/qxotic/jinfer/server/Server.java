@@ -1,18 +1,20 @@
 package com.qxotic.jinfer.server;
 
-import com.qxotic.jinfer.chat.ChatEngine;
-import com.qxotic.jinfer.chat.LoadedModel;
+import com.qxotic.jinfer.chat.ChatBackend;
+import com.qxotic.jinfer.chat.Modality;
+import com.qxotic.jinfer.chat.ServingBackend;
 import com.qxotic.jinfer.codecs.AudioCodec;
 import com.qxotic.jinfer.llm.Sampling;
-import com.qxotic.jinfer.llm.SpeechOutput;
 import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.telemetry.InferenceEvent;
 import com.qxotic.toknroll.IntSequence;
+import com.qxotic.toknroll.Tokenizer;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -25,13 +27,15 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
- * The OpenAI-compatible HTTP transport over a caller-configured {@link ChatEngine}. The
- * transport/protocol layer - it registers the routes (/v1/chat/completions, /v1/completions,
- * /v1/responses, /v1/models, /health, /props, /metrics, /tokenize, /detokenize), parses + validates
- * requests, and translates between the wire (JSON, SSE event sequences) and the inference service.
- * The plumbing it builds on lives in {@link Http} (responses/CORS/errors), {@link Sse} (streaming),
- * {@link Worker} (the generation queue), and {@link Metrics}; all inference goes through {@link
- * Generation}.
+ * The OpenAI-compatible HTTP transport over a caller-configured {@link ChatBackend} ({@code
+ * ChatEngine} in process, or one running the model elsewhere). Raw {@code /v1/completions}, the
+ * model card's media modalities, the sizes in {@code /props} and the cache metrics need a {@link
+ * ServingBackend}; over another backend they are refused or left out. The transport/protocol layer
+ * - it registers the routes (/v1/chat/completions, /v1/completions, /v1/responses, /v1/models,
+ * /health, /props, /metrics, /tokenize, /detokenize), parses + validates requests, and translates
+ * between the wire (JSON, SSE event sequences) and the inference service. The plumbing it builds on
+ * lives in {@link Http} (responses/CORS/errors), {@link Sse} (streaming), {@link Worker} (the
+ * generation queue), and {@link Metrics}; all inference goes through {@link Generation}.
  */
 public final class Server {
 
@@ -44,7 +48,7 @@ public final class Server {
 
     private final String servedModel;
 
-    private Server(ChatEngine engine, ServerConfig config) {
+    private Server(ChatBackend engine, ServerConfig config) {
         this.generation = new Generation(engine, config, metrics);
         this.servedModel = engine.modelName();
         // the gate admits threads requests; the queue holds the admitted ones not being served
@@ -117,7 +121,7 @@ public final class Server {
      * what a start is worth announcing, where its settings come from, and who owns the process's
      * exit are all the caller's to decide.
      */
-    public static Running start(ChatEngine engine, ServerConfig config) throws IOException {
+    public static Running start(ChatBackend engine, ServerConfig config) throws IOException {
         if (engine == null) throw new IllegalArgumentException("engine is required");
         if (config == null) throw new IllegalArgumentException("config is required");
         return new Server(engine, config).serve(engine, config);
@@ -133,7 +137,7 @@ public final class Server {
      * {@code warm_tokens}/{@code dense_hits} keys described machinery the 2026-07 redesign
      * deleted): sizes now, counters cumulative since the engine was built.
      */
-    private Map<String, Object> promptCacheProps() {
+    private Map<String, Object> promptCacheProps(boolean blockCaching) {
         var sample = generation.cacheSample();
         Map<String, Object> props = new LinkedHashMap<>();
         props.put("retained_sessions", sample.retainedSessions());
@@ -141,7 +145,7 @@ public final class Server {
         props.put("session_hits", sample.sessionHits());
         props.put("state_allocations", sample.stateAllocations());
         props.put("session_snapshot_bytes", sample.sessionSnapshotBytes());
-        props.put("blocks_enabled", generation.blockCaching());
+        props.put("blocks_enabled", blockCaching);
         props.put("blocks", sample.blocks());
         props.put("bytes", sample.bytes());
         props.put("budget_bytes", sample.budgetBytes());
@@ -166,8 +170,10 @@ public final class Server {
         return props;
     }
 
-    private Running serve(ChatEngine engine, ServerConfig config) throws IOException {
-        LoadedModel<?> model = engine.loaded();
+    private Running serve(ChatBackend engine, ServerConfig config) throws IOException {
+        ServingBackend serving = generation.serving();
+        ServingBackend.Facts facts = serving == null ? null : serving.facts();
+        Tokenizer tokenizer = engine.tokenizer();
         Sampling sampling = generation.defaults();
         HttpServer server = HttpServer.create(config.bind(), 0);
         String servedId = servedModel;
@@ -177,14 +183,16 @@ public final class Server {
         modelCard.put("created", 0);
         modelCard.put("owned_by", "jinfer");
         // Input capabilities in the two dialects clients probe for - LiteLLM's flat flag and
-        // OpenRouter's structured list - read off the attached projectors (a null-check each,
-        // never an instantiation). Video is omitted: it rides the vision projector but only on
-        // families whose template renders it, which the projectors cannot say.
-        List<String> inputModalities = MediaParts.modalities(model.model(), false);
+        // OpenRouter's structured list - read off the attached projectors. Video is omitted: it
+        // rides the vision projector but only on families whose template renders it, which the
+        // projectors cannot say. A backend that does not report its facts is text only here.
+        List<String> inputModalities = new ArrayList<>(List.of("text"));
+        if (facts != null && facts.inputs().contains(Modality.IMAGE)) inputModalities.add("image");
+        if (facts != null && facts.inputs().contains(Modality.AUDIO)) inputModalities.add("audio");
         modelCard.put("supports_image_input", inputModalities.contains("image"));
         // output too: a model whose speech head is attached answers in audio as well
         List<String> outputModalities =
-                model.model() instanceof SpeechOutput<?> voice && voice.speaks()
+                facts != null && facts.outputs().contains(Modality.AUDIO)
                         ? List.of("text", "audio")
                         : List.of("text");
         modelCard.put(
@@ -241,29 +249,40 @@ public final class Server {
                 server,
                 "/props",
                 "GET",
-                request ->
-                        JsonCodec.object(
-                                "model", servedModel,
-                                // what a request may actually use, not what the model was
-                                // trained for: a client sizing to the latter gets refused
-                                "n_ctx", engine.contextCapacity(),
-                                "n_ctx_train", model.model().configuration().maxContextLength(),
-                                "n_vocab", model.model().configuration().vocabularySize(),
+                request -> {
+                    Map<String, Object> props = new LinkedHashMap<>();
+                    props.put("model", servedModel);
+                    // a backend that does not report them leaves these out
+                    if (serving != null) {
+                        // what a request may actually use, not what the model was trained for: a
+                        // client sizing to the latter gets refused
+                        props.put("n_ctx", facts.contextCapacity());
+                        props.put("n_ctx_train", facts.trainedContextLength());
+                        props.put("n_vocab", facts.vocabularySize());
+                        int depth = serving.speculationDepth();
+                        props.put(
                                 "speculation",
-                                        JsonCodec.object(
-                                                "ready", engine.speculationReady(),
-                                                "enabled",
-                                                        engine.speculationReady()
-                                                                && engine.speculationDepth() > 0,
-                                                "depth", engine.speculationDepth()),
-                                "sampling",
-                                        JsonCodec.object(
-                                                "temperature", trim(sampling.temperature()),
-                                                "top_p", trim(sampling.topP()),
-                                                "top_k", sampling.topK(),
-                                                "min_p", trim(sampling.minP())),
-                                "prompt_cache", promptCacheProps(),
-                                "media_cache", mediaCacheProps()),
+                                JsonCodec.object(
+                                        "ready",
+                                        facts.speculationReady(),
+                                        "enabled",
+                                        facts.speculationReady() && depth > 0,
+                                        "depth",
+                                        depth));
+                    }
+                    props.put(
+                            "sampling",
+                            JsonCodec.object(
+                                    "temperature", trim(sampling.temperature()),
+                                    "top_p", trim(sampling.topP()),
+                                    "top_k", sampling.topK(),
+                                    "min_p", trim(sampling.minP())));
+                    if (serving != null) {
+                        props.put("prompt_cache", promptCacheProps(facts.blockCaching()));
+                        props.put("media_cache", mediaCacheProps());
+                    }
+                    return props;
+                },
                 config.access());
         Function<Map<String, Object>, Object> tokenize =
                 request -> {
@@ -277,9 +296,9 @@ public final class Server {
                             request.get("content") instanceof String,
                             "Invalid argument: content must be a string");
                     return JsonCodec.object(
-                            "tokens", model.tokenizer().encode((String) request.get("content")));
+                            "tokens", tokenizer.encode((String) request.get("content")));
                 };
-        int vocabularySize = model.tokenizer().vocabulary().size();
+        int vocabularySize = tokenizer.vocabulary().size();
         Function<Map<String, Object>, Object> detokenize =
                 request -> {
                     Validation.require(
@@ -307,8 +326,7 @@ public final class Server {
                                 vocabularySize);
                         tokens[i] = (int) id;
                     }
-                    return JsonCodec.object(
-                            "content", model.tokenizer().decode(IntSequence.wrap(tokens)));
+                    return JsonCodec.object("content", tokenizer.decode(IntSequence.wrap(tokens)));
                 };
         jsonRoute(server, "/tokenize", "POST", tokenize); // llama.cpp paths and the
         jsonRoute(server, "/v1/tokenize", "POST", tokenize); // /v1-prefixed aliases
@@ -560,6 +578,11 @@ public final class Server {
                     Validation.require(
                             !Requests.completionPrompt(request).isBlank(),
                             "prompt must not be empty");
+                    if (generation.serving() == null) {
+                        throw new UnsupportedOperationException(
+                                "raw completions are not available over this backend;"
+                                        + " use /v1/chat/completions");
+                    }
                 },
                 (request, id) -> {
                     String prompt = Requests.completionPrompt(request);

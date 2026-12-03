@@ -637,6 +637,20 @@ The `Resource` may hold any format `jinfer-codecs` decodes.
 The typed `transcribe(Path)` and `transcribe(byte[])` doors return the full jinfer
 `Transcription`, with per-token spans, confidences and `words()` grouping.
 
+## Another backend
+
+`backend(ChatBackend)` builds the model over a chat backend built elsewhere instead of loading a GGUF.
+`IsolatedChatEngine` from `jinfer-isolated` (in the jinfer build, not published) runs the model in a supervised child JVM, so a native crash fails the request in flight instead of killing the application, and the next request restarts the child:
+
+```java
+var engine = IsolatedChatEngine.open(LoadSpec.of(Path.of("model.gguf")));
+try (var model = JinferChatModel.builder().backend(engine).build()) {   // closes the engine too
+    String answer = model.chat("Hello");
+}
+```
+
+The backend carries its own load settings, so `promptCache`, `contextCapacity`, `retainedSessions`, `modelName` and companions are refused with `backend(...)`.
+
 ## Complete examples
 
 - [`jinfer-example-local-rag`](../jinfer-example-local-rag/README.md) keeps embedding, retrieval, vector storage and grounded chat in one Spring Boot JVM.

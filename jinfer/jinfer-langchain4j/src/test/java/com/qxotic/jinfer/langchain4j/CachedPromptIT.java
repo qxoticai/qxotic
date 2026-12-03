@@ -96,12 +96,16 @@ class CachedPromptIT {
                                 UserMessage.from("What was the codeword? Answer with one word."))
                         .build();
         ChatResponse hit = warm.chat(secondTurn); // strictly extends the pooled turn-1 state
-        assertEquals(1, warm.engine.cacheSample().sessionHits(), "turn 2 reuses the live state");
+        assertEquals(
+                1, warm.localEngine().cacheSample().sessionHits(), "turn 2 reuses the live state");
 
         ChatResponse cold = warm.chat(secondTurn); // pool grew past this prompt: full prefill
         assertEquals(cold.aiMessage().text(), hit.aiMessage().text());
         assertTrue(hit.aiMessage().text().contains("PELICAN"), hit.aiMessage().text());
-        assertEquals(1, warm.engine.cacheSample().sessionHits(), "the repeat is not an extension");
+        assertEquals(
+                1,
+                warm.localEngine().cacheSample().sessionHits(),
+                "the repeat is not an extension");
         warm.close();
     }
 
@@ -139,7 +143,7 @@ class CachedPromptIT {
     void treeIsConsultedAndBaseStaysCold() {
         JinferChatModel support = base.withCachedPrompt(SUPPORT, List.of());
         support.chat(UserMessage.from("Hello?"));
-        assertTrue(base.engine.cacheSample().blockHits() > 0);
+        assertTrue(base.localEngine().cacheSample().blockHits() > 0);
     }
 
     @Test
@@ -171,7 +175,7 @@ class CachedPromptIT {
                 base2.withCachedPrompt(
                         List.of(SystemMessage.from(common + "You handle SUPPORT tickets.")),
                         List.of());
-        assertTrue(base2.engine.cacheSample().blockHits() > 0);
+        assertTrue(base2.localEngine().cacheSample().blockHits() > 0);
         ChatResponse r = a2.chat(UserMessage.from("One word: ok?"));
         assertTrue(!r.aiMessage().text().isBlank());
         base2.close();

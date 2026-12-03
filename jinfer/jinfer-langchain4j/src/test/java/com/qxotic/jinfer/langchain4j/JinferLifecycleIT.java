@@ -129,7 +129,7 @@ class JinferLifecycleIT {
             for (int i = 0; i < 5; i++) {
                 model.chat(UserMessage.from("say hi to guest " + i));
             }
-            String stats = model.engine.sessionStats();
+            String stats = model.localEngine().sessionStats();
             assertTrue(stats.contains("allocations=1"), "one context for five requests: " + stats);
             assertTrue(stats.contains("hits=0"), "unrelated requests do not match: " + stats);
             assertTrue(stats.contains("sessions=1"), "the default retains one session: " + stats);
@@ -148,7 +148,7 @@ class JinferLifecycleIT {
                         .build()) {
             model.chat(UserMessage.from("say hi"));
             model.chat(UserMessage.from("say bye"));
-            String stats = model.engine.sessionStats();
+            String stats = model.localEngine().sessionStats();
             assertTrue(stats.contains("allocations=2"), stats);
             assertTrue(stats.contains("sessions=0"), stats);
             assertTrue(stats.contains("hits=0"), stats);
@@ -167,7 +167,7 @@ class JinferLifecycleIT {
             String again = model.chat(UserMessage.from("name a colour")).aiMessage().text();
             assertEquals(first, again, "a greedy request must not depend on what ran before it");
             assertTrue(
-                    model.engine.sessionStats().contains("hits=0"),
+                    model.localEngine().sessionStats().contains("hits=0"),
                     "unrelated prompts must never serve from a retained conversation");
         }
     }
