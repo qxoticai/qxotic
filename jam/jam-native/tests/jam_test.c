@@ -591,6 +591,148 @@ static void suite_adversarial(int dtype, const char* name, int m, int n, int k) 
     free(WQ); free(B); free(C);
 }
 
+/* ---- decode (n == 1): every kernel against the GGUF bytes themselves ----
+ * The suites above check a kernel against the weights their builder meant to write, to a loose 2e-2.
+ * Here a scalar decoder reads the BYTES (ggml's definitions, nothing shared with the kernels), which
+ * makes any byte pattern a test: random and saturated codes and scales, where a kernel's shortcuts
+ * (codes left biased and corrected through the column's code sum, bit fields inserted unmasked, int8
+ * dots) would overflow or read a neighbour's bits. */
+static float half_at(const uint8_t* p) { uint16_t h; memcpy(&h, p, 2); return jam_ref_h2f(h); }
+
+/* One row of k weights, as doubles, from its GGUF bytes. Returns a row's bytes. */
+static size_t decode_row(int dt, const uint8_t* b, int k, double* w) {
+    switch (dt) {
+        case JAM_Q8_0:
+            for (int i = 0; i < k / 32; ++i, b += 34, w += 32)
+                for (int e = 0; e < 32; ++e) w[e] = (double) half_at(b) * (int8_t) b[2 + e];
+            return (size_t) k / 32 * 34;
+        case JAM_Q4_0:
+            for (int i = 0; i < k / 32; ++i, b += 18, w += 32)
+                for (int e = 0; e < 16; ++e) {
+                    w[e] = (double) half_at(b) * ((b[2 + e] & 15) - 8); w[e + 16] = (double) half_at(b) * ((b[2 + e] >> 4) - 8);
+                }
+            return (size_t) k / 32 * 18;
+        case JAM_Q5_0:
+            for (int i = 0; i < k / 32; ++i, b += 22, w += 32) {
+                uint32_t qh; memcpy(&qh, b + 2, 4);
+                for (int e = 0; e < 16; ++e) {
+                    w[e]      = (double) half_at(b) * ((int) ((b[6 + e] & 15) | ((qh >> e) & 1) << 4) - 16);
+                    w[e + 16] = (double) half_at(b) * ((int) ((b[6 + e] >> 4) | ((qh >> (e + 16)) & 1) << 4) - 16);
+                }
+            }
+            return (size_t) k / 32 * 22;
+        case JAM_MXFP4:
+            for (int i = 0; i < k / 32; ++i, b += 17, w += 32)
+                for (int e = 0; e < 16; ++e) {
+                    w[e]      = jam_ref_mxfp4_decode(b[1 + e] & 15, jam_ref_mxfp4_dhalf(b[0]));
+                    w[e + 16] = jam_ref_mxfp4_decode(b[1 + e] >> 4, jam_ref_mxfp4_dhalf(b[0]));
+                }
+            return (size_t) k / 32 * 17;
+        case JAM_Q4_K: case JAM_Q5_K: {
+            const int q5 = dt == JAM_Q5_K;
+            for (int i = 0; i < k / 256; ++i, b += q5 ? 176 : 144, w += 256) {
+                uint8_t sc[8], mn[8]; jam_ref_scales_mins(b + 4, sc, mn);
+                const uint8_t* qh = b + 16; const uint8_t* ql = b + (q5 ? 48 : 16);
+                for (int c = 0; c < 4; ++c) for (int e = 0; e < 32; ++e) {
+                    const int lo = (ql[c * 32 + e] & 15) + (q5 && (qh[e] & (1 << 2 * c)) ? 16 : 0);
+                    const int hi = (ql[c * 32 + e] >> 4) + (q5 && (qh[e] & (2 << 2 * c)) ? 16 : 0);
+                    w[c * 64 + e]      = (double) half_at(b) * sc[2 * c] * lo - (double) half_at(b + 2) * mn[2 * c];
+                    w[c * 64 + 32 + e] = (double) half_at(b) * sc[2 * c + 1] * hi - (double) half_at(b + 2) * mn[2 * c + 1];
+                }
+            }
+            return (size_t) k / 256 * (q5 ? 176 : 144);
+        }
+        default:   /* JAM_Q6_K */
+            for (int i = 0; i < k / 256; ++i, b += 210, w += 256)
+                for (int h = 0; h < 2; ++h) for (int e = 0; e < 32; ++e) {
+                    const uint8_t* ql = b + h * 64; const uint8_t qh = b[128 + h * 32 + e];
+                    const int8_t* sc = (const int8_t*) b + 192 + h * 8 + e / 16;
+                    const int q[4] = { (ql[e] & 15) | (qh & 3) << 4, (ql[e + 32] & 15) | ((qh >> 2) & 3) << 4,
+                                       (ql[e] >> 4) | ((qh >> 4) & 3) << 4, (ql[e + 32] >> 4) | (qh >> 6) << 4 };
+                    for (int g = 0; g < 4; ++g) w[h * 128 + g * 32 + e] = (double) half_at(b + 208) * sc[2 * g] * (q[g] - 32);
+                }
+            return (size_t) k / 256 * 210;
+    }
+}
+
+/* Weight bytes for fill f: 0 the builder's, 1 random bytes, 2.. one byte everywhere (codes and integer
+ * scales at their extremes). The float scales stay sane: an fp16 NaN is not a weight. */
+static uint8_t* decode_fill(int dt, int m, int k, int f) {
+    static const uint8_t same[] = { 0xFF, 0x7F, 0x80, 0x00 };
+    int be, bb; uint8_t* W = build_weight(dt, m, k, &be, &bb);
+    const size_t blocks = (size_t) m * (k / be);
+    if (f == 0) return W;
+    unsigned r = 12345u + (unsigned) dt;
+    for (size_t i = 0; i < blocks * bb; ++i) { r = r * 1664525u + 1013904223u; W[i] = f == 1 ? (uint8_t) (r >> 24) : same[f - 2]; }
+    for (size_t i = 0; i < blocks; ++i) {
+        uint8_t* b = W + i * bb;
+        const uint16_t d = jam_ref_f2h(0.01f + 0.001f * (float) (i % 7)), dmin = jam_ref_f2h(0.02f + 0.001f * (float) (i % 5));
+        if (dt == JAM_MXFP4) b[0] = (uint8_t) (118 + i % 12);
+        else memcpy(b + (dt == JAM_Q6_K ? 208 : 0), &d, 2);
+        if (dt == JAM_Q4_K || dt == JAM_Q5_K) memcpy(b + 2, &dmin, 2);
+    }
+    return W;
+}
+
+/* A decode's error in units of its |w|.|a|: the int8 kernels are exact up to the float sum over the
+ * blocks, 1.1e-6 at worst on every level of x86, the M3 and the A76. A wrong code, bias or scale is 1e-3
+ * and up. */
+#define DECODE_TOL 4e-6
+static double g_decode_worst[JAM_Q1_0 + 1];   /* per dtype, over the int8 kernels */
+
+static void suite_decode(int dt, const char* name, int k) {
+    enum { M = 23 };   /* 5 groups of 4 rows + 3 rows of tail */
+    float* A = malloc(4 * (size_t) k); double* w = malloc(8 * (size_t) k);
+    double RQ[M], RX[M], L1[M]; float C[NCTX][M], C20[M];
+    for (int f = 0; f < 6; ++f) for (int act = 0; act < 3; ++act) {
+        uint8_t* W = decode_fill(dt, M, k, f);
+        jam_ref_fill(A, (size_t) k, 31 + (unsigned) act);
+        if (act == 1) for (int e = 0; e < k; ++e) A[e] = 3.0f;                 /* every code pinned to 127 */
+        if (act == 2) {                                                        /* ... signed as row 0's weights: */
+            decode_row(dt, W, k, w);                                           /* the largest dot there is */
+            for (int e = 0; e < k; ++e) A[e] = w[e] < 0 ? -3.0f : 3.0f;
+        }
+        size_t rowb = 0;   /* a row's bytes, known after the first */
+        for (int i = 0; i < M; ++i) {
+            rowb = decode_row(dt, W + (size_t) i * rowb, k, w);
+            RQ[i] = RX[i] = L1[i] = 0;
+            for (int b = 0; b < k / 32; ++b) {   /* the kernels' activation: int8 codes, a scale per 32 */
+                const float* a = A + b * 32;
+                float amax = 0; for (int e = 0; e < 32; ++e) if (fabsf(a[e]) > amax) amax = fabsf(a[e]);
+                const float dA = amax / 127.f, id = dA > 0 ? 1.f / dA : 0.f;
+                for (int e = 0; e < 32; ++e) {
+                    int qa = (int) lrintf(a[e] * id); if (qa > 127) qa = 127; else if (qa < -128) qa = -128;
+                    RQ[i] += w[b * 32 + e] * ((double) qa * dA); RX[i] += w[b * 32 + e] * a[e];
+                    L1[i] += fabs(w[b * 32 + e] * a[e]);
+                }
+            }
+        }
+        for (int c = 0; c < NCTX; ++c) {
+            ++g_checks;
+            int st = jam_mm(CTX[c].c, W, dt, k, A, JAM_F32, k, C[c], JAM_F32, M, M, 1, k), bad = 0;
+            const int int8 = jam_context_isa(CTX[c].c) != JAM_ISA_GENERIC;   /* the floor is float32 all the way: 2.5e-5 */
+            for (int i = 0; i < M; ++i) {   /* the requantized value, or the exact one on the float floor */
+                double err = fabs(C[c][i] - RQ[i]); if (fabs(C[c][i] - RX[i]) < err) err = fabs(C[c][i] - RX[i]);
+                if (L1[i] > 0) err /= L1[i];
+                if (int8 && err > g_decode_worst[dt]) g_decode_worst[dt] = err;
+                if (!(err <= (int8 ? DECODE_TOL : 1e-4))) ++bad;   /* !(<=): a NaN fails */
+            }
+            /* Bits: the first 20 rows alone give the 23's first 20 (whole 4-row groups either way), and
+             * the same level at another thread count gives the same 23. */
+            st |= jam_mm(CTX[c].c, W, dt, k, A, JAM_F32, k, C20, JAM_F32, 20, 20, 1, k);
+            if (memcmp(C20, C[c], 20 * sizeof(float))) ++bad;
+            for (int o = 0; o < c; ++o)
+                if (jam_context_isa(CTX[o].c) == jam_context_isa(CTX[c].c) && memcmp(C[o], C[c], sizeof C[c])) ++bad;
+            if (st || bad) {
+                printf("  [FAIL] %-5s decode %-15s k=%d fill=%d act=%d bad=%d st=%d\n", name, CTX[c].lbl, k, f, act, bad, st);
+                ++g_fail;
+            }
+        }
+        free(W);
+    }
+    free(A); free(w);
+}
+
 /* ---- API surface: contexts, options, errors, dispatch codes, the concurrency guard ----
  * A host parallel callback that, the first time jam calls it (so we're INSIDE a jam_mm, busy=1),
  * re-enters jam_mm on the SAME context - which must return JAM_EBUSY (the serial-stream guard) - then
@@ -1241,6 +1383,15 @@ int main(void) {
 
     suite_leak();       /* create/use/destroy cycles must not leak (mallinfo2 gate + LeakSanitizer) */
     suite_api();        /* contexts, options, errors, EINVAL vs EUNSUPPORTED, EBUSY */
+    {   /* decode against the bytes: short rows, and rows long enough for 18 super-blocks and the prefetch */
+        static const struct { int dt; const char* nm; } D[] = { {JAM_Q8_0,"Q8_0"}, {JAM_Q4_0,"Q4_0"}, {JAM_Q5_0,"Q5_0"},
+            {JAM_MXFP4,"MXFP4"}, {JAM_Q4_K,"Q4_K"}, {JAM_Q5_K,"Q5_K"}, {JAM_Q6_K,"Q6_K"} };
+        for (unsigned d = 0; d < sizeof D / sizeof *D; ++d) {
+            suite_decode(D[d].dt, D[d].nm, 256); suite_decode(D[d].dt, D[d].nm, 1024); suite_decode(D[d].dt, D[d].nm, 4608);
+            if (d < 4) suite_decode(D[d].dt, D[d].nm, 1120);   /* 35 blocks: the row kernel's 3 past its groups of 4 */
+            printf("decode %-5s worst error %.2e of |w|.|a| (bound %.0e)\n", D[d].nm, g_decode_worst[D[d].dt], DECODE_TOL);
+        }
+    }
     suite_band_path();  /* ARM: the prefill band runs for every format from 8 columns, seen in the fan-outs */
     suite_band8();      /* ARM: the 8x4 band's exact bits, per format */
     suite_split();      /* 1 and 3 threads give the same bits on every level */
