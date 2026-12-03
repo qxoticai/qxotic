@@ -55,11 +55,18 @@ static void check_all_ctxs(const void* W, int dtype, const char* name,
                            const float* A, float* C, int m, int n, int k,
                            const double* const* refs, int nrefs, double at, double rt) {
     const int bdt = dtype & ~JAM_PACKED;   /* base dtype for the precision-bucket mapping */
+    /* Every call follows one on other activations of the same shape: a kernel that converts or
+     * requantizes them into context scratch and skips an element would otherwise find the right value
+     * still there from the last call. */
+    float* other = malloc(4 * (size_t) n * k);
+    for (size_t e = 0; e < (size_t) n * k; e++) other[e] = 1.5f - 2.0f * A[e];
     for (int c = 0; c < NCTX; c++) {
         /* Packed weights exist only where the ctx advertised the layout; elsewhere the call would
          * be EUNSUPPORTED by design, so it is not a check. */
         if ((dtype & JAM_PACKED) && jam_pack_size(CTX[c].c, (int32_t) bdt, m, k) == 0) continue;
-        ++g_checks; memset(C, 0, 4*(size_t)m*n);
+        ++g_checks;
+        jam_mm(CTX[c].c, W, dtype, k, other, JAM_F32, k, C, JAM_F32, m, m, n, k);
+        memset(C, 0, 4*(size_t)m*n);
         int st = jam_mm(CTX[c].c, W, dtype, k, A, JAM_F32, k, C, JAM_F32, m, m, n, k);
         int bad = 0;
         for (int i=0;i<m;i++) for (int j=0;j<n;j++) {
@@ -90,6 +97,7 @@ static void check_all_ctxs(const void* W, int dtype, const char* name,
         }
         if (st||bad){ printf("  [FAIL] %-5s %-15s %4dx%4dx%4d  bad=%d st=%d\n",name,CTX[c].lbl,m,n,k,bad,st); ++g_fail; }
     }
+    free(other);
 }
 
 static void suite_f32(int m, int n, int k) {
