@@ -347,7 +347,6 @@ void jam_mm_bf16_neon(void* job, int rb, int re, int tid);
 void jam_mm_q8_0_dotprod(void* job, int a_begin, int a_end, int tid);      /* vdotq_s32 (sdot) */
 void jam_mm_q4_0_dotprod(void* job, int rb, int re, int tid);
 void jam_mm_q5_0_dotprod(void* job, int rb, int re, int tid);
-void jam_gemv_q8_0_dotprod_4x1(void* job, int rb, int re, int tid);        /* 4 rows share the activation */
 void jam_gemv_q4_0_dotprod_4x1(void* job, int rb, int re, int tid);
 void jam_gemv_mxfp4_dotprod_4x1(void* job, int rb, int re, int tid);
 void jam_gemv_q4_0_packed_4x1(void* job, int rb, int re, int tid);          /* packed layout (jam.h JAM_PACK_ABI) */

@@ -11,17 +11,8 @@
 #define JAM_BLKDOT(wlo,whi,blo,bhi) vdotq_s32(vdotq_s32(vdupq_n_s32(0), wlo, blo), whi, bhi)
 
 /* Decode (n==1) GEMV specializes across output rows: one activation load feeds four independent
- * weight streams - cuts activation/scale loads 4x and gives the core 4 independent SDOT chains. */
-#define JAM_BLK       jam_q8_blk
-#define JAM_DECODE    jam_decode_q8_0_neon
-#define JAM_GEMV_NAME jam_gemv_q8_0_dotprod_4x1
-#define JAM_GEMV_TAIL jam_mm_q8_0_dotprod
-#include "jam_gemv4_dotprod.inc"
-#undef JAM_GEMV_TAIL
-#undef JAM_BLK
-#undef JAM_DECODE
-#undef JAM_GEMV_NAME
-
+ * weight streams - cuts activation/scale loads 4x and gives the core 4 independent SDOT chains.
+ * Not for Q8_0, whose decode is memory-bound: its row kernel (one stream) wins there. */
 #define JAM_BLK       jam_q4_0_blk
 #define JAM_DECODE    jam_decode_q4_0_raw_neon
 #define JAM_GEMV_BIAS 8

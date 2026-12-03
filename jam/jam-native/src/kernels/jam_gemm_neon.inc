@@ -33,15 +33,24 @@ void JAM_MM_NAME(void* arg, int rb, int re, int tid) {
             C[(size_t)(j+0)*ldc+i]=vaddvq_f32(f0); C[(size_t)(j+1)*ldc+i]=vaddvq_f32(f1);
             C[(size_t)(j+2)*ldc+i]=vaddvq_f32(f2); C[(size_t)(j+3)*ldc+i]=vaddvq_f32(f3);
         }
-        for (; j < n; ++j) {                                  /* column tail */
+        /* Column tail, and the whole of a decode (n == 1): one row against one column is a single
+         * FMA chain, bound by the FMA's latency (43 GMAC/s on an M3 core where its ops allow 70), so
+         * the blocks go round four accumulators. One row at a time stays one stream to prefetch. */
+        for (; j < n; ++j) {
             const int8_t* qj=J->aq+(size_t)j*k; const float* dj=J->ad+(size_t)j*nb;
-            float32x4_t f = vdupq_n_f32(0);
-            for (int blk = 0; blk < nb; ++blk) {
-                int8x16_t wlo, whi; float dA; JAM_DECODE(&arow[blk], &wlo, &whi, &dA);
-                const int8_t* p = qj+(size_t)blk*32;
-                f = vfmaq_n_f32(f, vcvtq_f32_s32(JAM_BLKDOT(wlo,whi,vld1q_s8(p),vld1q_s8(p+16))), dA*dj[blk]);
+            float32x4_t f0 = vdupq_n_f32(0), f1 = f0, f2 = f0, f3 = f0;
+#define JAM_GEMM_STEP(f, blk) do {                                                                                  \
+                int8x16_t wlo, whi; float dA; JAM_DECODE(&arow[blk], &wlo, &whi, &dA);                             \
+                const int8_t* p = qj+(size_t)(blk)*32;                                                             \
+                f = vfmaq_n_f32(f, vcvtq_f32_s32(JAM_BLKDOT(wlo,whi,vld1q_s8(p),vld1q_s8(p+16))), dA*dj[blk]);     \
+            } while (0)
+            int blk = 0;
+            for (; blk + 4 <= nb; blk += 4) {
+                JAM_GEMM_STEP(f0, blk); JAM_GEMM_STEP(f1, blk + 1); JAM_GEMM_STEP(f2, blk + 2); JAM_GEMM_STEP(f3, blk + 3);
             }
-            C[(size_t)j*ldc+i] = vaddvq_f32(f);
+            for (; blk < nb; ++blk) JAM_GEMM_STEP(f0, blk);
+#undef JAM_GEMM_STEP
+            C[(size_t)j*ldc+i] = vaddvq_f32(vaddq_f32(vaddq_f32(f0, f1), vaddq_f32(f2, f3)));
         }
     }
 }

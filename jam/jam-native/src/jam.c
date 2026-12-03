@@ -287,7 +287,6 @@ static const char* q8_kernel_name(jam_job_fn k) {
 #endif
 #ifdef JAM_HAVE_DOTPROD
     if (k == jam_mm_q8_0_dotprod)  return "dotprod (sdot)";
-    if (k == jam_gemv_q8_0_dotprod_4x1) return "dotprod (sdot 4x1)";
 #endif
 #ifdef JAM_HAVE_I8MM
     if (k == jam_mm_q8_0_i8mm_4x4) return "i8mm (smmla 4x4)";
@@ -452,8 +451,9 @@ jam_context* jam_context_new_with(const jam_context_options* options, int metal_
 #endif
 #ifdef JAM_HAVE_DOTPROD
     if (cpu >= JAM_ISA_DOTPROD) { c->q8_kernel = jam_mm_q8_0_dotprod;   /* i8mm cores inherit these (sdot) */
-        /* Q8_0 decode is bandwidth/stream-limited: its single-row loop wins. Q4_0 has enough nibble
-         * decode work for the 4-row activation reuse (4x1 GEMV) to pay off. */
+        /* Q8_0 decode is bandwidth/stream-limited: its single-row loop wins (a 4x1 GEMV was 30%
+         * ahead in cache on one M3 core, but 20-30% behind on cold long rows and on the A76). Q4_0
+         * has enough nibble decode work for the 4-row activation reuse (4x1 GEMV) to pay off. */
         c->q8_decode_kernel = jam_mm_q8_0_dotprod;
         c->q4_0_kernel = jam_mm_q4_0_dotprod; c->q4_0_decode_kernel = jam_gemv_q4_0_dotprod_4x1;
         c->q5_0_kernel = c->q5_0_decode_kernel = jam_mm_q5_0_dotprod;
