@@ -280,7 +280,7 @@ static const char* q8_kernel_name(jam_job_fn k) {
     if (k == jam_mm_q8_0_avx512bw) return "avx512 (512-bit maddubs, no VNNI)";
 #endif
 #ifdef JAM_HAVE_AVX512
-    if (k == jam_mm_q8_0_avx512)   return "avx512_vnni (512-bit vpdpbusd, 4x4 tile)";
+    if (k == jam_mm_q8_0_avx512)   return "avx512_vnni (512-bit vpdpbusd rows)";
 #endif
 #ifdef JAM_HAVE_NEON
     if (k == jam_mm_q8_0_neon)     return "neon (vmull+vpadal)";

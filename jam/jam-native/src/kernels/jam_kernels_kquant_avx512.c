@@ -219,7 +219,7 @@ static inline __m512 q8_dot(__m512i aw, __m512i sa) {
     return _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(_mm512_setzero_si512(), aw, sa));
 }
 
-/* one weight row · one activation col (block-pairs) -> float; used for the m/n tile remainders. */
+/* one weight row · one activation col (block-pairs) -> float */
 static inline float q8_bp_row(const jam_q8_0_blk* w, const int8_t* a, const float* ad, int nb) {
     __m512 f = _mm512_setzero_ps();
     int blk = 0;
@@ -238,70 +238,20 @@ static inline float q8_bp_row(const jam_q8_0_blk* w, const int8_t* a, const floa
     return _mm512_reduce_add_ps(f);
 }
 
-/* Phase 1 (requant B -> int8) is the shared scalar jam_q8_0_requant. Phase 2: 512-bit vpdpbusd with an
- * RM×RN register tile (RM weight rows × RN activation cols), processed row-at-a-time so only the current
- * row's weight pair is live alongside RN activation pairs (RM·RN + RN + temps zmm). The RM/RN loops have
- * compile-time bounds so -O3 fully unrolls them and keeps the f[][] accumulators in registers.
- * Output token-major C[(j+c)·ldc + (i+r)]. */
+/* Q8_0 at n == 2, the one column count between the decode below and the 32-row band (n >= 3): each weight
+ * row against each column. Phase 1 (requant B -> int8) is the shared scalar jam_q8_0_requant. Output
+ * token-major C[j*ldc + i]. */
 void jam_mm_q8_0_avx512(void* arg, int rb, int re, int tid) {
     (void) tid;
     const jam_q8_job* J = (const jam_q8_job*) arg;
-    const char* A = (const char*) J->a;
     float* C = (float*) J->c;
     const int ldc = J->ldc, n = J->n, k = J->k, nb = J->nb;
-    const size_t wrow = (size_t)(J->lda / 32);          /* weight-row stride in blocks */
-    enum { RM = 4, RN = 4 };   /* the measured tile: 4 weight rows x 4 activation columns */
-    #define WROW(ii) ((const jam_q8_0_blk*) (A + (size_t)(ii) * wrow * sizeof(jam_q8_0_blk)))
-    int i = rb;
-    for (; i + RM <= re; i += RM) {
-        const jam_q8_0_blk* w[RM];
-        for (int r = 0; r < RM; r++) w[r] = WROW(i + r);
-        int j = 0;
-        for (; j + RN <= n; j += RN) {
-            const int8_t* a[RN]; const float* b[RN];
-            for (int c = 0; c < RN; c++) { a[c] = J->aq + (size_t)(j+c)*k; b[c] = J->ad + (size_t)(j+c)*nb; }
-            __m512 f[RM][RN];
-            for (int r = 0; r < RM; r++) for (int c = 0; c < RN; c++) f[r][c] = _mm512_setzero_ps();
-            int blk = 0;
-            for (; blk + 2 <= nb; blk += 2) {                 /* block-pair: 64 int8 per vpdpbusd */
-                __m512i ap[RN]; float al[RN], ah[RN];
-                for (int c = 0; c < RN; c++) {
-                    ap[c] = _mm512_loadu_si512((const void*)(a[c] + (size_t)blk*32));
-                    al[c] = b[c][blk]; ah[c] = b[c][blk+1];
-                }
-                for (int r = 0; r < RM; r++) {
-                    __m512i wp = q8_wpair(&w[r][blk], &w[r][blk+1]), aw = _mm512_abs_epi8(wp);
-                    float wl = jam_h2f(w[r][blk].d), wh = jam_h2f(w[r][blk+1].d);
-                    for (int c = 0; c < RN; c++)
-                        f[r][c] = _mm512_fmadd_ps(q8_scl2(wl*al[c], wh*ah[c]), q8_dot(aw, q8_sgnfold(ap[c], wp)), f[r][c]);
-                }
-            }
-            if (blk < nb) {                                   /* odd block: zero-extend, hi scale = 0 */
-                __m512i ap[RN]; float al[RN];
-                for (int c = 0; c < RN; c++) {
-                    ap[c] = _mm512_zextsi256_si512(_mm256_loadu_si256((const __m256i*)(a[c] + (size_t)blk*32)));
-                    al[c] = b[c][blk];
-                }
-                for (int r = 0; r < RM; r++) {
-                    __m512i wp = _mm512_zextsi256_si512(_mm256_loadu_si256((const __m256i*) w[r][blk].qs)), aw = _mm512_abs_epi8(wp);
-                    float wl = jam_h2f(w[r][blk].d);
-                    for (int c = 0; c < RN; c++)
-                        f[r][c] = _mm512_fmadd_ps(q8_scl2(wl*al[c], 0.f), q8_dot(aw, q8_sgnfold(ap[c], wp)), f[r][c]);
-                }
-            }
-            for (int r = 0; r < RM; r++) for (int c = 0; c < RN; c++)
-                C[(size_t)(j+c)*ldc + (i+r)] = _mm512_reduce_add_ps(f[r][c]);
-        }
-        for (; j < n; ++j)                                    /* column remainder: RM rows × 1 col */
-            for (int r = 0; r < RM; r++)
-                C[(size_t)j*ldc + (i+r)] = q8_bp_row(w[r], J->aq+(size_t)j*k, J->ad+(size_t)j*nb, nb);
-    }
-    for (; i < re; ++i) {                                     /* row remainder: 1 row × all cols */
-        const jam_q8_0_blk* w = WROW(i);
+    const size_t wstride = (size_t)(J->lda / 32) * sizeof(jam_q8_0_blk);   /* bytes per weight row */
+    for (int i = rb; i < re; ++i) {
+        const jam_q8_0_blk* w = (const jam_q8_0_blk*) ((const char*) J->a + (size_t) i * wstride);
         for (int j = 0; j < n; ++j)
-            C[(size_t)j*ldc+i] = q8_bp_row(w, J->aq+(size_t)j*k, J->ad+(size_t)j*nb, nb);
+            C[(size_t) j * ldc + i] = q8_bp_row(w, J->aq + (size_t) j * k, J->ad + (size_t) j * nb, nb);
     }
-    #undef WROW
 }
 
 /* ---- Q8_0 MATVEC (n==1, decode). Bandwidth-bound: each weight row read once from DRAM, dotted with
