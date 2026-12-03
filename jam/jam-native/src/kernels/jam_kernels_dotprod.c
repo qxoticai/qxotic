@@ -3,6 +3,7 @@
  * (jam_band8_neon.inc) and the F16/BF16 dense kernels, all @ F32 -> F32. The int8 block-dot is two
  * vdotq_s32 (signed 8-bit dot-product, 4 elems/lane) - the int8 workhorse on modern ARM (all Apple
  * M-series, Graviton2+, recent phones). Decode per quant in jam_decode_neon.h; engine shared. */
+#include <assert.h>
 #include "jam_internal.h"
 #include <arm_neon.h>
 #include "jam_decode_neon.h"
@@ -42,6 +43,7 @@
 void jam_gemv_q4_0_packed_4x1(void* arg, int rb, int re, int tid) {
     (void) tid;
     const jam_q8_job* J = (const jam_q8_job*) arg;
+    assert(J->n == 1);
     const int nb = J->nb;
     const size_t GB = (size_t) nb * 80;    /* jam.h JAM_PACK_ABI 1 */
     const uint8_t* P = (const uint8_t*) J->a;
@@ -149,6 +151,7 @@ void jam_gemv_q4_0_packed_4x1(void* arg, int rb, int re, int tid) {
 void jam_gemv_mxfp4_packed_4x1(void* arg, int rb, int re, int tid) {
     (void) tid;
     const jam_q8_job* J = (const jam_q8_job*) arg;
+    assert(J->n == 1);
     const int nb = J->nb;
     const size_t GB = (size_t) nb * 68;
     const uint8_t* P = (const uint8_t*) J->a;

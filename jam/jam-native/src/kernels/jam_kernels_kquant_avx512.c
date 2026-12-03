@@ -9,6 +9,7 @@
  *   - rows go four at a time per column: the column's activations, scales and sums stay in
  *     registers across the group, a further row costs only its weight stream and its dots;
  *   - columns go inside row groups, so a group is streamed from memory once however many columns. */
+#include <assert.h>
 #include "jam_internal.h"
 #include "jam_kquant.h"
 #include "jam_decode_x86_256.h"   /* jam_hsum8_256 */
@@ -260,6 +261,7 @@ void jam_mm_q8_0_avx512(void* arg, int rb, int re, int tid) {
 void jam_mm_q8_0_gemv_avx512(void* arg, int rb, int re, int tid) {
     (void) tid;
     const jam_q8_job* J = (const jam_q8_job*) arg;
+    assert(J->n == 1);
     const char* A = (const char*) J->a;
     float* C = (float*) J->c;
     const int nb = J->nb;

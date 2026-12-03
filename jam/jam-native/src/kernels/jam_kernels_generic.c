@@ -1,6 +1,7 @@
 /* Portable-C kernels - the always-available floor (no -m flags, compiles anywhere).
  * Per-ISA kernels live in sibling TUs (jam_kernels_avx2.c, _avx512.c, _neon.c, ...) compiled with
  * their own flags and bound at create; this scalar one is the fallback and the reference. */
+#include <assert.h>
 #include "jam_internal.h"
 #include <stddef.h>   /* size_t */
 #include <stdint.h>
@@ -107,6 +108,7 @@ void jam_q8_0_requant(void* arg, int rb, int re, int tid) {
                 q[(size_t) blk * 32 + e] = (int8_t) v; sum += v;
             }
 #endif
+            assert(jam_codes_negatable(q + (size_t) blk * 32, 32));
             J->ad[(size_t) j * nb + blk] = d;
             if (J->asum) J->asum[(size_t) j * nb + blk] = (float) sum;   /* Σaq, reused for the K-quant min term */
         }

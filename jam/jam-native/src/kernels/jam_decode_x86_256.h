@@ -5,6 +5,7 @@
 #ifndef JAM_DECODE_X86_256_H
 #define JAM_DECODE_X86_256_H
 
+#include <assert.h>
 #include <float.h>
 #include <immintrin.h>
 #include <stdint.h>
@@ -153,6 +154,7 @@ static inline float jam_quant32_256(const float* x, int8_t* xq, __m256 a[4], __m
     /* packs are 128-lane-local; the {0,4,1,5,2,6,3,7} permute restores element order */
     const __m256i p = _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3]));
     _mm256_storeu_si256((__m256i*) xq, _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)));
+    assert(jam_codes_negatable(xq, 32));
     return amax / 127.0f;
 }
 

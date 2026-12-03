@@ -2,6 +2,7 @@
  * block-dot uses widening multiply (vmull_s8) + pairwise-accumulate (vpadalq_s16) - the fallback for
  * ARMv8.0/8.1 cores without the dot-product extension. The decode (per quant) lives in jam_decode_neon.h;
  * the shared engine in jam_gemm_neon.inc. DOTPROD/I8MM cores get faster dots (jam_kernels_dotprod/i8mm.c). */
+#include <assert.h>
 #include "jam_internal.h"
 #include <arm_neon.h>
 #include "jam_decode_neon.h"
@@ -64,6 +65,7 @@ void NAME(void* arg, int rb, int re, int tid) {                                 
     const uint16_t* W = (const uint16_t*) J->a;                                                       \
     const float* A = (const float*) J->b;                                                             \
     float* C = (float*) J->c;                                                                         \
+    assert(J->k % 16 == 0);   /* whole vectors, no tail */                                           \
     const int n = J->n, k = J->k, ldw = J->lda, ldb = J->ldb, ldc = J->ldc;                           \
     int i = rb;                                                                                       \
     if (n == 1) {                                                                                     \

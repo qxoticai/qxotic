@@ -820,13 +820,15 @@ static void suite_mm(int dt, const char* name, int n, int k) {
             float* Cc = C + (size_t) c * M * n;
             ++g_checks;
             int st = jam_mm(CTX[c].c, W, dt, k, A, JAM_F32, k, Cc, JAM_F32, M, M, n, k), bad = 0;
-            const int int8 = jam_context_isa(CTX[c].c) != JAM_ISA_GENERIC;
+            /* the float floor is 2.5e-5; Metal's prefill (n >= 16) stages its operands as halves, 8.4e-4 */
+            const int isa = jam_context_isa(CTX[c].c);
+            const double tol = isa == JAM_ISA_GENERIC ? 1e-4 : isa == JAM_ISA_METAL && n >= 16 ? 2e-3 : DECODE_TOL;
             for (int i = 0; i < M; ++i) for (int j = 0; j < n; ++j) {
                 double err = INFINITY;
                 for (int g = 0; g < NR; ++g) { const double d = fabs(Cc[(size_t) j * M + i] - R[((size_t) g * M + i) * n + j]); if (d < err) err = d; }
                 if (L1[(size_t) i * n + j] > 0) err /= L1[(size_t) i * n + j];
-                if (int8 && err > g_mm_worst[dt]) g_mm_worst[dt] = err;
-                if (!(err <= (int8 ? DECODE_TOL : 1e-4))) ++bad;
+                if (tol == DECODE_TOL && err > g_mm_worst[dt]) g_mm_worst[dt] = err;
+                if (!(err <= tol)) ++bad;
             }
             for (int o = 0; o < c; ++o)   /* bits: the same level at another thread count */
                 if (jam_context_isa(CTX[o].c) == jam_context_isa(CTX[c].c) && memcmp(C + (size_t) o * M * n, Cc, 4 * (size_t) M * n)) ++bad;
@@ -1435,9 +1437,9 @@ int main(void) {
     for (unsigned s=0;s<sizeof Q40/sizeof*Q40;++s) suite_kquant(jam_ref_make_q4_0, JAM_Q4_0, "Q4_0", Q40[s][0],Q40[s][1],Q40[s][2]);
     for (unsigned s=0;s<sizeof Q40/sizeof*Q40;++s) suite_kquant(jam_ref_make_q5_0, JAM_Q5_0, "Q5_0", Q40[s][0],Q40[s][1],Q40[s][2]);
     int DN[][3] = {{16,8,64},{32,16,128},{64,33,256},{17,5,48},{128,64,512},{40,7,80},{16,8,40},{33,9,24},{12,2,48},{12,6,40},
-                   {13,7,96},{13,2,64},{13,1,96},{19,21,64}};
+                   {13,7,96},{13,2,64},{13,1,96},{19,21,64},{16,9,39}};
     /* k%16==0 (fast) + %16!=0 (floor); n < 8 with k%32==0 is the direct vdpbf16ps tile, and 19x21 the packed
-     * panel's single-row tail past its 16th column */
+     * panel's single-row tail past its 16th column; the odd k must stay off that panel, which reads pairs */
     for (unsigned s=0;s<sizeof DN/sizeof*DN;++s) suite_dense(JAM_F16,  "F16",  DN[s][0],DN[s][1],DN[s][2]);
     for (unsigned s=0;s<sizeof DN/sizeof*DN;++s) suite_dense(JAM_BF16, "BF16", DN[s][0],DN[s][1],DN[s][2]);
 

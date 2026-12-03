@@ -10,6 +10,7 @@
  * The activation-side bf16 rounding matches llama.cpp's BF16 path (tinyBLAS converts A the same
  * way); the weights are bf16 already, so the product picks up ~one extra ulp of bf16 noise.
  * k must be a multiple of 32 (else dispatch falls back to the convert-tile kernel). */
+#include <assert.h>
 #include "jam_internal.h"
 #include <immintrin.h>
 #include <string.h>
@@ -31,6 +32,7 @@ void jam_bf16_cvt_avx512bf16(void* arg, int rb, int re, int tid) {
     const float* X = J->x;
     uint16_t* XB = J->xb;
     const long k = J->k, ldx = J->ldx;
+    assert(k % 32 == 0);   /* whole vectors, no tail */
     for (int s = rb; s < re; s++) {
         const float* xs = X + (size_t) s * ldx;
         uint16_t* os = XB + (size_t) s * k;
@@ -62,6 +64,7 @@ void jam_mm_bf16_avx512bf16(void* arg, int rb, int re, int tid) {
     const uint16_t* X = J->xb;
     float* C = (float*) J->c;
     const long ldw = J->ldw, ldc = J->ldc, k = J->k;
+    assert(k % 32 == 0);   /* whole vectors, no tail */
     const int n = J->n;
     int r = rb;
     for (; r + 5 <= re; r += 5) {
@@ -204,6 +207,7 @@ void jam_bf16_pack_avx512bf16(void* arg, int pb, int pe, int tid) {
     const jam_bf16_job* J = (const jam_bf16_job*) arg;
     const float* X = J->x;
     const long k = J->k, ldx = J->ldx;
+    assert(k % 2 == 0);   /* vdpbf16ps takes the elements in pairs */
     const int n = J->n;
     for (int p = pb; p < pe; p++) {
         uint16_t* out = J->xb + (size_t) p * 32 * k;
@@ -227,6 +231,7 @@ void jam_mm_bf16p_avx512bf16(void* arg, int rb, int re, int tid) {
     const uint16_t* W = J->w;
     float* C = (float*) J->c;
     const long ldw = J->ldw, ldc = J->ldc, k = J->k;
+    assert(k % 2 == 0);   /* vdpbf16ps takes the elements in pairs */
     const int n = J->n, npanels = (n + 31) / 32;
     for (int p = 0; p < npanels; p++) {
         const uint16_t* xp = J->xb + (size_t) p * 32 * k;

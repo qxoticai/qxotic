@@ -54,6 +54,13 @@ void      jam_pool_parallel_for(jam_pool* pool, int n, jam_job_fn fn, void* arg)
  * qs holds the repacked codes (the AVX-512 band keeps its scales there too: JAM_BAND32_BLOB bytes per
  * 16-row group per 256 elements); dw / mw are the 8-row bands' float scales and corrections. */
 typedef struct { uint8_t* qs; float* dw; float* mw; int cap_blocks; } jam_repack;
+
+/* For asserts: no code is -128. The x86 int8 kernels negate an activation code where the weight is negative (psignb, the
+ * abs/sign fold), and -128 has no negation: a requant maps [-amax, amax] onto -127..127 and never emits it. */
+static inline int jam_codes_negatable(const int8_t* q, int n) {
+    for (int i = 0; i < n; ++i) if (q[i] == -128) return 0;
+    return 1;
+}
 #define JAM_BAND32_BLOB 5568
 
 /* Per-4-row-group byte size of the packed weight layouts (jam.h JAM_PACK_ABI); 0 = not packable.

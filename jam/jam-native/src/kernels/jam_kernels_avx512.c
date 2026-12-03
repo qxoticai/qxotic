@@ -9,6 +9,7 @@
  * A-rows and RN B-rows once per k-step (optimal RM+RN loads), and a 4×4 tile holds 16 acc + 4 + 4 =
  * 24/32 zmm, spill-free. Threading is handled by the engine (it hands each thread a row range); each
  * thread mnpacks [row_begin,row_end) × [0,n). */
+#include <assert.h>
 #include "jam_internal.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -360,6 +361,7 @@ void NAME(void* arg, int rb, int re, int tid) {                                 
     const uint16_t* W = (const uint16_t*) J->a;                                                        \
     const float* X = (const float*) J->b;                                                              \
     float* C = (float*) J->c;                                                                          \
+    assert(J->k % 16 == 0);   /* whole vectors, no tail */                                            \
     const int ldw = J->lda, ldx = J->ldb, ldc = J->ldc, n = J->n, k = J->k;                           \
     int r = rb;                                                                                        \
     for (; r + 4 <= re; r += 4) {                                                                      \

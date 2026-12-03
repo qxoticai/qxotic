@@ -7,6 +7,7 @@
  * the int8 dot uses maddubs(|qa|, sign(qb,qa)) -> int16 pairs, then madd_epi16 -> int32 - the standard
  * ggml AVX2 path, same deferred-float accumulation as VNNI. (The 8-row repack bands live in
  * jam_kernels_band8_avx2.c.) */
+#include <assert.h>
 #include "jam_internal.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -139,6 +140,7 @@ void NAME(void* arg, int rb, int re, int tid) {                                 
     const float* X = (const float*) J->b;                                                                 \
     float* C = (float*) J->c;                                                                             \
     const int ldw = J->lda, ldx = J->ldb, ldc = J->ldc, n = J->n, k = J->k;                              \
+    assert(k % 8 == 0);   /* whole vectors, no tail */                                                    \
     /* Row-blocked, activation-tile-outer nest: the 4-col x tile (4*k*4B, L1/L2) is loaded once and      \
      * swept across the whole row block (weights ~RB*k*2B, L2-resident), so the activation matrix is     \
      * read from L3 once per BLOCK instead of once per row-pair: L3 activation traffic drops RB/2 x.     \

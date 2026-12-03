@@ -4,6 +4,7 @@
  * JAM_PACK_ABI). The int8 dot uses the dot-product extension (vdotq_s32 / sdot): one instruction does a
  * 16-wide int8 dot into 4 i32 lanes, so 32-wide = two sdots. i8mm cores reuse this (sdot is available
  * there too); an smmla 2x2 variant would be a further step but barely helps the decode-bound K-quants. */
+#include <assert.h>
 #include "jam_internal.h"
 #include <arm_neon.h>
 #include "jam_decode_neon.h"   /* jam_kquant.h, jam_mxfp4.h, the unaligned loads, jam_dot16_dotprod, jam_mxfp4_rows4 */
@@ -70,6 +71,7 @@ static inline __attribute__((always_inline)) float32x4_t jam_q6k_block4(float32x
 
 void jam_gemv_q6k_dotprod_4x1(void* arg, int rb, int re, int tid) {
     const jam_q8_job* J = (const jam_q8_job*) arg;
+    assert(J->n == 1);
     const char* W = (const char*) J->a;
     float* C = (float*) J->c;
     const int sblocks = J->k / JAM_QKK;
@@ -120,6 +122,7 @@ void jam_gemv_q6k_dotprod_4x1(void* arg, int rb, int re, int tid) {
  * test of the INVERTED bit leaves 0xF0 where it is clear, which above the nibble reads as q - 16. */
 static inline __attribute__((always_inline)) void jam_gemv_q45k_4x1(void* arg, int rb, int re, int tid, int q5) {
     const jam_q8_job* J = (const jam_q8_job*) arg;
+    assert(J->n == 1);
     const char* W = (const char*) J->a;
     const int8_t* AQ = J->aq; const float* AD = J->ad; const float* AS = J->asum;
     float* C = (float*) J->c;
@@ -209,6 +212,7 @@ void jam_gemv_q5k_dotprod_4x1(void* arg, int rb, int re, int tid) { jam_gemv_q45
 void jam_gemv_q6k_packed_4x1(void* arg, int rb, int re, int tid) {
     (void) tid;
     const jam_q8_job* J = (const jam_q8_job*) arg;
+    assert(J->n == 1);
     const int nb = J->nb, sblocks = nb / 8;
     const size_t GB = (size_t) nb * 136 + (size_t) sblocks * 16;   /* jam.h JAM_PACK_ABI 1 */
     const int8_t* P = (const int8_t*) J->a;
@@ -289,6 +293,7 @@ static inline float32x4_t jam_ksplit_acc(float32x4_t facc, int32x4_t dots,
 void jam_gemv_q4k_packed_4x1(void* arg, int rb, int re, int tid) {
     (void) tid;
     const jam_q8_job* J = (const jam_q8_job*) arg;
+    assert(J->n == 1);
     const int nb = J->nb, sblocks = nb / 8;
     const size_t GB = (size_t) nb * 72 + (size_t) sblocks * 32;    /* jam.h JAM_PACK_ABI 1 */
     const uint8_t* P = (const uint8_t*) J->a;
@@ -357,6 +362,7 @@ void jam_gemv_q4k_packed_4x1(void* arg, int rb, int re, int tid) {
 void jam_gemv_q5k_packed_4x1(void* arg, int rb, int re, int tid) {
     (void) tid;
     const jam_q8_job* J = (const jam_q8_job*) arg;
+    assert(J->n == 1);
     const int nb = J->nb, sblocks = nb / 8;
     const size_t GB = (size_t) nb * 136 + (size_t) sblocks * 32;   /* jam.h JAM_PACK_ABI 1 */
     const int8_t* P = (const int8_t*) J->a;

@@ -9,6 +9,7 @@
  * then comes off once per block, times the column's code sum, instead of off every code. */
 void JAM_GEMV_NAME(void* arg, int rb, int re, int tid) {
     const jam_q8_job* J = (const jam_q8_job*) arg;
+    assert(J->n == 1);   /* column 0 is all it computes */
     const char* W = (const char*) J->a;
     float* C = (float*) J->c;
     const int nb = J->nb;
