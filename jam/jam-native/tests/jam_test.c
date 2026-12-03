@@ -766,15 +766,12 @@ static void suite_decode(int dt, const char* name, int k) {
 }
 
 /* ---- prefill (n > 1): the same bytes, fills and bound, on the tiles and bands ----
- * A kernel quantizes the activations to int8 with one scale per NG[g] elements, its own choice (32 for a
- * row kernel, coarser or finer in a band), so the reference is the nearest of those requantized dots. */
-static const int NG[] = { 16, 32, 64, 128, 256 };
+ * A kernel quantizes the activations to int8 with one scale per NG[g] elements, its own choice (32, or the
+ * 256 of the AVX-512 K-quant band), so the reference is the nearest of those requantized dots. */
+static const int NG[] = { 32, 256 };
 enum { NNG = sizeof NG / sizeof *NG,
        NR = 2 * NNG + 1 };   /* per NG: every weight on the codes, or its constant part on the float activations; then exact */
 static double g_mm_worst[JAM_Q1_0 + 1];
-/* The bands are as exact as a decode, 1e-6; the rows past a band's last group go through a float dot, which
- * saturated same-sign weights take to 1.7e-5. A wrong code, bias or scale is still 1e-3 and up. */
-#define MM_TOL 4e-5
 
 static void suite_mm(int dt, const char* name, int n, int k) {
     enum { M = 71 };   /* two 32-row bands and 7 rows: groups of 16, 8 and 4, and a tail of 3 */
@@ -821,7 +818,7 @@ static void suite_mm(int dt, const char* name, int n, int k) {
                 for (int g = 0; g < NR; ++g) { const double d = fabs(Cc[(size_t) j * M + i] - R[((size_t) g * M + i) * n + j]); if (d < err) err = d; }
                 if (L1[(size_t) i * n + j] > 0) err /= L1[(size_t) i * n + j];
                 if (int8 && err > g_mm_worst[dt]) g_mm_worst[dt] = err;
-                if (!(err <= (int8 ? MM_TOL : 1e-4))) ++bad;
+                if (!(err <= (int8 ? DECODE_TOL : 1e-4))) ++bad;
             }
             for (int o = 0; o < c; ++o)   /* bits: the same level at another thread count */
                 if (jam_context_isa(CTX[o].c) == jam_context_isa(CTX[c].c) && memcmp(C + (size_t) o * M * n, Cc, 4 * (size_t) M * n)) ++bad;
@@ -1499,7 +1496,7 @@ int main(void) {
             printf("decode %-5s worst error %.2e of |w|.|a| (bound %.0e)\n", D[d].nm, g_decode_worst[D[d].dt], DECODE_TOL);
             static const int N[] = { 2, 3, 5, 8, 13, 33 };   /* prefill: both sides of every tile, band and panel width */
             for (unsigned i = 0; i < sizeof N / sizeof *N; ++i) { suite_mm(D[d].dt, D[d].nm, N[i], 256); suite_mm(D[d].dt, D[d].nm, N[i], 1024); }
-            printf("mm     %-5s worst error %.2e of |w|.|a| (bound %.0e)\n", D[d].nm, g_mm_worst[D[d].dt], MM_TOL);
+            printf("mm     %-5s worst error %.2e of |w|.|a| (bound %.0e)\n", D[d].nm, g_mm_worst[D[d].dt], DECODE_TOL);
         }
     }
     suite_band_path();  /* ARM: the prefill band runs for every format from 8 columns, seen in the fan-outs */

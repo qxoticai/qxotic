@@ -92,7 +92,8 @@ static inline float jam_q4_0_dot_f32(const uint8_t* w, int nb, const float* x) {
     return acc;
 }
 
-/* Exact scalar K-quant · f32 dots over sb consecutive 256-blocks: the 8-row bands' partial-row tails. */
+/* Exact scalar K-quant · f32 dots over sb consecutive 256-blocks: the 8-row bands' partial-row tails.
+ * Each sub-block sums on its own first: one float chain over a whole row of same-sign terms loses 1.7e-5. */
 static inline float jam_q4k_dot_f32(const uint8_t* w, int sb, const float* x) {
     float acc = 0.0f;
     for (int B = 0; B < sb; B++, w += JAM_Q4K_BYTES, x += JAM_QKK) {
@@ -100,11 +101,13 @@ static inline float jam_q4k_dot_f32(const uint8_t* w, int sb, const float* x) {
         uint8_t sc[8], mn[8]; jam_q4k_scales_mins(w + 4, sc, mn);
         const uint8_t* q = w + 16;
         for (int g = 0; g < 4; g++) {
+            float s = 0.0f;
             float dl = d * sc[g * 2], ml = dmin * mn[g * 2], dh = d * sc[g * 2 + 1], mh = dmin * mn[g * 2 + 1];
             for (int i = 0; i < 32; i++) {
-                acc += (dl * (q[g * 32 + i] & 0xF) - ml) * x[g * 64 + i];
-                acc += (dh * (q[g * 32 + i] >> 4)  - mh) * x[g * 64 + 32 + i];
+                s += (dl * (q[g * 32 + i] & 0xF) - ml) * x[g * 64 + i];
+                s += (dh * (q[g * 32 + i] >> 4)  - mh) * x[g * 64 + 32 + i];
             }
+            acc += s;
         }
     }
     return acc;
@@ -117,13 +120,15 @@ static inline float jam_q5k_dot_f32(const uint8_t* w, int sb, const float* x) {
         uint8_t sc[8], mn[8]; jam_q4k_scales_mins(w + 4, sc, mn);
         const uint8_t* qh = w + 16; const uint8_t* q = w + 48;
         for (int g = 0; g < 4; g++) {
+            float s = 0.0f;
             float dl = d * sc[g * 2], ml = dmin * mn[g * 2], dh = d * sc[g * 2 + 1], mh = dmin * mn[g * 2 + 1];
             for (int i = 0; i < 32; i++) {
                 int lo = (q[g * 32 + i] & 0xF) | (((qh[i] >> (2 * g))     & 1) << 4);
                 int hi = (q[g * 32 + i] >> 4)  | (((qh[i] >> (2 * g + 1)) & 1) << 4);
-                acc += (dl * lo - ml) * x[g * 64 + i];
-                acc += (dh * hi - mh) * x[g * 64 + 32 + i];
+                s += (dl * lo - ml) * x[g * 64 + i];
+                s += (dh * hi - mh) * x[g * 64 + 32 + i];
             }
+            acc += s;
         }
     }
     return acc;
@@ -134,13 +139,14 @@ static inline float jam_q6k_dot_f32(const uint8_t* w, int sb, const float* x) {
     float acc = 0.0f;
     for (int B = 0; B < sb; B++, w += JAM_Q6K_BYTES, x += JAM_QKK) {
         const uint8_t* ql = w; const uint8_t* qh = w + 128; const int8_t* sc = (const int8_t*) (w + 192);
-        float d = jam_half_at(w + 208);
+        float d = jam_half_at(w + 208), s = 0.0f;
         for (int e = 0; e < JAM_QKK; e++) {
             int h = e >> 7, j = (e >> 5) & 3, l = e & 31;
             int lo = ql[h * 64 + (j & 1) * 32 + l];
             lo = j < 2 ? lo & 0xF : lo >> 4;
             int q = (lo | (((qh[h * 32 + l] >> (2 * j)) & 3) << 4)) - 32;
-            acc += d * sc[e >> 4] * q * x[e];
+            s += d * sc[e >> 4] * q * x[e];
+            if ((e & 15) == 15) { acc += s; s = 0.0f; }   /* per scale */
         }
     }
     return acc;
