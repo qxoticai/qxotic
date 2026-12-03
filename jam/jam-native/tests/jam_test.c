@@ -655,6 +655,27 @@ static size_t decode_row(int dt, const uint8_t* b, int k, double* w) {
     }
 }
 
+/* The decoder above is this suite's oracle, so it is checked too: against the values the block builders
+ * say they wrote (their own arithmetic, in float), over every row of a small weight. */
+static void suite_decode_oracle(void) {
+    static const struct { int dt; const char* nm; kq_build build; } D[] = { {JAM_Q4_0, "Q4_0", jam_ref_make_q4_0},
+        {JAM_Q5_0, "Q5_0", jam_ref_make_q5_0}, {JAM_Q4_K, "Q4_K", jam_ref_make_q4k}, {JAM_Q5_K, "Q5_K", jam_ref_make_q5k},
+        {JAM_Q6_K, "Q6_K", jam_ref_make_q6k} };
+    enum { M = 5, K = 768 };
+    static float dq[M * K], mn[M * K]; static double w[K];
+    for (unsigned d = 0; d < sizeof D / sizeof *D; ++d) {
+        uint8_t* W = D[d].build(M, K, 3, dq, mn);
+        int bad = 0; size_t rowb = 0;
+        for (int i = 0; i < M; ++i) {
+            rowb = decode_row(D[d].dt, W + (size_t) i * rowb, K, w);
+            for (int e = 0; e < K; ++e) if (!(fabs(w[e] - dq[i * K + e]) <= 1e-6 * fabs(w[e]) + 1e-9)) ++bad;
+        }
+        ++g_checks;
+        if (bad) { printf("  [FAIL] %-5s decode oracle: %d of %d weights differ from the builder's\n", D[d].nm, bad, M * K); ++g_fail; }
+        free(W);
+    }
+}
+
 /* Weight bytes for fill f: 0 the builder's, 1 random bytes, 2.. one byte everywhere (codes and integer
  * scales at their extremes). The float scales stay sane: an fp16 NaN is not a weight. */
 static uint8_t* decode_fill(int dt, int m, int k, int f) {
@@ -1383,6 +1404,7 @@ int main(void) {
 
     suite_leak();       /* create/use/destroy cycles must not leak (mallinfo2 gate + LeakSanitizer) */
     suite_api();        /* contexts, options, errors, EINVAL vs EUNSUPPORTED, EBUSY */
+    suite_decode_oracle();
     {   /* decode against the bytes: short rows, and rows long enough for 18 super-blocks and the prefetch */
         static const struct { int dt; const char* nm; } D[] = { {JAM_Q8_0,"Q8_0"}, {JAM_Q4_0,"Q4_0"}, {JAM_Q5_0,"Q5_0"},
             {JAM_MXFP4,"MXFP4"}, {JAM_Q4_K,"Q4_K"}, {JAM_Q5_K,"Q5_K"}, {JAM_Q6_K,"Q6_K"} };
