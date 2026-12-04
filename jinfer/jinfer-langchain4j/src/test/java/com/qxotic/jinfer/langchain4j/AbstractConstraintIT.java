@@ -18,6 +18,7 @@ import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
 import dev.langchain4j.model.chat.request.json.JsonSchema;
 import dev.langchain4j.model.chat.request.json.JsonSchemaElement;
 import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.model.output.FinishReason;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -85,6 +86,22 @@ abstract class AbstractConstraintIT {
                         .text()
                         .strip();
         assertTrue(text.equals("yes") || text.equals("no"), "constrained output: '" + text + "'");
+    }
+
+    /**
+     * An unbounded grammar may end anywhere: the model's own terminator must stay admissible once
+     * it accepts. MiniCPM5 ends its turn on {@code <|im_end|>} while its EOS is {@code </s>}; with
+     * the terminator masked, {@code [0-9]+} ran on to the token limit.
+     */
+    @Test
+    void unboundedGrammarEndsWhereTheModelStops() {
+        ChatResponse r =
+                constrained("What is 123*456? Answer with just the number.", "root ::= [0-9]+");
+        String text = r.aiMessage().text().strip();
+        assertTrue(
+                text.matches("[0-9]{1,12}"),
+                "a short number, then the end of turn: '" + text + "'");
+        assertEquals(FinishReason.STOP, r.finishReason(), "ended by the model, not the limit");
     }
 
     @Test

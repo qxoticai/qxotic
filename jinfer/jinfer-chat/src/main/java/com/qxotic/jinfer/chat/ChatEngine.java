@@ -935,6 +935,12 @@ public final class ChatEngine implements AutoCloseable {
         // speech with its transcript or speech alone
         if (speaks) encoded = encoded.seeded(voice().opener(output.contains(Modality.TEXT)));
         if (request.tools().isEmpty()) encoded.parser().disableToolCalls();
+        else
+            encoded =
+                    new Encoded(
+                            encoded.prompt(),
+                            ReplyParser.typed(encoded.parser(), request.tools()),
+                            encoded.replyPrefix());
         Sampler sampler =
                 sampler(
                         request.sampling(),

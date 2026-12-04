@@ -254,6 +254,29 @@ public final class ReplyLanguageTest {
         assertFalse(start[CALL]);
     }
 
+    /**
+     * The language's own terminator follows a finished document even where the bound end of turn is
+     * another stop: MiniCPM5 ends its turn with {@code <|im_end|>} while its GGUF EOS is {@code
+     * </s>}, and an unbounded grammar ({@code [0-9]+}) then ran to the token limit because the
+     * terminator the model wanted was masked.
+     */
+    @Test
+    void aFinishedDocumentAdmitsTheLanguagesTerminatorWhateverTheEndTurn() {
+        Node digits = seq(content(gbnf("root ::= [12]+")), opt(mark("<end>")));
+        Walk w = Selection.of(digits, TOK).walk();
+        w.sampler(Sampler.ARGMAX, EOT); // the end of turn is NOT the language's terminator
+        run(w, ch('1'), ch('2'));
+        boolean[] ok = admitted(w);
+        assertTrue(ok[END], "the terminator the language declares after the document");
+        assertTrue(ok[EOT], "the end of turn");
+        assertTrue(ok[ch('1')], "the grammar may go on");
+        assertFalse(ok[CALL], "no call opener after a finished document");
+        assertFalse(ok[ODD], "nor any other special");
+        run(w, END);
+        assertTrue(w.accepted());
+        assertEquals("12", w.finish().text());
+    }
+
     @Test
     void whitespacePreferringSamplerMustAdvanceIntoTheDocument() {
         Walk w =

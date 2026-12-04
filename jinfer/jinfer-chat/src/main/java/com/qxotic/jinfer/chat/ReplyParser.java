@@ -143,4 +143,46 @@ public interface ReplyParser {
             }
         };
     }
+
+    /** {@code inner} with its finished calls typed against the offered {@code tools}. */
+    static ReplyParser typed(ReplyParser inner, List<Tool> tools) {
+        Objects.requireNonNull(inner, "inner");
+        return new ReplyParser() {
+            public void disableToolCalls() {
+                inner.disableToolCalls();
+            }
+
+            public void seed(IntSequence seed) {
+                inner.seed(seed);
+            }
+
+            public Fragment feed(int token) {
+                return inner.feed(token);
+            }
+
+            public boolean reasoning() {
+                return inner.reasoning();
+            }
+
+            public Channel channel() {
+                return inner.channel();
+            }
+
+            public Channel pending() {
+                return inner.pending();
+            }
+
+            public Set<Channel> outputChannels() {
+                return inner.outputChannels();
+            }
+
+            public boolean ended() {
+                return inner.ended();
+            }
+
+            public Message finish() {
+                return ToolCallSyntax.typedArguments(inner.finish(), tools);
+            }
+        };
+    }
 }

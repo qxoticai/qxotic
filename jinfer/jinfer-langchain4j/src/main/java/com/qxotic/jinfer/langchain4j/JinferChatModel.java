@@ -300,9 +300,7 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
         try (ChatEngine.Prepared p = prepare(request)) {
             ChatEngine.Completion done = engine.complete(p, ChatEngine.ReplySink.NONE);
             Mappings.requireInTime(done, p.timeout());
-            AiMessage ai =
-                    Mappings.unwrapStringifiedArguments(
-                            Mappings.toAiMessage(done.reply()), offeredTools(request));
+            AiMessage ai = Mappings.toAiMessage(done.reply());
             if (done.stopped()) {
                 ai = Mappings.withText(ai, TextStops.apply(ai.text(), p.stops()).text());
             } else {
@@ -351,11 +349,6 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
     }
 
     // Framework types mapped away; every policy below this line lives in ChatEngine.
-
-    /** The tools this request offers, after the cached prefix's precedence rule. */
-    List<Tool> offeredTools(ChatRequest request) {
-        return prefix.resolveTools(statedTools(request.parameters()));
-    }
 
     ChatEngine.Prepared prepare(ChatRequest request) {
         ChatRequestParameters p = request.parameters();

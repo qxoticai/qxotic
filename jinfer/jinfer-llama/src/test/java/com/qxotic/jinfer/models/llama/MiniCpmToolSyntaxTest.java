@@ -19,4 +19,15 @@ final class MiniCpmToolSyntaxTest {
         assertEquals("search", call.name());
         assertEquals(Map.of("query", "a < b & c\nnext", "limit", "3"), call.arguments());
     }
+
+    @Test
+    void cdataValueMayHoldAParamCloser() {
+        String payload =
+                " name=\"write\"><param name=\"body\"><![CDATA[<param>x</param>]]></param>"
+                        + "<param name=\"empty\"></param>";
+
+        Content.ToolCall call = MiniCpmToolSyntax.parsePayload(payload).getFirst();
+
+        assertEquals(Map.of("body", "<param>x</param>", "empty", ""), call.arguments());
+    }
 }

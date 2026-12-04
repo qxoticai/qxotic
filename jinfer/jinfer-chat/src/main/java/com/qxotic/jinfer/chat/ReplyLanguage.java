@@ -967,16 +967,21 @@ public final class ReplyLanguage {
                     Grammar.Cursor c = cursor(spec);
                     boolean any = c.maskLogits(logits);
                     // where a payload grammar accepts, it admits every empty-byte token as its
-                    // "may stop now" - in this language only the segment's successor may follow:
-                    // the next segment's lead mark, or the exit. Any other control would be cut
-                    // by the control rule, but only after being sampled and handed to the reply
-                    // parser, where a stray call opener once surfaced as visible text.
+                    // "may stop now" - in this language only what follows the segment may: the
+                    // next segment's lead mark, or past the last segment the marks the language
+                    // admits after the region, and the exit. A declared terminator need not be
+                    // the exit (masked, an unbounded grammar ran to the token limit). Any other
+                    // control would be cut by the control rule, but only after being sampled
+                    // and handed to the reply parser, where a stray call opener once surfaced as
+                    // visible text.
                     if (any && endTurnId >= 0 && c.accepting()) {
+                        boolean last = seg + 1 == region.segs().size();
                         int successor =
-                                seg + 1 < region.segs().size()
-                                                && region.segs().get(seg + 1) instanceof Seg.Spec n
+                                !last && region.segs().get(seg + 1) instanceof Seg.Spec n
                                         ? n.leadMark()
                                         : -1;
+                        Map<Integer, List<Integer>> after =
+                                last ? sel.closure(regionReturn).marks() : Map.of();
                         MemoryView<MemorySegment> writable = writable(logits);
                         long[] controls = sel.controlMask();
                         int n = Math.toIntExact(logits.shape().size());
@@ -985,6 +990,7 @@ public final class ReplyLanguage {
                             if (word >= controls.length
                                     || ((controls[word] & (1L << (t & 63))) != 0
                                             && t != successor
+                                            && !after.containsKey(t)
                                             && !exit(t))) reject(writable, t);
                         }
                     }
