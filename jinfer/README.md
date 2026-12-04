@@ -54,6 +54,9 @@ AI on the JVM, just a Maven dependency away.
 | [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) | speech synthesis | `jinfer-kokoro` |
 | [NVIDIA Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) | speech recognition | `jinfer-parakeet` |
 
+Qwen 4 loads single-file GGUFs, such as those of [ggml-org/Qwen4-35B-A3B-GGUF-old](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF-old).
+A split upload has to be merged first with llama.cpp's `llama-gguf-split --merge`.
+
 Supported quantizations: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4`, `NVFP4`, `Q1_0`, `Q2_0`, `PQ2_0`, `PTQ1_0`, `TQ1_0`, `TQ2_0` and the dense `F32`, `F16`, `BF16`.  
 Jinfer recommends `Q8_0` for its balance of quality and performance.
 
@@ -282,9 +285,9 @@ support.chat("How do I reset my password?");   // the instructions are already i
 base.saveCachedPrompts(Path.of("personas.jkv"));
 ```
 
-**Speculative decoding.** Models that ship a draft head (e.g. Gemma 4, Qwen 3.5) can draft with it.
+**Speculative decoding.** Models that ship a draft head (e.g. Gemma 4, Qwen 3.5, Qwen 4) can draft with it.
 It is off by default; a depth turns it on (`--speculation-depth 4` on the command line).
-Gemma 4's head is a separate file, attached as the `speculation` companion:
+The heads of Gemma 4 and Qwen 4 are separate files, attached as the `speculation` companion:
 
 ```java
 try (var gemma = JinferChatModel.builder()
