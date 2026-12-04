@@ -119,6 +119,11 @@ public final class Norms {
             int rows,
             int rowDim,
             float rmsNormEps) {
+        if ((long) rows * rowDim <= 16_384) {
+            for (int r = 0; r < rows; r++)
+                rmsnorm(out, (long) r * rowDim, x, (long) r * rowDim, weight, rowDim, rmsNormEps);
+            return;
+        }
         Parallel.forLoop(
                 rows,
                 r ->

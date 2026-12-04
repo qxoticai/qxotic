@@ -8,6 +8,7 @@ import com.qxotic.jinfer.ContextConfiguration;
 import com.qxotic.jinfer.ContextState;
 import com.qxotic.jinfer.LanguageModel;
 import com.qxotic.jinfer.Parallel;
+import com.qxotic.jinfer.Segments;
 import com.qxotic.jinfer.Views;
 import com.qxotic.jinfer.kernels.Activations;
 import com.qxotic.jinfer.kernels.Convert;
@@ -232,16 +233,11 @@ public final class MiniCpm5Moe
         }
         // attn_out * sigmoid(gate), elementwise, before o_proj. The exact scalar sigmoid, not
         // the fused tanh-form kernel: that one flipped a greedy choice llama.cpp makes, for ~1%
-        Ops.mapInPlace(state.attentionGate, 0, rows * queryDim, Activations::sigmoid);
-        Ops.multiplyInPlace(state.attentionOut, 0, state.attentionGate, 0, rows * queryDim);
+        sigmoidMultiplyGate(state.attentionOut, state.attentionGate, rows, queryDim);
         MatMul.gemm(w.output, state.attentionOut, state.branch, rows);
-        for (int row = 0; row < rows; row++) {
-            long position = (long) (startPos + row) * kvDim;
-            Convert.f32ToF16(
-                    state.batchK, (long) row * kvDim, state.keyCache[layer], position, kvDim);
-            Convert.f32ToF16(
-                    state.batchV, (long) row * kvDim, state.valueCache[layer], position, kvDim);
-        }
+        long cacheOffset = (long) startPos * kvDim;
+        Convert.f32ToF16Rows(state.batchK, state.keyCache[layer], cacheOffset, rows, kvDim);
+        Convert.f32ToF16Rows(state.batchV, state.valueCache[layer], cacheOffset, rows, kvDim);
     }
 
     private void denseFfn(State state, DenseWeights w, int rows) {
@@ -255,9 +251,8 @@ public final class MiniCpm5Moe
     private void moe(State state, MoeWeights w, int rows) {
         Configuration c = configuration;
         MatMul.gemm(w.router, state.normed, state.moeRouter, rows);
-        Ops.mapInPlace(state.moeRouter, 0, rows * c.expertCount, Activations::sigmoid);
-        Convert.copyF32(state.moeRouter, 0, state.moeSelection, 0, (long) rows * c.expertCount);
-        Ops.addRowBiasInPlace(state.moeSelection, 0, w.selectionBias, 0, rows, c.expertCount);
+        sigmoidRouterWithBias(
+                state.moeRouter, state.moeSelection, w.selectionBias, rows, c.expertCount);
         Moe.selectTopK(
                 state.moeSelection,
                 state.moeRouter,
@@ -290,8 +285,107 @@ public final class MiniCpm5Moe
         MatMul.gemm(w.sharedUp, state.normed, state.sharedHidden2, rows);
         Activations.siluMultiplyRows(
                 state.sharedHidden, state.sharedHidden2, rows, c.sharedFeedForwardLength);
-        MatMul.gemm(w.sharedDown, state.sharedHidden, state.sharedOut, rows);
-        Ops.addRows(state.branch, state.sharedOut, rows, c.embeddingLength);
+        MatMul.gemm(w.sharedDown, state.sharedHidden, state.moeDown, rows);
+        Ops.addRows(state.branch, state.moeDown, rows, c.embeddingLength);
+    }
+
+    private static void sigmoidMultiplyGate(
+            MemoryView<MemorySegment> out, MemoryView<MemorySegment> gate, int rows, int dim) {
+        MemoryView<MemorySegment> outView = Views.castToSegmentBacked(out, "out");
+        MemoryView<MemorySegment> gateView = Views.castToSegmentBacked(gate, "gate");
+        MemorySegment outSeg = outView.memory().base();
+        MemorySegment gateSeg = gateView.memory().base();
+        long outBase = outView.byteOffset();
+        long gateBase = gateView.byteOffset();
+        try {
+            if (rows == 1) {
+                sigmoidMultiplyRow(outSeg, outBase, gateSeg, gateBase, 0, dim);
+            } else {
+                Parallel.forLoop(
+                        rows,
+                        row ->
+                                sigmoidMultiplyRow(
+                                        outSeg, outBase, gateSeg, gateBase, (long) row * dim, dim));
+            }
+        } finally {
+            Reference.reachabilityFence(out);
+            Reference.reachabilityFence(gate);
+        }
+    }
+
+    private static void sigmoidMultiplyRow(
+            MemorySegment outSeg,
+            long outBase,
+            MemorySegment gateSeg,
+            long gateBase,
+            long rowOff,
+            int dim) {
+        for (int i = 0; i < dim; i++) {
+            long off = (rowOff + i) * Float.BYTES;
+            float g = Activations.sigmoid(Segments.readFloat(gateSeg, gateBase + off));
+            Segments.writeFloat(
+                    outSeg, outBase + off, Segments.readFloat(outSeg, outBase + off) * g);
+        }
+    }
+
+    private static void sigmoidRouterWithBias(
+            MemoryView<MemorySegment> router,
+            MemoryView<MemorySegment> selection,
+            MemoryView<MemorySegment> bias,
+            int rows,
+            int experts) {
+        MemoryView<MemorySegment> routerView = Views.castToSegmentBacked(router, "router");
+        MemoryView<MemorySegment> selView = Views.castToSegmentBacked(selection, "selection");
+        MemoryView<MemorySegment> biasView = Views.castToSegmentBacked(bias, "bias");
+        MemorySegment routerSeg = routerView.memory().base();
+        MemorySegment selSeg = selView.memory().base();
+        MemorySegment biasSeg = biasView.memory().base();
+        long routerBase = routerView.byteOffset();
+        long selBase = selView.byteOffset();
+        long biasBase = biasView.byteOffset();
+        try {
+            if (rows == 1) {
+                sigmoidRouterRow(
+                        routerSeg, routerBase, selSeg, selBase, biasSeg, biasBase, 0, experts);
+            } else {
+                Parallel.forLoop(
+                        rows,
+                        row ->
+                                sigmoidRouterRow(
+                                        routerSeg,
+                                        routerBase,
+                                        selSeg,
+                                        selBase,
+                                        biasSeg,
+                                        biasBase,
+                                        (long) row * experts,
+                                        experts));
+            }
+        } finally {
+            Reference.reachabilityFence(router);
+            Reference.reachabilityFence(selection);
+            Reference.reachabilityFence(bias);
+        }
+    }
+
+    private static void sigmoidRouterRow(
+            MemorySegment routerSeg,
+            long routerBase,
+            MemorySegment selSeg,
+            long selBase,
+            MemorySegment biasSeg,
+            long biasBase,
+            long rowOff,
+            int experts) {
+        for (int e = 0; e < experts; e++) {
+            long off = (rowOff + e) * Float.BYTES;
+            float p = Activations.sigmoid(Segments.readFloat(routerSeg, routerBase + off));
+            Segments.writeFloat(routerSeg, routerBase + off, p);
+            Segments.writeFloat(
+                    selSeg,
+                    selBase + off,
+                    p + Segments.readFloat(biasSeg, biasBase + (long) e * Float.BYTES));
+        }
     }
 
     @Override
@@ -385,7 +479,7 @@ public final class MiniCpm5Moe
         final MemoryView<MemorySegment> denseHidden, denseHidden2;
         final MemoryView<MemorySegment> moeRouter, moeSelection, moeGather, moeDown;
         final MemoryView<MemorySegment> moeHidden, moeHidden2;
-        final MemoryView<MemorySegment> sharedHidden, sharedHidden2, sharedOut;
+        final MemoryView<MemorySegment> sharedHidden, sharedHidden2;
         final MemoryView<MemorySegment> batchK, batchV;
         final FlashAttention.DecodeScratch decodeScratch =
                 new FlashAttention.DecodeScratch(memoryArena());
@@ -425,7 +519,6 @@ public final class MiniCpm5Moe
             moeHidden2 = Views.allocateF32(a, rows, c.expertFeedForwardLength);
             sharedHidden = Views.allocateF32(a, rows, c.sharedFeedForwardLength);
             sharedHidden2 = Views.allocateF32(a, rows, c.sharedFeedForwardLength);
-            sharedOut = Views.allocateF32(a, rows, dim);
             moeExpertCounts = new int[c.expertCount];
             moeRowTopE = new int[rows * c.expertUsedCount];
             moeRowTopP = new float[rows * c.expertUsedCount];
@@ -499,17 +592,22 @@ public final class MiniCpm5Moe
                         gguf.getValue(int.class, p + "expert_count"),
                         gguf.getValue(int.class, p + "expert_used_count"),
                         expertFfn,
-                        expertFfn * gguf.getValue(int.class, p + "expert_shared_count"),
+                        Math.multiplyExact(
+                                expertFfn, gguf.getValue(int.class, p + "expert_shared_count")),
                         gguf.getValue(float.class, p + "expert_weights_scale"),
                         gguf.getValueOrDefault(int.class, p + "rope.dimension_count", headSize),
                         gguf.getValueOrDefault(float.class, p + "rope.freq_base", 10_000f));
         require(
-                c.numberOfLayers > 0
+                c.embeddingLength > 0
+                        && c.vocabularySize > 0
+                        && c.numberOfLayers > 0
                         && c.headCount > 0
                         && c.keyValueHeadCount > 0
                         && c.headCount % c.keyValueHeadCount == 0
                         && c.headSize > 0
-                        && c.maxContextLength > 0,
+                        && c.maxContextLength > 0
+                        && c.rmsNormEps > 0f
+                        && Float.isFinite(c.rmsNormEps),
                 "invalid attention dimensions");
         require(
                 gguf.getValueOrDefault(int.class, p + "attention.value_length", headSize)
@@ -518,7 +616,9 @@ public final class MiniCpm5Moe
         require(
                 c.ropeDimensionCount > 0
                         && (c.ropeDimensionCount & 1) == 0
-                        && c.ropeDimensionCount <= c.headSize,
+                        && c.ropeDimensionCount <= c.headSize
+                        && c.ropeTheta > 0
+                        && Double.isFinite(c.ropeTheta),
                 "invalid RoPE dimensions");
         require(
                 !gguf.containsKey(p + "rope.scaling.type")
@@ -527,8 +627,11 @@ public final class MiniCpm5Moe
         require(
                 c.denseLeadingLayers >= 0
                         && c.denseLeadingLayers <= c.numberOfLayers
+                        && (c.denseLeadingLayers == 0 || c.feedForwardLength > 0)
+                        && c.expertCount > 0
                         && c.expertUsedCount > 0
                         && c.expertUsedCount <= c.expertCount
+                        && c.expertFeedForwardLength > 0
                         && c.sharedFeedForwardLength > 0,
                 "invalid FFN or MoE metadata");
         // llama.cpp reads an absent or "none" (0) gating function as sigmoid
@@ -540,7 +643,6 @@ public final class MiniCpm5Moe
         return c;
     }
 
-    @SuppressWarnings("unchecked")
     static Weights loadWeights(Map<String, MemoryView<MemorySegment>> tensors, Configuration c) {
         LayerWeights[] layers = new LayerWeights[c.numberOfLayers];
         for (int layer = 0; layer < layers.length; layer++) {

@@ -466,11 +466,6 @@ public final class JinjaRenderer {
     }
 
     /**
-     * {@code selectattr}/{@code rejectattr}: keep (or drop) items whose attribute passes a test.
-     * Forms: {@code seq|selectattr('attr')} (truthy) and {@code seq|selectattr('attr', test, arg)}
-     * (e.g. {@code 'equalto'}). Non-arrays pass through unchanged.
-     */
-    /**
      * Jinja's {@code sort(reverse=, attribute=)}: a new list, stably ordered by the items or by one
      * attribute of each, strings lexicographically and everything else numerically.
      */
@@ -488,6 +483,11 @@ public final class JinjaRenderer {
         return new Val.Arr(out);
     }
 
+    /**
+     * {@code selectattr}/{@code rejectattr}: keep (or drop) items whose attribute passes a test.
+     * Forms: {@code seq|selectattr('attr')} (truthy) and {@code seq|selectattr('attr', test, arg)}
+     * (e.g. {@code 'equalto'}). Non-arrays pass through unchanged.
+     */
     static Val filterAttr(Val seq, List<Val> args, boolean keep) {
         if (!(seq instanceof Val.Arr a)) return seq;
         String attr = expectStr(requireArg(args, 0));

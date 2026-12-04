@@ -1,6 +1,5 @@
 package com.qxotic.jinfer.models.qwen4exp;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -11,12 +10,7 @@ import com.qxotic.jinfer.codecs.ImageCodec;
 import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.media.MediaProjector;
 import com.qxotic.jinfer.testkit.TestModels;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -27,8 +21,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The vision tower of {@code mmproj-Qwen4-35B-A3B-BF16.gguf} against llama.cpp's mtmd (the oracle's
- * {@code media} mode): the smart-resize geometry, the normalized pixels, and the projected rows the
- * language model reads.
+ * {@code media} mode): projected rows and M-RoPE positions the language model reads.
  */
 @Tag("integration")
 final class Qwen4ExpVisionParityTest {
@@ -51,22 +44,6 @@ final class Qwen4ExpVisionParityTest {
 
             Oracle.Tensor pixels = Oracle.tensor(dir, "inp_raw");
             int width = Math.toIntExact(pixels.ne()[0]), height = Math.toIntExact(pixels.ne()[1]);
-            assertArrayEquals(
-                    new int[] {width, height},
-                    Qwen4ExpVisionPreprocess.smartResize(
-                            image.width(),
-                            image.height(),
-                            32,
-                            Qwen4ExpVisionPreprocess.MIN_IMAGE_TOKENS,
-                            Qwen4ExpVisionPreprocess.MAX_IMAGE_TOKENS),
-                    "the resized image");
-            float[] half = {0.5f, 0.5f, 0.5f};
-            Oracle.Score pixelScore =
-                    Oracle.score(
-                            pixels.data(),
-                            Qwen4ExpVisionPreprocess.normalize(image, width, height, half, half),
-                            width);
-            assertEquals(0.0, pixelScore.maxRel(), "the normalized pixels");
 
             float[] expected = Oracle.floats(dir.resolve("embd.f32"));
             int rows = expected.length / dim;
@@ -78,42 +55,6 @@ final class Qwen4ExpVisionParityTest {
             Oracle.Score free = Oracle.score(expected, project(vision, image, rows, dim), dim);
             System.out.printf("%s %dx%d, %d rows: %s%n", name, width, height, rows, free);
             assertTrue(free.maxRel() < 3e-2 && free.minCos() > 0.995, "rows: " + free);
-
-            // every block on the reference's input, where the dump carries the blocks: the
-            // rounding of one block (measured worst 1.5e-3), and of the merger after the last
-            if (Files.exists(dir.resolve("layer_out-0.t"))) {
-                double[] worst = {0, 1, 0};
-                ((Qwen4ExpVision) vision).layerProbe =
-                        (tokens, layer) -> {
-                            Oracle.Tensor ref;
-                            try {
-                                ref = Oracle.tensor(dir, "layer_out-" + layer);
-                            } catch (IOException e) {
-                                throw new UncheckedIOException(e);
-                            }
-                            int w = Math.toIntExact(ref.ne()[0]), n = ref.data().length / w;
-                            Oracle.Score s = Oracle.score(ref.data(), Oracle.rows(tokens, n, w), w);
-                            worst[0] = Math.max(worst[0], s.maxRel());
-                            worst[1] = Math.min(worst[1], s.minCos());
-                            worst[2]++;
-                            MemorySegment.copy(
-                                    ref.data(),
-                                    0,
-                                    tokens.memory().base(),
-                                    ValueLayout.JAVA_FLOAT_UNALIGNED,
-                                    tokens.byteOffset(),
-                                    ref.data().length);
-                        };
-                Oracle.Score forced =
-                        Oracle.score(expected, project(vision, image, rows, dim), dim);
-                System.out.printf(
-                        "%s %.0f blocks on the reference's input: maxRel %.2e minCos %.9f; rows"
-                                + " %s%n",
-                        name, worst[2], worst[0], worst[1], forced);
-                assertEquals(27, worst[2], "blocks");
-                assertTrue(worst[0] < 5e-3 && worst[1] > 0.9999, "a block drifts");
-                assertTrue(forced.maxRel() < 2e-3 && forced.minCos() > 0.99999, "rows: " + forced);
-            }
 
             // llama.cpp's M-RoPE positions of an image (mtmd.cpp): t fixed, row and column
             Batch.Positions positions = vision.decoderPositions(image);

@@ -262,6 +262,10 @@ public final class Moe {
             MemoryView<MemorySegment> out,
             MemoryView<MemorySegment> expertScale,
             ExpertKernel kernel) {
+        if (rows == 1) {
+            dispatchOne(r, dim, input, expertOut, out, expertScale, kernel);
+            return;
+        }
         buildCsr(r, rows, expertScale);
         int[] off = r.offsets;
 
@@ -269,26 +273,83 @@ public final class Moe {
         for (int e = 0; e < r.counts.length; e++) {
             int start = off[e], n = off[e + 1] - start;
             if (n == 0) continue;
-            Parallel.forLoop(
-                    n,
-                    j ->
-                            Convert.copyF32(
-                                    input,
-                                    (long) r.rowByExpert[start + j] * dim,
-                                    gather,
-                                    (long) j * dim,
-                                    dim));
+            if (n <= 4) {
+                for (int j = 0; j < n; j++)
+                    Convert.copyF32(
+                            input,
+                            (long) r.rowByExpert[start + j] * dim,
+                            gather,
+                            (long) j * dim,
+                            dim);
+            } else {
+                Parallel.forLoop(
+                        n,
+                        j ->
+                                Convert.copyF32(
+                                        input,
+                                        (long) r.rowByExpert[start + j] * dim,
+                                        gather,
+                                        (long) j * dim,
+                                        dim));
+            }
             kernel.apply(e, n, gather, expertOut);
-            Parallel.forLoop(
-                    n,
-                    j ->
-                            Ops.saxpyInPlace(
-                                    out,
-                                    (long) r.rowByExpert[start + j] * dim,
-                                    expertOut,
-                                    (long) j * dim,
-                                    dim,
-                                    r.probByExpert[start + j]));
+            if (n <= 4) {
+                for (int j = 0; j < n; j++)
+                    Ops.saxpyInPlace(
+                            out,
+                            (long) r.rowByExpert[start + j] * dim,
+                            expertOut,
+                            (long) j * dim,
+                            dim,
+                            r.probByExpert[start + j]);
+            } else {
+                Parallel.forLoop(
+                        n,
+                        j ->
+                                Ops.saxpyInPlace(
+                                        out,
+                                        (long) r.rowByExpert[start + j] * dim,
+                                        expertOut,
+                                        (long) j * dim,
+                                        dim,
+                                        r.probByExpert[start + j]));
+            }
+        }
+    }
+
+    private static void dispatchOne(
+            Routing r,
+            int dim,
+            MemoryView<MemorySegment> input,
+            MemoryView<MemorySegment> expertOut,
+            MemoryView<MemorySegment> out,
+            MemoryView<MemorySegment> expertScale,
+            ExpertKernel kernel) {
+        Ops.fillInPlace(out, 0, dim, 0f);
+        Raw scale = expertScale == null ? null : Raw.f32(expertScale, "expertScale");
+        int[] order = r.rowByExpert;
+        int topK = r.topK;
+        for (int i = 0; i < topK; i++) {
+            int expert = r.rowTopE[i];
+            int j = i;
+            while (j > 0 && r.rowTopE[order[j - 1]] > expert) {
+                order[j] = order[j - 1];
+                j--;
+            }
+            order[j] = i;
+        }
+        try {
+            for (int i = 0; i < topK; i++) {
+                int slot = order[i];
+                int e = r.rowTopE[slot];
+                float w = r.rowTopP[slot];
+                if (scale != null)
+                    w *= readFloat(scale.vseg(), scale.vbase() + (long) e * Float.BYTES);
+                kernel.apply(e, 1, input, expertOut);
+                Ops.saxpyInPlace(out, 0, expertOut, 0, dim, w);
+            }
+        } finally {
+            Reference.reachabilityFence(expertScale);
         }
     }
 

@@ -67,6 +67,8 @@ public final class Parallel implements AutoCloseable {
     /** The current region; workers act on every new object they see here. */
     private volatile Region current;
 
+    private final AtomicInteger parkedCount = new AtomicInteger();
+
     private volatile Worker[] workers;
     private final ReentrantLock poolLock = new ReentrantLock(); // start/stop of the workers
     private volatile boolean closed;
@@ -212,7 +214,7 @@ public final class Parallel implements AutoCloseable {
                                     jobsAreIndices ? size : (long) width * BANDS_PER_PARTICIPANT);
             Region region = new Region(start, size, jobs, simple, body, me); // one allocation
             current = region;
-            for (Worker w : pool) if (w.parked) LockSupport.unpark(w);
+            if (parkedCount.get() != 0) for (Worker w : pool) if (w.parked) LockSupport.unpark(w);
             region.work(0);
             while (!region.done()) Thread.onSpinWait();
             region.simple = null; // nobody reads them after done(): drop what the lambdas captured
@@ -277,7 +279,7 @@ public final class Parallel implements AutoCloseable {
         return p;
     }
 
-    /** Cache-line padded claim counter, isolated from {@link Region#finished}. */
+    /** Cache-line padded claim counter + header, isolated from {@link Region#finished}. */
     private abstract static class RegionClaim {
         final int start;
         final long size; // offsets from start: int arithmetic would wrap near MAX_VALUE
@@ -285,10 +287,11 @@ public final class Parallel implements AutoCloseable {
         final Thread submitter;
         volatile IntConsumer simple; // one of the two is the loop body
         volatile Job body;
+        volatile Throwable failure;
         volatile long next;
 
         @SuppressWarnings("unused")
-        long p0, p1, p2, p3, p4, p5, p6;
+        long p0, p1, p2, p3, p4, p5, p6, p7;
 
         RegionClaim(
                 int start, long size, int jobs, IntConsumer simple, Job body, Thread submitter) {
@@ -310,14 +313,13 @@ public final class Parallel implements AutoCloseable {
                 MethodHandles.Lookup l = MethodHandles.lookup();
                 NEXT = l.findVarHandle(RegionClaim.class, "next", long.class);
                 FINISHED = l.findVarHandle(Region.class, "finished", long.class);
-                FAILURE = l.findVarHandle(Region.class, "failure", Throwable.class);
+                FAILURE = l.findVarHandle(RegionClaim.class, "failure", Throwable.class);
             } catch (ReflectiveOperationException e) {
                 throw new ExceptionInInitializerError(e);
             }
         }
 
         volatile long finished;
-        volatile Throwable failure;
 
         Region(int start, long size, int jobs, IntConsumer simple, Job body, Thread submitter) {
             super(start, size, jobs, simple, body, submitter);
@@ -330,21 +332,26 @@ public final class Parallel implements AutoCloseable {
         void work(int slot) {
             IntConsumer simple = this.simple;
             Job body = this.body;
-            for (long j; (j = (long) NEXT.getAndAdd(this, 1L)) < jobs; ) {
-                long lo = size * j / jobs, hi = size * (j + 1) / jobs;
-                try {
-                    for (long off = lo; off < hi && failure == null; off++) {
-                        try {
-                            if (simple != null) simple.accept((int) (start + off));
-                            else body.run((int) (start + off), slot);
-                        } catch (Throwable thrown) {
-                            FAILURE.compareAndSet(
-                                    this, null, thrown); // fail fast: the rest is skipped
+            long done = 0;
+            try {
+                for (long j; (j = (long) NEXT.getAndAdd(this, 1L)) < jobs; ) {
+                    long lo = size * j / jobs, hi = size * (j + 1) / jobs;
+                    try {
+                        for (long off = lo; off < hi && failure == null; off++) {
+                            try {
+                                if (simple != null) simple.accept((int) (start + off));
+                                else body.run((int) (start + off), slot);
+                            } catch (Throwable thrown) {
+                                FAILURE.compareAndSet(
+                                        this, null, thrown); // fail fast: the rest is skipped
+                            }
                         }
+                    } finally {
+                        done++;
                     }
-                } finally {
-                    FINISHED.getAndAdd(this, 1L); // whatever escaped above, the region can end
                 }
+            } finally {
+                if (done != 0) FINISHED.getAndAdd(this, done); // whatever escaped, region can end
             }
         }
     }
@@ -364,7 +371,8 @@ public final class Parallel implements AutoCloseable {
         @Override
         public void run() {
             Region seen = null; // the region published while this worker started is new to it
-            long idleSince = System.nanoTime();
+            long idleSince = 0;
+            boolean idleTimed = false;
             int spins = 0;
             while (!pool.closed) {
                 Region region = pool.current;
@@ -375,15 +383,29 @@ public final class Parallel implements AutoCloseable {
                     } catch (Throwable escaped) { // not from a body: those are caught in work
                         Region.FAILURE.compareAndSet(region, null, escaped);
                     }
-                    idleSince = System.nanoTime();
-                } else if ((++spins & 63) != 0 || System.nanoTime() - idleSince < SPIN_NANOS) {
+                    spins = 0;
+                    idleTimed = false;
+                } else if (SPIN_NANOS > 0
+                        && ((++spins & 63) != 0
+                                || !idleTimed
+                                || System.nanoTime() - idleSince < SPIN_NANOS)) {
+                    if ((spins & 63) == 0 && !idleTimed) {
+                        idleSince = System.nanoTime();
+                        idleTimed = true;
+                    }
                     Thread.onSpinWait();
                 } else {
                     parked = true;
-                    Thread.interrupted(); // a stray interrupt would make park return at once
-                    if (pool.current == seen && !pool.closed) LockSupport.park(this);
-                    parked = false;
-                    idleSince = System.nanoTime();
+                    pool.parkedCount.incrementAndGet();
+                    try {
+                        Thread.interrupted(); // a stray interrupt would make park return at once
+                        if (pool.current == seen && !pool.closed) LockSupport.park(this);
+                    } finally {
+                        pool.parkedCount.decrementAndGet();
+                        parked = false;
+                    }
+                    spins = 0;
+                    idleTimed = false;
                 }
             }
         }

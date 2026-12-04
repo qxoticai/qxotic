@@ -28,6 +28,7 @@ import com.qxotic.jinfer.llm.SpeculativeDecoding;
 import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.media.MediaProjector;
 import com.qxotic.jinfer.media.Multimodal;
+import com.qxotic.jinfer.models.qwen35.Qwen35Vision;
 import com.qxotic.jota.Shape;
 import com.qxotic.jota.memory.MemoryAllocator;
 import com.qxotic.jota.memory.MemoryArena;
@@ -322,6 +323,18 @@ public final class Qwen4Exp
             int rows) {
         int dim = configuration.embeddingLength, hc = configuration.hcCount;
         float eps = configuration.rmsNormEps;
+        if (rows == 1) {
+            for (int i = 0; i < hc; i++)
+                Norms.rmsnorm(
+                        out,
+                        (outRow0 * hc + i) * dim,
+                        x,
+                        (xRow0 * hc + i) * dim,
+                        gamma[i],
+                        dim,
+                        eps);
+            return;
+        }
         Parallel.forLoop(
                 rows * hc,
                 i ->
@@ -348,33 +361,44 @@ public final class Qwen4Exp
         float scale = 1f / hc;
         groupedNorm(s.normed, 0, source, first, m.norm, rows);
         if (s.probe != null) s.probe.accept("hc_norm", layer, s.normed, rows, wide);
-        m.down.apply(s.normed, wide, s.low, 0, stride, rows, wide);
-        if (m.inject != null) m.inject.apply(s.normed, wide, s.low, low, stride, rows, wide);
+        if (m.inject != null && m.down.weight() == m.inject.weight()) {
+            MatMul.gemm(m.down.weight(), s.normed, s.low, rows);
+        } else {
+            m.down.apply(s.normed, wide, s.low, 0, stride, rows, wide);
+            if (m.inject != null) m.inject.apply(s.normed, wide, s.low, low, stride, rows, wide);
+        }
         Ops.multiplyInPlace(s.low, 0, rows * stride, scale);
-        for (int row = 0; row < rows; row++)
-            for (int k = 0; k < hc; k++)
-                s.inject[row * hc + k] =
-                        m.inject == null
-                                ? 0f
-                                : Views.getFloat(s.low, (long) row * stride + low + k, "inject");
-        Parallel.forLoop(rows, row -> Ops.siluInPlace(s.low, (long) row * stride, low));
+        if (m.inject != null) {
+            MemorySegment lowSeg = s.low.memory().base();
+            long lowBase = s.low.byteOffset();
+            for (int row = 0; row < rows; row++)
+                for (int k = 0; k < hc; k++)
+                    s.inject[row * hc + k] =
+                            Segments.readFloat(
+                                    lowSeg,
+                                    lowBase + ((long) row * stride + low + k) * Float.BYTES);
+            Reference.reachabilityFence(s.low);
+        }
+        if (rows == 1) Ops.siluInPlace(s.low, 0, low);
+        else Parallel.forLoop(rows, row -> Ops.siluInPlace(s.low, (long) row * stride, low));
         MatMul.gemm(m.up, s.low, stride, s.gate, wide, wide, rows, low);
         if (s.probe != null) s.probe.accept("hc_gate", layer, s.gate, rows, wide);
         GatedDeltaNet.sigmoidMultiply(s.normed, s.gate, rows, wide);
-        Parallel.forLoop(
-                rows,
-                row -> {
-                    long out = (long) row * dim, in = (long) row * wide;
-                    Convert.copyF32(s.normed, in, s.mixed, out, dim);
-                    for (int k = 1; k < hc; k++)
-                        Ops.addInPlace(s.mixed, out, s.normed, in + (long) k * dim, dim);
-                    Ops.multiplyInPlace(s.mixed, out, dim, scale);
-                });
+        if (rows == 1) reduceStreams(s, 0, dim, hc, wide, scale);
+        else Parallel.forLoop(rows, row -> reduceStreams(s, row, dim, hc, wide, scale));
         // a head's mixer is the output norm: llama.cpp renames its result (qwen4exp.cpp:582, 673)
         if (s.probe != null) {
             if (m.inject == null) s.probe.accept("result_norm", -1, s.mixed, rows, dim);
             else s.probe.accept("hc_mixed", layer, s.mixed, rows, dim);
         }
+    }
+
+    private static void reduceStreams(State s, int row, int dim, int hc, int wide, float scale) {
+        long out = (long) row * dim, in = (long) row * wide;
+        Convert.copyF32(s.normed, in, s.mixed, out, dim);
+        for (int k = 1; k < hc; k++)
+            Ops.addInPlace(s.mixed, out, s.normed, in + (long) k * dim, dim);
+        Ops.multiplyInPlace(s.mixed, out, dim, scale);
     }
 
     /**
@@ -383,18 +407,24 @@ public final class Qwen4Exp
      */
     private void combine(State s, MemoryView<MemorySegment> residual, int rows, int layer) {
         int dim = configuration.embeddingLength, hc = configuration.hcCount;
-        Parallel.forLoop(
-                rows * hc,
-                i ->
-                        Ops.saxpyInPlace(
-                                residual,
-                                (long) i * dim,
-                                s.branch,
-                                (long) (i / hc) * dim,
-                                dim,
-                                2f * Activations.sigmoid(s.inject[i])));
+        if (rows == 1) {
+            for (int i = 0; i < hc; i++) combineStream(s, residual, i, dim, hc);
+        } else {
+            Parallel.forLoop(rows * hc, i -> combineStream(s, residual, i, dim, hc));
+        }
         if (s.probe != null)
             s.probe.accept("hc_combine", layer, residual, rows, configuration.wide());
+    }
+
+    private static void combineStream(
+            State s, MemoryView<MemorySegment> residual, int i, int dim, int hc) {
+        Ops.saxpyInPlace(
+                residual,
+                (long) i * dim,
+                s.branch,
+                (long) (i / hc) * dim,
+                dim,
+                2f * Activations.sigmoid(s.inject[i]));
     }
 
     /**
@@ -407,7 +437,7 @@ public final class Qwen4Exp
         int gram = c.pleNgramSize, heads = c.pleHeads(), perGram = c.pleHeadsPerNgram;
         int keep = gram - 1;
         long eos = c.pleEosToken;
-        long[] ctx = new long[gram];
+        long[] ctx = s.pleCtx;
         for (int i = 0; i < rows; i++) {
             ctx[0] = s.rowToken[i];
             boolean cut = false;
@@ -471,23 +501,41 @@ public final class Qwen4Exp
         // (qwen4exp.cpp:1503): out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k)*dilation]
         Convert.copyF32(s.pleHistory, 0, s.plePadded, 0, (long) hist * wide);
         groupedNorm(s.plePadded, hist, s.gate, 0, w.pleNormConv, rows);
-        Parallel.forLoop(
-                rows,
-                row -> {
-                    long out = (long) row * wide;
-                    for (int k = 0; k < kernel; k++) {
-                        long in = (long) (row + k * dilation) * wide;
-                        if (k == 0) {
-                            Convert.copyF32(s.plePadded, in, s.normed, out, wide);
-                            Ops.multiplyInPlace(s.normed, out, s.pleTaps, 0, wide);
-                        } else {
-                            Convert.copyF32(s.plePadded, in, s.pleTerm, out, wide);
-                            Ops.multiplyInPlace(s.pleTerm, out, s.pleTaps, (long) k * wide, wide);
-                            Ops.addInPlace(s.normed, out, s.pleTerm, out, wide);
+        MemorySegment paddedSeg = s.plePadded.memory().base(),
+                tapsSeg = s.pleTaps.memory().base(),
+                normedSeg = s.normed.memory().base();
+        long paddedBase = s.plePadded.byteOffset(),
+                tapsBase = s.pleTaps.byteOffset(),
+                normedBase = s.normed.byteOffset();
+        try {
+            Parallel.forLoop(
+                    rows,
+                    row -> {
+                        long out = (long) row * wide;
+                        long dst = normedBase + out * Float.BYTES;
+                        for (int k = 0; k < kernel; k++) {
+                            long in = paddedBase + (long) (row + k * dilation) * wide * Float.BYTES;
+                            long tap = tapsBase + (long) k * wide * Float.BYTES;
+                            for (int j = 0; j < wide; j++) {
+                                long off = (long) j * Float.BYTES;
+                                float prod =
+                                        Segments.readFloat(paddedSeg, in + off)
+                                                * Segments.readFloat(tapsSeg, tap + off);
+                                Segments.writeFloat(
+                                        normedSeg,
+                                        dst + off,
+                                        k == 0
+                                                ? prod
+                                                : Segments.readFloat(normedSeg, dst + off) + prod);
+                            }
                         }
-                    }
-                    Ops.siluInPlace(s.normed, out, wide);
-                });
+                        Ops.siluInPlace(s.normed, out, wide);
+                    });
+        } finally {
+            Reference.reachabilityFence(s.plePadded);
+            Reference.reachabilityFence(s.pleTaps);
+            Reference.reachabilityFence(s.normed);
+        }
         Convert.copyF32(s.plePadded, (long) rows * wide, s.pleHistory, 0, (long) hist * wide);
         if (s.probe != null) s.probe.accept("ple_conv_out", layer, s.normed, rows, wide);
         Parallel.forLoop(
@@ -638,17 +686,18 @@ public final class Qwen4Exp
             State s, Layer w, int layer, int start, int first, int rows, int kvMul, float scale) {
         Configuration c = configuration;
         int width = c.indexerKeyLength, heads = c.indexerHeadCount, pool = c.poolSize;
-        int qDim = c.queryDim(), kvDim = c.kvDim(), lanes = weights.ropeHalf;
+        int kvDim = c.kvDim(), lanes = weights.ropeHalf;
         int budget = c.indexerTopK / pool, stride = heads * width;
         float weight = 1f / (float) Math.sqrt(width);
         MatMul.gemm(w.indexQ, s.mixed, s.indexQ, rows);
-        Parallel.forLoop(
-                rows * heads,
-                i -> {
-                    long at = (long) i * width;
-                    Norms.rmsnorm(s.indexQ, at, s.indexQ, at, w.indexQNorm, width, c.rmsNormEps);
-                    RoPE.applyNeox(s.indexQ, at, i / heads, s.ropeCos, s.ropeSin, lanes);
-                });
+        if (rows * heads <= 8) {
+            for (int i = 0; i < rows * heads; i++)
+                normAndRopeIndexQ(s, w, i, i / heads, width, c.rmsNormEps, lanes);
+        } else {
+            Parallel.forLoop(
+                    rows * heads,
+                    i -> normAndRopeIndexQ(s, w, i, i / heads, width, c.rmsNormEps, lanes));
+        }
         if (s.probe != null) s.probe.accept("indexer_q", layer, s.indexQ, rows, stride);
         long keyBytes = (long) kvDim * Short.BYTES;
         MemorySegment keys = s.keyCache[layer].memory().base();
@@ -710,10 +759,11 @@ public final class Qwen4Exp
                         pickedValues,
                         pickedValuesAt + tailTo,
                         tail * keyBytes);
-                Convert.copyF32(s.q, (long) row * qDim, s.rowQ, 0, qDim);
                 FlashAttention.flashDecode(
-                        s.rowQ,
-                        s.rowOut,
+                        rows == 1 && row == 0 ? s.q : s.q.slice(0, row, row + 1),
+                        rows == 1 && row == 0
+                                ? s.attentionOut
+                                : s.attentionOut.slice(0, row, row + 1),
                         s.pickedKeys,
                         s.pickedValues,
                         null,
@@ -728,9 +778,15 @@ public final class Qwen4Exp
                         0,
                         null,
                         s.decodeScratch);
-                Convert.copyF32(s.rowOut, 0, s.attentionOut, (long) row * qDim, qDim);
             }
         }
+    }
+
+    private static void normAndRopeIndexQ(
+            State s, Layer w, int headIdx, int row, int width, float eps, int lanes) {
+        long at = (long) headIdx * width;
+        Norms.rmsnorm(s.indexQ, at, s.indexQ, at, w.indexQNorm, width, eps);
+        RoPE.applyNeox(s.indexQ, at, row, s.ropeCos, s.ropeSin, lanes);
     }
 
     /**
@@ -815,21 +871,16 @@ public final class Qwen4Exp
         MatMul.gemm(w.moeSharedGate, s.mixed, s.sharedGate, rows);
         MatMul.gemm(w.moeSharedUp, s.mixed, s.sharedUp, rows);
         Activations.siluMultiplyRows(s.sharedGate, s.sharedUp, rows, shared);
-        MatMul.gemm(w.moeSharedDown, s.sharedGate, s.sharedOut, rows);
-        MatMul.gemm(w.moeSharedInputGate, s.mixed, s.sharedScale, rows);
-        for (int row = 0; row < rows; row++)
-            s.sharedScales[row] =
-                    Activations.sigmoid(Views.getFloat(s.sharedScale, row, "sharedScale"));
-        Parallel.forLoop(
-                rows,
-                row ->
-                        Ops.saxpyInPlace(
-                                s.branch,
-                                (long) row * dim,
-                                s.sharedOut,
-                                (long) row * dim,
-                                dim,
-                                s.sharedScales[row]));
+        MatMul.gemm(w.moeSharedDown, s.sharedGate, s.moeDown, rows);
+        if (rows == 1) addSharedExpertRow(s, w, 0, dim);
+        else Parallel.forLoop(rows, row -> addSharedExpertRow(s, w, row, dim));
+    }
+
+    private static void addSharedExpertRow(State s, Layer w, int row, int dim) {
+        long off = (long) row * dim;
+        float sharedScale =
+                Activations.sigmoid(Ops.dot(w.moeSharedInputGate, 0, s.mixed, off, dim));
+        Ops.saxpyInPlace(s.branch, off, s.moeDown, off, dim, sharedScale);
     }
 
     /**
@@ -1007,8 +1058,8 @@ public final class Qwen4Exp
                                 + projected
                                 + " does not match model width "
                                 + configuration.embeddingLength);
-            Qwen4ExpVision tower =
-                    Qwen4ExpVision.loadModel(
+            Qwen35Vision tower =
+                    Qwen35Vision.loadModel(
                             mmprojPath, gguf, ModelLoader.loadTensors(channel, gguf, arena));
             return new Qwen4Exp(configuration, tokenizer, weights, tower, mtp);
         }
@@ -1020,6 +1071,8 @@ public final class Qwen4Exp
      * caches, which {@link #speculate} drafts with.
      */
     public Qwen4Exp withSpeculation(Path mtpPath, Arena arena) throws IOException {
+        Objects.requireNonNull(mtpPath, "mtpPath");
+        Objects.requireNonNull(arena, "arena");
         Configuration c = configuration;
         try (FileChannel channel = FileChannel.open(mtpPath, StandardOpenOption.READ)) {
             GGUF gguf = ModelLoader.readGguf(channel, mtpPath.toString());
@@ -1064,7 +1117,7 @@ public final class Qwen4Exp
                                 + c.poolSize);
             Map<String, MemoryView<MemorySegment>> t =
                     ModelLoader.loadTensors(channel, gguf, arena);
-            int dim = c.embeddingLength, wide = c.wide();
+            int dim = c.embeddingLength;
             String block = "blk." + c.numberOfLayers + ".";
             MemoryView<MemorySegment> embedding = ModelLoader.require(t, "token_embd.weight");
             requireShape(embedding, "token_embd.weight", c.vocabularySize, dim);
@@ -1079,22 +1132,7 @@ public final class Qwen4Exp
                             shaped(t, block + "nextn.eh_proj.weight", dim, 2L * dim),
                             shapedF32(t, block + "nextn.enorm.weight", dim),
                             streams(t, block + "nextn.hnorm.weight", c),
-                            new Mixer(
-                                    streams(t, block + "nextn.hc_head_norm.weight", c),
-                                    new Rows(
-                                            shaped(
-                                                    t,
-                                                    block + "nextn.hc_head_down.weight",
-                                                    c.hcLowRank,
-                                                    wide),
-                                            0,
-                                            c.hcLowRank),
-                                    null,
-                                    shaped(
-                                            t,
-                                            block + "nextn.hc_head_up.weight",
-                                            wide,
-                                            c.hcLowRank)));
+                            headMixer(t, c, block + "nextn.hc_head"));
             return new Qwen4Exp(c, tokenizer, weights, vision, loaded);
         }
     }
@@ -1319,7 +1357,7 @@ public final class Qwen4Exp
         final MemoryView<MemorySegment> packedQ, q, k, v, attentionGate, attentionOut;
         final MemoryView<MemorySegment> ropeCos, ropeSin, poolCos, poolSin;
         final MemoryView<MemorySegment> indexRaw, poolKey;
-        final MemoryView<MemorySegment> indexQ, indexScore, rowScore, rowQ, rowOut;
+        final MemoryView<MemorySegment> indexQ, indexScore, rowScore;
         final MemoryView<MemorySegment> pickedKeys, pickedValues;
         final float[] score;
         final int[] picked;
@@ -1327,20 +1365,22 @@ public final class Qwen4Exp
         final MemoryView<MemorySegment> ssmQkv, convOut, qGroup, kGroup, ssmQ, ssmK, ssmV;
         final MemoryView<MemorySegment> z, alpha, betaProjection, ssmGate, ssmBeta;
         final MemoryView<MemorySegment> ssmOutput, ssmTmp, ssmSk, ssmDelta;
-        final MemoryView<MemorySegment> pleEmbedding, plePadded, pleTerm, pleTaps, pleHistory;
+        final MemoryView<MemorySegment> pleEmbedding, plePadded, pleTaps, pleHistory;
         final FlashAttention.DecodeScratch decodeScratch =
                 new FlashAttention.DecodeScratch(memoryArena());
         final MemoryView<MemorySegment>[] keyCache, valueCache, indexCache;
         final MemoryView<MemorySegment>[] convState, recurrentState;
         final MemoryView<MemorySegment> moeRouter, moeGather, moeDown, moeHidden, moeHidden2;
-        final MemoryView<MemorySegment> sharedGate, sharedUp, sharedOut, sharedScale;
+        final MemoryView<MemorySegment> sharedGate, sharedUp;
         final int[] moeExpertCounts, moeRowTopE, rowToken, rowPosition, pleRows;
-        final float[] moeRowTopP, sharedScales, inject;
+        final float[] moeRowTopP, inject;
         final float[][] ropeAngles;
         final Moe.Routing moeRouting;
 
         /** The last {@code ngram - 1} tokens before the frontier, oldest first; -1 for none. */
         final int[] history;
+
+        final long[] pleCtx;
 
         /** The 3D position of every cell: a pooled key rotates to its first member's. */
         final int[] cellPosition;
@@ -1409,15 +1449,13 @@ public final class Qwen4Exp
                 indexQ = Views.allocateF32(a, b, (long) heads2 * c.indexerKeyLength);
                 indexScore = Views.allocateF32(a, (long) scoreRows * heads2, pools);
                 rowScore = Views.allocateF32(a, pools);
-                rowQ = Views.allocateF32(a, 1, qd);
-                rowOut = Views.allocateF32(a, 1, qd);
                 pickedKeys = Views.allocateF16(a, c.indexerTopK + c.poolSize, kvd);
                 pickedValues = Views.allocateF16(a, c.indexerTopK + c.poolSize, kvd);
                 score = new float[pools];
                 picked = new int[budget];
             } else {
                 scoreRows = 0;
-                indexQ = indexScore = rowScore = rowQ = rowOut = pickedKeys = pickedValues = null;
+                indexQ = indexScore = rowScore = pickedKeys = pickedValues = null;
                 score = null;
                 picked = null;
             }
@@ -1477,7 +1515,6 @@ public final class Qwen4Exp
                 pleRows = new int[b * heads2];
                 pleEmbedding = Views.allocateF32(a, b, (long) heads2 * c.pleHeadDim);
                 plePadded = Views.allocateF32(a, (long) hist + b, wide);
-                pleTerm = Views.allocateF32(a, b, wide);
                 pleHistory = Views.allocateF32(a, hist, wide);
                 // [channel][tap] in the file, one row of per-channel weights per tap here
                 pleTaps = Views.allocateF32(a, c.pleConvKernel, wide);
@@ -1485,10 +1522,12 @@ public final class Qwen4Exp
                 Convert.copyToF32(taps, 0, plePadded, 0, wide * c.pleConvKernel);
                 Ops.transposeCopy(plePadded, wide, c.pleConvKernel, pleTaps);
                 history = new int[c.pleNgramSize - 1];
+                pleCtx = new long[c.pleNgramSize];
             } else {
                 pleRows = null;
-                pleEmbedding = plePadded = pleTerm = pleHistory = pleTaps = null;
+                pleEmbedding = plePadded = pleHistory = pleTaps = null;
                 history = new int[0];
+                pleCtx = null;
             }
             int topK = c.expertUsedCount;
             moeRouter = Views.allocateF32(a, b, c.expertCount);
@@ -1498,12 +1537,9 @@ public final class Qwen4Exp
             moeHidden2 = Views.allocateF32(a, b, c.expertFeedForwardLength);
             sharedGate = Views.allocateF32(a, b, c.expertSharedFeedForwardLength);
             sharedUp = Views.allocateF32(a, b, c.expertSharedFeedForwardLength);
-            sharedOut = Views.allocateF32(a, b, dim);
-            sharedScale = Views.allocateF32(a, b, 1);
             moeExpertCounts = new int[c.expertCount];
             moeRowTopE = new int[b * topK];
             moeRowTopP = new float[b * topK];
-            sharedScales = new float[b];
             moeRouting = new Moe.Routing(moeRowTopE, moeRowTopP, moeExpertCounts, topK);
             clearHistory(); // the recurrent state starts at zero whatever the arena hands out
         }
@@ -1837,7 +1873,7 @@ public final class Qwen4Exp
     }
 
     static Weights loadWeights(Map<String, MemoryView<MemorySegment>> tensors, Configuration c) {
-        int dim = c.embeddingLength, wide = c.wide();
+        int dim = c.embeddingLength;
         MemoryView<MemorySegment> embedding = ModelLoader.require(tensors, "token_embd.weight");
         requireShape(embedding, "token_embd.weight", c.vocabularySize, dim);
         MemoryView<MemorySegment> output =
@@ -1876,15 +1912,7 @@ public final class Qwen4Exp
                             c.isRecurrent[i],
                             c.compressRatios[i] > 0,
                             i == c.pleLayer);
-        Mixer head =
-                new Mixer(
-                        streams(tensors, "output_hc_norm.weight", c),
-                        new Rows(
-                                shaped(tensors, "output_hc_down.weight", c.hcLowRank, wide),
-                                0,
-                                c.hcLowRank),
-                        null,
-                        shaped(tensors, "output_hc_up.weight", wide, c.hcLowRank));
+        Mixer head = headMixer(tensors, c, "output_hc");
         return new Weights(
                 embedding,
                 output,
@@ -1987,10 +2015,7 @@ public final class Qwen4Exp
                 shaped(t, p + "ffn_gate_shexp.weight", c.expertSharedFeedForwardLength, dim),
                 shaped(t, p + "ffn_up_shexp.weight", c.expertSharedFeedForwardLength, dim),
                 shaped(t, p + "ffn_down_shexp.weight", dim, c.expertSharedFeedForwardLength),
-                asRow(
-                        ModelLoader.requireF32(t, p + "ffn_gate_inp_shexp.weight"),
-                        p + "ffn_gate_inp_shexp.weight",
-                        dim));
+                vectorF32(t, p + "ffn_gate_inp_shexp.weight", dim));
     }
 
     /** {@code [kernel, hc_dim]}, or {@code [kernel, 1, hc_dim]} as newer converters write it. */
@@ -2010,6 +2035,16 @@ public final class Qwen4Exp
                             + "] but was "
                             + shape);
         return taps;
+    }
+
+    private static Mixer headMixer(
+            Map<String, MemoryView<MemorySegment>> t, Configuration c, String p) {
+        int wide = c.wide();
+        return new Mixer(
+                streams(t, p + "_norm.weight", c),
+                new Rows(shaped(t, p + "_down.weight", c.hcLowRank, wide), 0, c.hcLowRank),
+                null,
+                shaped(t, p + "_up.weight", wide, c.hcLowRank));
     }
 
     private static Mixer mixer(
@@ -2074,16 +2109,11 @@ public final class Qwen4Exp
         return out;
     }
 
-    /** A 1D gate vector as the one-row matrix a matmul reads, zero-copy. */
-    private static MemoryView<MemorySegment> asRow(
-            MemoryView<MemorySegment> v, String name, int width) {
+    private static MemoryView<MemorySegment> vectorF32(
+            Map<String, MemoryView<MemorySegment>> t, String name, int width) {
+        MemoryView<MemorySegment> v = ModelLoader.requireF32(t, name);
         if (v.shape().size() != width) throw bad(name + " expected " + width + " values");
-        MemoryView<MemorySegment> sv = Views.castToSegmentBacked(v, name);
-        long bytes = sv.dataType().byteSizeFor(sv.shape());
-        return Views.wrap(
-                sv.memory().base().asSlice(sv.byteOffset(), bytes),
-                sv.dataType(),
-                Shape.flat(1, width));
+        return v;
     }
 
     private static MemoryView<MemorySegment> shaped(

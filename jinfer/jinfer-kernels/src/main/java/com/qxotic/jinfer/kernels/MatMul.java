@@ -627,31 +627,42 @@ public final class MatMul {
         throw new UnsupportedOperationException("dot weight dtype " + weightType);
     }
 
+    @AlwaysInline("hot Vector API leaf: an escaping FloatVector is materialized per call")
+    private static FloatVector bf16At(MemorySegment w, long wByte, int i) {
+        return ShortVector.fromMemorySegment(
+                        S_SPECIES_HALF, w, wByte + (long) i * Short.BYTES, ByteOrder.LITTLE_ENDIAN)
+                .castShape(I_SPECIES, 0)
+                .lanewise(VectorOperators.LSHL, 16)
+                .reinterpretAsFloats();
+    }
+
+    @AlwaysInline("hot Vector API leaf: an escaping FloatVector is materialized per call")
+    private static FloatVector floatAt(MemorySegment x, long xByte, int i) {
+        return FloatVector.fromMemorySegment(
+                F_SPECIES, x, xByte + (long) i * Float.BYTES, ByteOrder.LITTLE_ENDIAN);
+    }
+
     private static float dotBF16(MemorySegment w, long wByte, MemorySegment x, long xByte, int k) {
         if (!USE_VECTOR_API) return scalarDotBF16(w, wByte, x, xByte, k);
-        FloatVector sum = FloatVector.zero(F_SPECIES);
+        int step = F_SPECIES.length();
+        int step4 = step * 4;
         int bound = F_SPECIES.loopBound(k);
-        for (int i = 0; i < bound; i += F_SPECIES.length()) {
-            FloatVector weights =
-                    ShortVector.fromMemorySegment(
-                                    S_SPECIES_HALF,
-                                    w,
-                                    wByte + (long) i * Short.BYTES,
-                                    ByteOrder.LITTLE_ENDIAN)
-                            .castShape(I_SPECIES, 0)
-                            .lanewise(VectorOperators.LSHL, 16)
-                            .reinterpretAsFloats();
-            sum =
-                    weights.fma(
-                            FloatVector.fromMemorySegment(
-                                    F_SPECIES,
-                                    x,
-                                    xByte + (long) i * Float.BYTES,
-                                    ByteOrder.LITTLE_ENDIAN),
-                            sum);
+        int bound4 = (k / step4) * step4;
+        FloatVector s0 = FloatVector.zero(F_SPECIES);
+        FloatVector s1 = FloatVector.zero(F_SPECIES);
+        FloatVector s2 = FloatVector.zero(F_SPECIES);
+        FloatVector s3 = FloatVector.zero(F_SPECIES);
+        int i = 0;
+        for (; i < bound4; i += step4) {
+            s0 = bf16At(w, wByte, i).fma(floatAt(x, xByte, i), s0);
+            s1 = bf16At(w, wByte, i + step).fma(floatAt(x, xByte, i + step), s1);
+            s2 = bf16At(w, wByte, i + step * 2).fma(floatAt(x, xByte, i + step * 2), s2);
+            s3 = bf16At(w, wByte, i + step * 3).fma(floatAt(x, xByte, i + step * 3), s3);
         }
+        FloatVector sum = s0.add(s1).add(s2.add(s3));
+        for (; i < bound; i += step) sum = bf16At(w, wByte, i).fma(floatAt(x, xByte, i), sum);
         float result = sum.reduceLanes(VectorOperators.ADD);
-        for (int i = bound; i < k; i++)
+        for (; i < k; i++)
             result +=
                     BFloat16.toFloat(readShort(w, wByte + (long) i * Short.BYTES))
                             * readFloat(x, xByte + (long) i * Float.BYTES);
