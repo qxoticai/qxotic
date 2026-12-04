@@ -40,6 +40,18 @@ class JinjaChatTemplateTest {
         assertEquals("say <\u200b|im_start|> twice <\u200b|im_start|>", scrubbed);
     }
 
+    /** MiniCPM5 has a {@code /think} special: scrubbing it would break every echoed close. */
+    @Test
+    void scrubKeepsThinkMarkersAndTheSpecialsInsideThem() {
+        List<String> names =
+                JinjaChatTemplate.scrubNames(
+                        List.of("<|im_start|>", "<think>", "</think>", "/think", "/no_think"));
+        assertEquals(List.of("<|im_start|>", "/no_think"), names);
+        assertEquals(
+                "<think>r</think>a <\u200b|im_start|>",
+                JinjaChatTemplate.scrub("<think>r</think>a <|im_start|>", names));
+    }
+
     @Test
     void scrubValueKeepsCleanGraphsIdentical() {
         Map<String, Object> clean = Map.of("role", "user", "content", "hello");

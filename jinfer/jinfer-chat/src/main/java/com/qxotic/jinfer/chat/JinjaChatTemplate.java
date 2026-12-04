@@ -7,6 +7,7 @@ import com.qxotic.toknroll.IntSequence;
 import com.qxotic.toknroll.Specials;
 import com.qxotic.toknroll.Tokenizer;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,15 +41,21 @@ final class JinjaChatTemplate {
         this.declaresThinking = source.contains("enable_thinking");
         this.foldsCalls = !source.contains("tool_calls") && source.contains("<tool_call>");
         this.specials = SpecialTokens.encoder(tokenizer);
-        // Think markers are exempt from the scrub: templates legitimately PROCESS them as text in
-        // echoed history (content.split("</think>")), and a content-minted think id toggles
-        // reasoning display, not roles - the injection vectors that matter are the turn/role
-        // scaffold.
-        this.specialNames =
-                specials.tokens().keySet().stream()
-                        .filter(n -> !n.equals("<think>") && !n.equals("</think>"))
-                        .sorted((a, b) -> b.length() - a.length())
-                        .toList();
+        this.specialNames = scrubNames(specials.tokens().keySet());
+    }
+
+    /**
+     * The special spellings the scrub breaks, longest first. Think markers are exempt: templates
+     * legitimately PROCESS them as text in echoed history (content.split("</think>")), and a
+     * content-minted think id toggles reasoning display, not roles - the injection vectors that
+     * matter are the turn/role scaffold. So is any special INSIDE a marker (MiniCPM5's {@code
+     * /think} soft switch), or scrubbing it would break the marker it sits in.
+     */
+    static List<String> scrubNames(Collection<String> specials) {
+        return specials.stream()
+                .filter(n -> !Thinking.OPEN.contains(n) && !Thinking.CLOSE.contains(n))
+                .sorted((a, b) -> b.length() - a.length())
+                .toList();
     }
 
     /**

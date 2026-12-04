@@ -1,6 +1,7 @@
 package com.qxotic.jinfer.chat;
 
 import com.qxotic.format.json.Json;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -8,8 +9,8 @@ import java.util.Map;
 
 /**
  * Parses the payload inside a claimed tool-call span into structured {@link Content.ToolCall}s:
- * JSON envelopes, Qwen/Nemotron's XML function form, and Ling/Bailing's tagged argument form. (The
- * pythonic call list is LFM2's own; see its codec.)
+ * JSON envelopes, Qwen/Nemotron's XML function form, Ling/Bailing's tagged argument form, and
+ * LFM2's pythonic call list.
  *
  * <p>Only the payload text is parsed here; the span boundaries are the reply language's job and are
  * decided on token ids, so this never has to guard against content faking a marker. A payload that
@@ -389,5 +390,314 @@ public final class ToolCallSyntax {
             return Map.of("value", s);
         }
         return Map.of();
+    }
+
+    /**
+     * LFM2's pythonic call list, {@code [name(key=value, ...), ...]} with Python literal values;
+     * empty when the text is not one.
+     */
+    public static List<Content.ToolCall> parsePythonCalls(String text) {
+        try {
+            return new Python(text).parse();
+        } catch (RuntimeException notPython) {
+            return List.of();
+        }
+    }
+
+    /**
+     * {@code reply} with each call's string arguments typed against the offered tools, as
+     * llama.cpp's schema-driven parsers type them: a value whose declared type is not {@code
+     * string} becomes the JSON or Python literal it spells ({@code 3}, {@code True}, {@code
+     * [{'name': 'Ada'}]}). XML wires (MiniCPM5's {@code <param>}) carry every value as text, and
+     * the model writes structure in the Python repr its training template printed. A declared
+     * string, an undeclared argument, or text that parses as neither stays exactly as written.
+     */
+    static Message typedArguments(Message reply, List<Tool> tools) {
+        if (tools.isEmpty()
+                || reply.content().stream().noneMatch(Content.ToolCall.class::isInstance))
+            return reply;
+        List<Content> content = new ArrayList<>(reply.content().size());
+        for (Content part : reply.content()) {
+            if (!(part instanceof Content.ToolCall call)) {
+                content.add(part);
+                continue;
+            }
+            Map<?, ?> declared = declaredProperties(tools, call.name());
+            Map<String, Object> arguments = new LinkedHashMap<>(call.arguments());
+            arguments.replaceAll(
+                    (key, value) ->
+                            value instanceof String text && !declaresString(declared.get(key))
+                                    ? literal(text)
+                                    : value);
+            content.add(new Content.ToolCall(call.id(), call.name(), arguments));
+        }
+        return new Message(reply.role(), content, reply.verbatim());
+    }
+
+    /** The {@code properties} of {@code name}'s parameter schema, or empty when undeclared. */
+    private static Map<?, ?> declaredProperties(List<Tool> tools, String name) {
+        for (Tool tool : tools) {
+            if (!tool.name().equals(name)) continue;
+            Map<String, Object> function = functionObject(tool);
+            if (function.get("parameters") instanceof Map<?, ?> parameters
+                    && parameters.get("properties") instanceof Map<?, ?> properties)
+                return properties;
+        }
+        return Map.of();
+    }
+
+    /**
+     * Whether the schema admits a string: no declared type, {@code "string"}, or a union with it.
+     */
+    private static boolean declaresString(Object schema) {
+        if (!(schema instanceof Map<?, ?> map)) return true;
+        Object type = map.get("type");
+        if (type instanceof String name) return name.equals("string");
+        if (type instanceof List<?> names) return names.contains("string");
+        return true;
+    }
+
+    /** {@code text} as the JSON, else Python, literal it spells; the text itself when neither. */
+    private static Object literal(String text) {
+        String value = text.strip();
+        try {
+            return JsonCodec.parse(value);
+        } catch (RuntimeException notJson) {
+            try {
+                return new Python(value).parseLiteral();
+            } catch (RuntimeException notPython) {
+                return text;
+            }
+        }
+    }
+
+    private static final class Python {
+        private final String text;
+        private int at;
+
+        Python(String text) {
+            this.text = text;
+        }
+
+        List<Content.ToolCall> parse() {
+            List<Content.ToolCall> calls = calls();
+            whitespace();
+            if (at != text.length()) throw error("end of input");
+            return calls;
+        }
+
+        Object parseLiteral() {
+            Object value = literal();
+            whitespace();
+            if (at != text.length()) throw error("end of input");
+            return value;
+        }
+
+        private List<Content.ToolCall> calls() {
+            List<Content.ToolCall> out = new ArrayList<>();
+            whitespace();
+            if (peek() != '[') {
+                out.add(call());
+                return out;
+            }
+            at++;
+            whitespace();
+            if (peek() == ']') {
+                at++;
+                return out;
+            }
+            while (true) {
+                out.add(call());
+                whitespace();
+                char next = next();
+                if (next == ']') return out;
+                if (next != ',') throw error("',' or ']'");
+            }
+        }
+
+        private Content.ToolCall call() {
+            String name = identifier();
+            whitespace();
+            if (next() != '(') throw error("'('");
+            Map<String, Object> arguments = new LinkedHashMap<>();
+            whitespace();
+            if (peek() == ')') {
+                at++;
+                return new Content.ToolCall("", name, arguments);
+            }
+            while (true) {
+                whitespace();
+                String key = identifier();
+                whitespace();
+                if (peek() == '=') {
+                    at++;
+                    if (arguments.containsKey(key)) throw error("unique argument name");
+                    arguments.put(key, literal());
+                } else {
+                    throw error("keyword argument");
+                }
+                whitespace();
+                char next = next();
+                if (next == ')') return new Content.ToolCall("", name, arguments);
+                if (next != ',') throw error("',' or ')'");
+            }
+        }
+
+        private Object literal() {
+            whitespace();
+            char next = peek();
+            if (next == '\'' || next == '"') return string();
+            if (next == '[') return sequence('[', ']');
+            if (next == '(') return sequence('(', ')');
+            if (next == '{') return dictionary();
+            if (next == '+' || next == '-' || next == '.' || Character.isDigit(next))
+                return number();
+            return switch (identifier()) {
+                case "True", "true" -> Boolean.TRUE;
+                case "False", "false" -> Boolean.FALSE;
+                case "None", "null" -> null;
+                default -> throw error("literal");
+            };
+        }
+
+        private String string() {
+            char quote = next();
+            StringBuilder out = new StringBuilder();
+            while (at < text.length()) {
+                char next = text.charAt(at++);
+                if (next == quote) {
+                    if (closesString()) return out.toString();
+                    out.append(next);
+                } else if (next == '\\' && at < text.length()) {
+                    char escaped = text.charAt(at++);
+                    int digits = escaped == 'u' ? 4 : escaped == 'x' ? 2 : 0;
+                    if (digits > 0 && at + digits <= text.length()) {
+                        out.append((char) Integer.parseInt(text.substring(at, at + digits), 16));
+                        at += digits;
+                        continue;
+                    }
+                    out.append(
+                            switch (escaped) {
+                                case 'n' -> '\n';
+                                case 'r' -> '\r';
+                                case 't' -> '\t';
+                                case '0' -> '\0';
+                                default -> escaped;
+                            });
+                } else {
+                    out.append(next);
+                }
+            }
+            throw error("closing quote");
+        }
+
+        private boolean closesString() {
+            int next = at;
+            while (next < text.length() && Character.isWhitespace(text.charAt(next))) next++;
+            return next == text.length() || ",)]}:".indexOf(text.charAt(next)) >= 0;
+        }
+
+        private Number number() {
+            int from = at;
+            if (peek() == '+' || peek() == '-') at++;
+            boolean decimal = false;
+            while (at < text.length()) {
+                char next = text.charAt(at);
+                if (Character.isDigit(next)) {
+                    at++;
+                } else if (next == '.' || next == 'e' || next == 'E') {
+                    decimal = true;
+                    at++;
+                } else if ((next == '+' || next == '-')
+                        && at > from
+                        && (text.charAt(at - 1) == 'e' || text.charAt(at - 1) == 'E')) {
+                    at++;
+                } else {
+                    break;
+                }
+            }
+            String value = text.substring(from, at);
+            if (decimal) return Double.parseDouble(value);
+            // Python ints are unbounded: beyond long range, a BigInteger as JsonCodec yields
+            BigInteger integer = new BigInteger(value);
+            return integer.bitLength() < Long.SIZE ? (Number) integer.longValue() : integer;
+        }
+
+        private List<Object> sequence(char open, char close) {
+            if (next() != open) throw error("'" + open + "'");
+            List<Object> out = new ArrayList<>();
+            whitespace();
+            if (peek() == close) {
+                at++;
+                return out;
+            }
+            while (true) {
+                out.add(literal());
+                whitespace();
+                char next = next();
+                if (next == close) return out;
+                if (next != ',') throw error("',' or '" + close + "'");
+                whitespace();
+                if (peek() == close) {
+                    at++;
+                    return out;
+                }
+            }
+        }
+
+        private Map<String, Object> dictionary() {
+            if (next() != '{') throw error("'{'");
+            Map<String, Object> out = new LinkedHashMap<>();
+            whitespace();
+            if (peek() == '}') {
+                at++;
+                return out;
+            }
+            while (true) {
+                Object key = literal();
+                whitespace();
+                if (next() != ':') throw error("':'");
+                out.put(String.valueOf(key), literal());
+                whitespace();
+                char next = next();
+                if (next == '}') return out;
+                if (next != ',') throw error("',' or '}'");
+                whitespace();
+                if (peek() == '}') {
+                    at++;
+                    return out;
+                }
+            }
+        }
+
+        private String identifier() {
+            whitespace();
+            int from = at;
+            while (at < text.length()) {
+                char next = text.charAt(at);
+                if (!Character.isLetterOrDigit(next) && next != '_' && next != '.') break;
+                at++;
+            }
+            if (from == at) throw error("identifier");
+            return text.substring(from, at);
+        }
+
+        private void whitespace() {
+            while (at < text.length() && Character.isWhitespace(text.charAt(at))) at++;
+        }
+
+        private char peek() {
+            return at < text.length() ? text.charAt(at) : '\0';
+        }
+
+        private char next() {
+            if (at == text.length()) throw error("more input");
+            return text.charAt(at++);
+        }
+
+        private IllegalArgumentException error(String expected) {
+            return new IllegalArgumentException(
+                    "expected " + expected + " at offset " + at + " in: " + text);
+        }
     }
 }

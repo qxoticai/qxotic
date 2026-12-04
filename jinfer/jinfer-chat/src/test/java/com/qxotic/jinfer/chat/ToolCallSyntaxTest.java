@@ -220,4 +220,65 @@ final class ToolCallSyntaxTest {
                         "get_weather<arg_key>city</arg_key><arg_key>days</arg_key>"
                                 + "<arg_value>3</arg_value>"));
     }
+
+    /** MiniCPM5's XML wire is all text; the offered schema decides what becomes a value. */
+    @Test
+    void typedArgumentsFollowTheDeclaredSchema() {
+        Map<String, Object> properties =
+                Map.of(
+                        "count", Map.of("type", "integer"),
+                        "vip", Map.of("type", "boolean"),
+                        "attendees", Map.of("type", "array"),
+                        "options", Map.of("type", List.of("object", "null")),
+                        "zip", Map.of("type", "string"),
+                        "maybe", Map.of("type", List.of("string", "integer")),
+                        "broken", Map.of("type", "integer"));
+        Tool tool =
+                new Tool(
+                        "seat",
+                        Map.of(
+                                "type",
+                                "function",
+                                "function",
+                                Map.of(
+                                        "name",
+                                        "seat",
+                                        "parameters",
+                                        Map.of("type", "object", "properties", properties))));
+        Map<String, Object> raw = new java.util.LinkedHashMap<>();
+        raw.put("count", " 3 ");
+        raw.put("vip", "True");
+        raw.put("attendees", "[{'name': 'Ada', 'age': 36}, {\"name\": \"Gr\\u00e1ce\"}]");
+        raw.put("options", "{'window': True, 'row': None}");
+        raw.put("zip", "02134");
+        raw.put("maybe", "7");
+        raw.put("broken", "three");
+        raw.put("undeclared", "4");
+        Message reply =
+                new Message(
+                        Role.ASSISTANT,
+                        List.of(new Content.Text("ok"), new Content.ToolCall("c", "seat", raw)));
+
+        Map<String, Object> typed =
+                ((Content.ToolCall)
+                                ToolCallSyntax.typedArguments(reply, List.of(tool))
+                                        .content()
+                                        .get(1))
+                        .arguments();
+
+        assertEquals(3L, typed.get("count"));
+        assertEquals(true, typed.get("vip"));
+        assertEquals(
+                List.of(Map.of("name", "Ada", "age", 36L), Map.of("name", "Gr\u00e1ce")),
+                typed.get("attendees"));
+        Map<String, Object> options = new java.util.LinkedHashMap<>();
+        options.put("window", true);
+        options.put("row", null);
+        assertEquals(options, typed.get("options"));
+        assertEquals("02134", typed.get("zip"), "a declared string stays text");
+        assertEquals("7", typed.get("maybe"), "a union with string stays text");
+        assertEquals("three", typed.get("broken"), "unparseable text is kept");
+        assertEquals("4", typed.get("undeclared"));
+        assertEquals(reply, ToolCallSyntax.typedArguments(reply, List.of()));
+    }
 }

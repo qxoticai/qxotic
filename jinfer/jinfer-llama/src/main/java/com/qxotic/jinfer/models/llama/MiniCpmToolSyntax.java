@@ -8,11 +8,17 @@ import java.util.Map;
 /**
  * MiniCPM5's XML function-call payload: the span between the trusted {@code <function} and {@code
  * </function>} ids carries {@code name="NAME"><param name="K">V</param>...}, values optionally
- * CDATA-wrapped ({@code <![CDATA[...]]>}) when they contain {@code <}, {@code &} or newlines.
- * Argument values stay STRINGS (the wire is untyped; consumers coerce against the schema), so an
- * echo re-renders to the exact bytes the model emitted.
+ * CDATA-wrapped ({@code <![CDATA[...]]>}) when they contain {@code <}, {@code &} or newlines. The
+ * template never escapes {@code ]]>} inside a value and always writes {@code ]]></param>} at its
+ * end, so a CDATA value runs to the first {@code ]]></param>}, holding {@code ]]>} or {@code
+ * </param>} alone; without that terminator, to the first {@code ]]>}. Values stay the text the
+ * model wrote; the engine types them against the offered tools' schemas.
  */
 final class MiniCpmToolSyntax {
+
+    private static final String CDATA_OPEN = "<![CDATA[",
+            CDATA_CLOSE = "]]>",
+            PARAM_CLOSE = "</param>";
 
     private MiniCpmToolSyntax() {}
 
@@ -32,14 +38,20 @@ final class MiniCpmToolSyntax {
             int kEnd = block.indexOf('"', kAt + 6);
             if (kEnd < 0) break;
             String key = block.substring(kAt + 6, kEnd);
-            int vAt = block.indexOf('>', kEnd);
-            if (vAt < 0) break;
-            int close = block.indexOf("</param>", vAt);
-            if (close < 0) break;
-            String value = block.substring(vAt + 1, close);
-            if (value.startsWith("<![CDATA[") && value.endsWith("]]>")) {
-                value = value.substring("<![CDATA[".length(), value.length() - "]]>".length());
+            int vAt = block.indexOf('>', kEnd) + 1;
+            if (vAt == 0) break;
+            int end = vAt;
+            if (block.startsWith(CDATA_OPEN, vAt)) {
+                end = block.indexOf(CDATA_CLOSE + PARAM_CLOSE, vAt);
+                if (end < 0) end = block.indexOf(CDATA_CLOSE, vAt);
+                if (end < 0) break;
             }
+            int close = block.indexOf(PARAM_CLOSE, end);
+            if (close < 0) break;
+            String value =
+                    end == vAt
+                            ? block.substring(vAt, close)
+                            : block.substring(vAt + CDATA_OPEN.length(), end);
             if (!key.isEmpty()) args.put(key, value);
             p = block.indexOf("<param", close);
         }

@@ -120,6 +120,10 @@ public final class Models {
                             "com.qxotic:jinfer-laguna",
                             List.of("laguna")),
                     new Port(
+                            "com.qxotic.jinfer.models.minicpm5moe.MiniCpm5MoeProvider",
+                            "com.qxotic:jinfer-minicpm5moe",
+                            List.of("minicpm5_moe")),
+                    new Port(
                             "com.qxotic.jinfer.models.mellum.MellumProvider",
                             "com.qxotic:jinfer-mellum",
                             List.of("mellum")),

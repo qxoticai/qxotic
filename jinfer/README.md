@@ -43,6 +43,7 @@ AI on the JVM, just a Maven dependency away.
 | [Hugging Face SmolLM3](https://huggingface.co/blog/smollm3) | chat | `jinfer-llama` |
 | [inclusionAI Ling 3](https://github.com/inclusionAI/Ling) | chat | `jinfer-bailingmoe3` |
 | [OpenBMB MiniCPM5](https://github.com/OpenBMB/MiniCPM) | chat | `jinfer-llama` |
+| [OpenBMB MiniCPM5 MoE](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) | chat | `jinfer-minicpm5moe` |
 | [Alibaba Qwen 3](https://qwen.ai/blog?id=qwen3) | embeddings, reranking | `jinfer-qwen3` |
 | [Alibaba Qwen 3.5+](https://qwen.ai/blog?id=qwen3.5) | chat, vision, MTP | `jinfer-qwen35` |
 | [Alibaba Qwen 4](https://huggingface.co/Qwen/Qwen4-35B-A3B) | chat, vision, MTP | `jinfer-qwen4exp` |

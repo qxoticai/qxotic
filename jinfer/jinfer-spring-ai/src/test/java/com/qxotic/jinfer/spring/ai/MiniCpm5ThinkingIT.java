@@ -12,6 +12,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -24,20 +25,24 @@ import org.springframework.ai.chat.prompt.Prompt;
  * Run: {@code mvn test -Dsurefire.excludedGroups= -Dgroups=integration -pl jinfer-spring-ai}
  */
 @Tag("integration")
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class MiniCpm5ThinkingIT {
 
-    static Path MODEL; // resolved in @BeforeAll: a missing model then skips
+    /** The GGUF ref this class runs against; the MoE subclass shares the codec. */
+    String modelRef() {
+        return "hf.co/openbmb/MiniCPM5-1B-GGUF/MiniCPM5-1B-Q8_0.gguf";
+    }
 
-    static JinferChatModel model;
+    JinferChatModel model;
 
     @BeforeAll
-    static void load() {
-        MODEL = TestModels.require("hf.co/openbmb/MiniCPM5-1B-GGUF/MiniCPM5-1B-Q8_0.gguf");
-        model = JinferChatModel.builder().modelPath(MODEL).contextCapacity(4096).build();
+    void load() {
+        Path path = TestModels.require(modelRef()); // a missing model skips
+        model = JinferChatModel.builder().modelPath(path).contextCapacity(4096).build();
     }
 
     @AfterAll
-    static void unload() {
+    void unload() {
         if (model != null) model.close();
     }
 

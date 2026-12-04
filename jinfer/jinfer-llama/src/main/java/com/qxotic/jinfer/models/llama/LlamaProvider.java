@@ -57,28 +57,33 @@ public final class LlamaProvider implements ModelProvider {
                                             ? Optional.of(new Llama32ChatTemplate(tok))
                                             : Optional.empty();
                 };
+        // MiniCPM5's EOS (</s>) is not its end of turn: the family orders its own stops
+        Set<Integer> stops =
+                template.orElse(null) instanceof MiniCpm5ChatTemplate
+                        ? MiniCpm5ChatTemplate.stops(tok)
+                        : SpecialTokens.stops(
+                                tok,
+                                eos,
+                                "<|eot_id|>",
+                                // Llama 3.1+ ends a TOOL-CALL turn with <|eom_id|> instead of
+                                // <|eot_id|> - without it the turn never ends and the repeated
+                                // call keeps the reply from parsing at all. Absent names are
+                                // skipped, so pre-3.1 checkpoints are unaffected.
+                                "<|eom_id|>",
+                                "<|im_end|>",
+                                "<|endoftext|>",
+                                "<|end_of_text|>",
+                                // a reply that OPENS A TURN has ended, whatever it forgot to
+                                // close with (SmolLM3 observed writing the user's next question
+                                // itself). Listed LAST: the first stop is the grammar's dead-end
+                                // token, and that must stay the end of turn.
+                                "<|im_start|>",
+                                "<|start_header_id|>");
         return new LoadedModel<>(
                 model,
                 tok,
                 source,
-                SpecialTokens.stops(
-                        tok,
-                        eos,
-                        "<|eot_id|>",
-                        // Llama 3.1+ ends a TOOL-CALL turn with <|eom_id|> instead of <|eot_id|> -
-                        // without it the turn never ends and the repeated call keeps the reply
-                        // from parsing at all. Absent names are skipped, so pre-3.1 checkpoints
-                        // are unaffected.
-                        "<|eom_id|>",
-                        "<|im_end|>",
-                        "<|endoftext|>",
-                        "<|end_of_text|>",
-                        // a reply that OPENS A TURN has ended, whatever it forgot to close with
-                        // (SmolLM3 observed writing the user's next question itself). Listed
-                        // LAST: the first stop is the grammar's dead-end token, and that must
-                        // stay the real EOS.
-                        "<|im_start|>",
-                        "<|start_header_id|>"),
+                stops,
                 Models.modelSeed(fileChannel),
                 template,
                 LoadedModel.SamplingDefaults.NONE);
