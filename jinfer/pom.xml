@@ -30,6 +30,7 @@
     <module>jinfer-lfm3</module>
     <module>jinfer-qwen3</module>
     <module>jinfer-qwen35</module>
+    <module>jinfer-qwen4exp</module>
     <module>jinfer-bailingmoe3</module>
     <module>jinfer-laguna</module>
     <module>jinfer-inkling2</module>
@@ -161,6 +162,11 @@
       <dependency>
         <groupId>com.qxotic</groupId>
         <artifactId>jinfer-qwen35</artifactId>
+        <version>${jinfer.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.qxotic</groupId>
+        <artifactId>jinfer-qwen4exp</artifactId>
         <version>${jinfer.version}</version>
       </dependency>
       <dependency>

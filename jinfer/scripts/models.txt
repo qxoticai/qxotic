@@ -70,3 +70,8 @@ hf.co mudler parakeet-cpp-gguf tdt-0.6b-v3-f16.gguf
 hf.co mudler parakeet-cpp-gguf tdt-0.6b-v3-q4_k.gguf
 hf.co mudler parakeet-cpp-gguf tdt-1.1b-q8_0.gguf
 hf.co mudler parakeet-cpp-gguf tdt-1.1b-f16.gguf
+hf.co ggml-org Qwen4-35B-A3B-GGUF-old Qwen4-35B-A3B-Q4_K_M.gguf
+hf.co ggml-org Qwen4-35B-A3B-GGUF-old mmproj-Qwen4-35B-A3B-BF16.gguf
+hf.co ggml-org Qwen4-35B-A3B-GGUF-old mtp-Qwen4-35B-A3B-Q4_K_M.gguf
+hf.co ggml-org Qwen4-35B-A3B-GGUF-old mtp-Qwen4-35B-A3B-Q8_0.gguf
+hf.co ggml-org Qwen4-35B-A3B-GGUF-old Qwen4-35B-A3B-Q8_0.gguf

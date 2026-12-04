@@ -22,6 +22,7 @@ final class GGUFTokenizerModelFactory {
     static final Set<String> IGNORE_MERGES =
             Set.of(
                     "minicpm5",
+                    "qwen4",
                     "llama3",
                     "llama-v3",
                     "llama-bpe",

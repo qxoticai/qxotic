@@ -43,14 +43,14 @@ class GGUFIgnoreMergesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"llama-bpe", "llama3", "lfm2", "tekken", "pixtral", "glm4"})
+    @ValueSource(strings = {"llama-bpe", "llama3", "lfm2", "tekken", "pixtral", "glm4", "qwen4"})
     void aWholeWordTokenWinsWhereLlamaCppIgnoresMerges(String pre) {
         assertArrayEquals(new int[] {ABC}, ids(pre, "abc"));
         assertArrayEquals(new int[] {AB}, ids(pre, "ab"));
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"smaug-bpe", "qwen2", "gpt-4o", "gpt2"})
+    @ValueSource(strings = {"smaug-bpe", "qwen2", "gpt-4o", "gpt2", "qwen35"})
     void theMergesDecideElsewhere(String pre) {
         assertArrayEquals(new int[] {AB, 'c'}, ids(pre, "abc"));
     }

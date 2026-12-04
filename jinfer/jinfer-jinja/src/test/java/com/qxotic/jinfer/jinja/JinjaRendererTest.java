@@ -732,6 +732,16 @@ public final class JinjaRendererTest {
                 "{% for p in people | rejectattr('role', 'equalto', 'admin') %}{{ p.name }};{%"
                         + " endfor %}",
                 people, "Bob;");
+        // sort: stable, by item or by one attribute, optionally reversed
+        eq("{{ ['b', 'a', 'c'] | sort | join(',') }}", ctx, "a,b,c");
+        eq("{{ [3, 1, 2] | sort(reverse=true) | join(',') }}", ctx, "3,2,1");
+        eq(
+                "{% for p in people | sort(attribute='role') %}{{ p.name }};{% endfor %}",
+                people, "Ada;Cy;Bob;");
+        eq(
+                "{% for p in people | sort(attribute='name', reverse=true) %}{{ p.name }};{%"
+                        + " endfor %}",
+                people, "Cy;Bob;Ada;");
     }
 
     // ── object / dict access & methods ───────────────────────────

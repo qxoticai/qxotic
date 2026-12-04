@@ -5,6 +5,7 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.format.TextStyle;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -335,6 +336,7 @@ public final class JinjaRenderer {
                     switch (name) {
                         case "tojson" -> JSON_KWARGS.contains(k);
                         case "default" -> k.equals("boolean");
+                        case "sort" -> k.equals("attribute") || k.equals("reverse");
                         default -> false;
                     };
             if (!known) throw unsupported("filter '" + name + "' keyword argument '" + k + "'");
@@ -377,6 +379,7 @@ public final class JinjaRenderer {
             case "selectattr" -> filterAttr(val, args, true);
             case "rejectattr" -> filterAttr(val, args, false);
             case "items" -> items(val);
+            case "sort" -> sort(val, kwargs);
             case "safe" -> val; // autoescape marker: identity in this text-only engine
             case "min" -> extremum(val, true);
             case "max" -> extremum(val, false);
@@ -467,6 +470,24 @@ public final class JinjaRenderer {
      * Forms: {@code seq|selectattr('attr')} (truthy) and {@code seq|selectattr('attr', test, arg)}
      * (e.g. {@code 'equalto'}). Non-arrays pass through unchanged.
      */
+    /**
+     * Jinja's {@code sort(reverse=, attribute=)}: a new list, stably ordered by the items or by one
+     * attribute of each, strings lexicographically and everything else numerically.
+     */
+    static Val sort(Val seq, Map<String, Val> kwargs) {
+        if (!(seq instanceof Val.Arr a)) throw unsupported("filter 'sort' of " + seq.asStr());
+        Val attribute = kwargs.getOrDefault("attribute", Val.NONE);
+        String attr = attribute instanceof Val.None ? null : expectStr(attribute);
+        Comparator<Val> order =
+                (l, r) ->
+                        Executor.compare(
+                                attr != null && l instanceof Val.Obj o ? o.get(attr) : l,
+                                attr != null && r instanceof Val.Obj o ? o.get(attr) : r);
+        var out = new ArrayList<>(a.v());
+        out.sort(kwargs.getOrDefault("reverse", Val.NONE).truthy() ? order.reversed() : order);
+        return new Val.Arr(out);
+    }
+
     static Val filterAttr(Val seq, List<Val> args, boolean keep) {
         if (!(seq instanceof Val.Arr a)) return seq;
         String attr = expectStr(requireArg(args, 0));

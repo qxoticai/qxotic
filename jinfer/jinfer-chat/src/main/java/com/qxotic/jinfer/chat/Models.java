@@ -104,6 +104,10 @@ public final class Models {
                             "com.qxotic:jinfer-qwen35",
                             List.of("qwen35")),
                     new Port(
+                            "com.qxotic.jinfer.models.qwen4exp.Qwen4ExpProvider",
+                            "com.qxotic:jinfer-qwen4exp",
+                            List.of("qwen4exp")),
+                    new Port(
                             "com.qxotic.jinfer.models.bailingmoe3.BailingMoe3Provider",
                             "com.qxotic:jinfer-bailingmoe3",
                             List.of("bailingmoe3")),

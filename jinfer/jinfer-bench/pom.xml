@@ -68,6 +68,10 @@
     </dependency>
     <dependency>
       <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-qwen4exp</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
       <artifactId>jam-native</artifactId>
       <scope>runtime</scope>
     </dependency>

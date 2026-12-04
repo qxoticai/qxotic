@@ -45,6 +45,7 @@ AI on the JVM, just a Maven dependency away.
 | [OpenBMB MiniCPM5](https://github.com/OpenBMB/MiniCPM) | chat | `jinfer-llama` |
 | [Alibaba Qwen 3](https://qwen.ai/blog?id=qwen3) | embeddings, reranking | `jinfer-qwen3` |
 | [Alibaba Qwen 3.5+](https://qwen.ai/blog?id=qwen3.5) | chat, vision, MTP | `jinfer-qwen35` |
+| [Alibaba Qwen 4](https://huggingface.co/Qwen/Qwen4-35B-A3B) | chat, vision, MTP | `jinfer-qwen4exp` |
 | [vLLM Semantic Router d3](https://huggingface.co/ggml-org/vllm-d3-mini-GGUF) | decisions about text and images (d3-edge, d3-lite, d3-nano and d3-mini) | `jinfer-qwen35` |
 | [PrismML Ternary Bonsai 2 and 2.5](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) | chat, vision, MTP, in 2-bit and ternary weights (`Q2_0`, `PQ2_0`, `PTQ1_0`) | `jinfer-qwen35` |
 | [NVIDIA Nemotron-H](https://arxiv.org/abs/2504.03624) | chat | `jinfer-nemotronh` |

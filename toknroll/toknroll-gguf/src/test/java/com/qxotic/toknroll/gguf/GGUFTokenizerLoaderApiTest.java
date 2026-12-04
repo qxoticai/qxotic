@@ -67,6 +67,7 @@ class GGUFTokenizerLoaderApiTest {
             "grok-2",
             "deepseek-r1-qwen",
             "qwen35",
+            "qwen4",
             "lfm2",
             "tekken",
             "gpt-4o",

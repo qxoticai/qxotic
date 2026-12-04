@@ -173,7 +173,7 @@ final class GGUFTokenizerDefaults {
                 "hunyuan",
                 "grok-2",
                 "deepseek-r1-qwen");
-        registerPreTokenizers(builder, QWEN35_PATTERN, "qwen35");
+        registerPreTokenizers(builder, QWEN35_PATTERN, "qwen35", "qwen4");
         registerPreTokenizers(builder, BAILING_PATTERN, "bailingmoe", "bailingmoe2");
         registerPreTokenizers(builder, TEKKEN_PATTERN, "tekken", "pixtral");
         registerPreTokenizers(

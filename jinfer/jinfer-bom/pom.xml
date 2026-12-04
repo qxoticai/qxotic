@@ -112,6 +112,11 @@
       </dependency>
       <dependency>
         <groupId>com.qxotic</groupId>
+        <artifactId>jinfer-qwen4exp</artifactId>
+        <version>0.4.0</version>
+      </dependency>
+      <dependency>
+        <groupId>com.qxotic</groupId>
         <artifactId>jinfer-bailingmoe3</artifactId>
         <version>0.4.0</version>
       </dependency>

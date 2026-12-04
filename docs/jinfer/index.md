@@ -110,12 +110,12 @@ GGUF support: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q8_0, MX
 | chat / instruct | `jinfer-<model>` | per-architecture port |
 | embeddings | `jinfer-lfm2`, `jinfer-qwen3`, `jinfer-gemma-embedding2`, `jinfer-clipstral` | `EmbeddingModel`; server `/v1/embeddings` |
 | reranking | `jinfer-lfm2` (ColBERT), `jinfer-qwen3` | `Reranker`; server `/v1/rerank` |
-| vision | `jinfer-gemma4`, `jinfer-lfm2`, `jinfer-lfm3`, `jinfer-qwen35` | `--with media=<clip.gguf>` |
+| vision | `jinfer-gemma4`, `jinfer-lfm2`, `jinfer-lfm3`, `jinfer-qwen35`, `jinfer-qwen4exp` | `--with media=<clip.gguf>` |
 | audio input | `jinfer-gemma4`, `jinfer-lfm3` | E2B conformer; LFM3-Omni, 16 kHz |
 | speech synthesis | `jinfer-inflect2`, `jinfer-kokoro` | CLI `speak`; Kokoro needs a voice GGUF and eSpeak on `PATH` |
 | spoken replies | `jinfer-lfm3` | LFM3-Omni, 24 kHz; `Modality.AUDIO` on a chat request, server `modalities: ["text", "audio"]` |
 | speech recognition | `jinfer-parakeet` | mono 16 kHz; CLI `transcribe`, server `/v1/audio/transcriptions` |
-| MTP speculation | `jinfer-gemma4`, `jinfer-qwen35` | embedded MTP head |
+| MTP speculation | `jinfer-gemma4`, `jinfer-qwen35`, `jinfer-qwen4exp` | embedded MTP head, or an `mtp-*.gguf` beside the model |
 | decisions | `jinfer-decision` over `jinfer-lfm3`, `jinfer-qwen35` | typed questions; CLI `server`, `/v1/systemone` |
 | prompt cache | `jinfer-cache` | sessions + checkpoint tree + JKVF |
 | hub + downloads | `jinfer-hub` | `owner/repo` in any case, `modelscope.cn/...` |

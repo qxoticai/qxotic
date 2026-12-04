@@ -38,6 +38,7 @@ class GGUFFastSplitterTest {
                 "tekken",
                 "pixtral",
                 "qwen35",
+                "qwen4",
                 "bailingmoe",
                 "bailingmoe2",
                 // two stages, scanned in one pass
