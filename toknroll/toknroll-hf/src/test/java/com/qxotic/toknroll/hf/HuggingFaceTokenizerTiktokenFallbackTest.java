@@ -1,6 +1,7 @@
 package com.qxotic.toknroll.hf;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -167,6 +168,21 @@ class HuggingFaceTokenizerTiktokenFallbackTest {
 
         assertTrue(pattern.contains("\\p{IsHan}"));
         assertTrue(pattern.contains("[a-z]+"));
+    }
+
+    @Test
+    void parsePatStrFromPythonModuleJoinsAdjacentRawStrings() {
+        String source =
+                "    pat_str = (\n"
+                        + "        r\"(?i:'s|'t)\"\n"
+                        + "        r\"|[^\\r\\n\\p{L}]?\\p{L}+\"\n"
+                        + "        r\"|\\s+(?!\\S)\"\n"
+                        + "    )\n"
+                        + "    other = (r\"no\")\n";
+
+        assertEquals(
+                "(?i:'s|'t)|[^\\r\\n\\p{L}]?\\p{L}+|\\s+(?!\\S)",
+                HuggingFaceTokenizerLoader.parsePatStrFromPythonModule(source));
     }
 
     @Test

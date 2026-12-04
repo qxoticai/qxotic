@@ -612,22 +612,31 @@ public final class HuggingFaceTokenizerLoader {
     }
 
     /**
-     * Extracts and flattens Python {@code pat_str = "|".join([...])} definitions.
+     * Extracts a Python {@code pat_str}: either {@code pat_str = "|".join([...])} of triple-quoted
+     * raw strings, or adjacent raw strings in parentheses, which Python concatenates (Qwen 4).
      *
      * <p>The extracted pattern is adapted for Java's regex flavor by rewriting {@code \p{Han}} to
      * {@code \p{IsHan}}.
      */
     static String parsePatStrFromPythonModule(String source) {
+        String separator = "|";
+        Pattern piece = Pattern.compile("r\"\"\"(.*?)\"\"\"", Pattern.DOTALL);
         int start = source.indexOf("pat_str = \"|\".join([");
+        int end = start < 0 ? -1 : source.indexOf("])", start);
         if (start < 0) {
-            return null;
+            start = source.indexOf("pat_str = (");
+            if (start < 0) {
+                return null;
+            }
+            Matcher close = Pattern.compile("(?m)^\\s*\\)\\s*$").matcher(source);
+            end = close.find(start) ? close.start() : -1;
+            separator = "";
+            piece = Pattern.compile("r\"((?:[^\"\\\\]|\\\\.)*)\"");
         }
-        int end = source.indexOf("])", start);
         if (end < 0) {
             return null;
         }
-        String block = source.substring(start, end);
-        Matcher matcher = Pattern.compile("r\"\"\"(.*?)\"\"\"", Pattern.DOTALL).matcher(block);
+        Matcher matcher = piece.matcher(source.substring(start, end));
         List<String> parts = new ArrayList<>();
         while (matcher.find()) {
             parts.add(matcher.group(1));
@@ -635,8 +644,7 @@ public final class HuggingFaceTokenizerLoader {
         if (parts.isEmpty()) {
             return null;
         }
-        String pattern = String.join("|", parts);
-        return adaptRegexForJava(pattern);
+        return adaptRegexForJava(String.join(separator, parts));
     }
 
     /** The largest id a tokenizer may use: 2^24, sixty times the largest vocabulary there is. */
