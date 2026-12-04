@@ -48,6 +48,7 @@ hf.co deepgrove maple-preview-GGUF maple-preview-TQ1_0-head-Q4_K.gguf
 hf.co unsloth Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q8_0.gguf
 hf.co unsloth Ministral-3-3B-Instruct-2512-GGUF Ministral-3-3B-Instruct-2512-Q8_0.gguf
 hf.co openbmb MiniCPM5-1B-GGUF MiniCPM5-1B-Q8_0.gguf
+hf.co openbmb MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q8_0.gguf
 hf.co ibm-granite granite-4.1-3b-GGUF granite-4.1-3b-Q8_0.gguf
 hf.co ibm-granite granite-4.2-3b-GGUF granite-4.2-3b-Q8_0.gguf
 hf.co ggml-org SmolLM3-3B-GGUF SmolLM3-Q4_K_M.gguf
