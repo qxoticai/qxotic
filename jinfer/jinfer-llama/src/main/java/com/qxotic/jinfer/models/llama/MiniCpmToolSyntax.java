@@ -8,13 +8,17 @@ import java.util.Map;
 /**
  * MiniCPM5's XML function-call payload: the span between the trusted {@code <function} and {@code
  * </function>} ids carries {@code name="NAME"><param name="K">V</param>...}, values optionally
- * CDATA-wrapped ({@code <![CDATA[...]]>}) when they contain {@code <}, {@code &} or newlines, so a
- * CDATA value runs through {@code ]]>} whatever it holds, {@code </param>} included. Values stay
- * the text the model wrote; the engine types them against the offered tools' schemas.
+ * CDATA-wrapped ({@code <![CDATA[...]]>}) when they contain {@code <}, {@code &} or newlines. The
+ * template never escapes {@code ]]>} inside a value and always writes {@code ]]></param>} at its
+ * end, so a CDATA value runs to the first {@code ]]></param>}, holding {@code ]]>} or {@code
+ * </param>} alone; without that terminator, to the first {@code ]]>}. Values stay the text the
+ * model wrote; the engine types them against the offered tools' schemas.
  */
 final class MiniCpmToolSyntax {
 
-    private static final String CDATA_OPEN = "<![CDATA[", CDATA_CLOSE = "]]>";
+    private static final String CDATA_OPEN = "<![CDATA[",
+            CDATA_CLOSE = "]]>",
+            PARAM_CLOSE = "</param>";
 
     private MiniCpmToolSyntax() {}
 
@@ -36,9 +40,13 @@ final class MiniCpmToolSyntax {
             String key = block.substring(kAt + 6, kEnd);
             int vAt = block.indexOf('>', kEnd) + 1;
             if (vAt == 0) break;
-            int end = block.startsWith(CDATA_OPEN, vAt) ? block.indexOf(CDATA_CLOSE, vAt) : vAt;
-            if (end < 0) break;
-            int close = block.indexOf("</param>", end);
+            int end = vAt;
+            if (block.startsWith(CDATA_OPEN, vAt)) {
+                end = block.indexOf(CDATA_CLOSE + PARAM_CLOSE, vAt);
+                if (end < 0) end = block.indexOf(CDATA_CLOSE, vAt);
+                if (end < 0) break;
+            }
+            int close = block.indexOf(PARAM_CLOSE, end);
             if (close < 0) break;
             String value =
                     end == vAt
