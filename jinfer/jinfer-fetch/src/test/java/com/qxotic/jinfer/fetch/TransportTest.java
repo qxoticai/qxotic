@@ -235,16 +235,22 @@ class TransportTest {
             URI url = URI.create("http://127.0.0.1:" + drip.getLocalPort() + "/drip");
             for (Transport t : transports()) {
                 long start = System.nanoTime();
-                assertThrows(
-                        IOException.class,
-                        () -> {
-                            try (Transport.Response r =
-                                    Transport.deadline(
-                                            t.get(url, Map.of(), T), Duration.ofMillis(300))) {
-                                assertEquals(200, r.status());
-                                r.body().readAllBytes();
-                            }
-                        },
+                IOException cut =
+                        assertThrows(
+                                IOException.class,
+                                () -> {
+                                    try (Transport.Response r =
+                                            Transport.deadline(
+                                                    t.get(url, Map.of(), T),
+                                                    Duration.ofMillis(300))) {
+                                        assertEquals(200, r.status());
+                                        r.body().readAllBytes();
+                                    }
+                                },
+                                t.getClass().getSimpleName());
+                assertEquals(
+                        "the transfer did not finish within 0 s: stalled or too slow",
+                        cut.getMessage(),
                         t.getClass().getSimpleName());
                 long ms = (System.nanoTime() - start) / 1_000_000;
                 assertEquals(

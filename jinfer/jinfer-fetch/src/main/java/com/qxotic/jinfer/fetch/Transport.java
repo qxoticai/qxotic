@@ -1,6 +1,7 @@
 package com.qxotic.jinfer.fetch;
 
 import java.io.Closeable;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -10,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * One HTTP GET. Everything a hub download needs is here: the status, the headers (Range in,
@@ -85,12 +87,15 @@ public interface Transport {
 
     /**
      * The response, closed by force after {@code timeout} if the caller is still reading it: a
-     * stalled body then fails its read instead of hanging the thread. Closing it earlier cancels.
+     * stalled body then fails its read, saying so, instead of hanging the thread. Closing it
+     * earlier cancels.
      */
     static Response deadline(Response response, Duration timeout) {
+        AtomicBoolean expired = new AtomicBoolean();
         ScheduledFuture<?> close =
                 Transports.DEADLINES.schedule(
                         () -> {
+                            expired.set(true);
                             // on a thread of its own: a close that waits for the transfer to
                             // unwind must not hold up the other deadlines
                             Thread closer =
@@ -121,7 +126,35 @@ public interface Transport {
 
             @Override
             public InputStream body() {
-                return response.body();
+                // a read the deadline cut fails as the bare "closed" of the stream underneath
+                return new FilterInputStream(response.body()) {
+                    @Override
+                    public int read() throws IOException {
+                        try {
+                            return in.read();
+                        } catch (IOException e) {
+                            throw named(e);
+                        }
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        try {
+                            return in.read(b, off, len);
+                        } catch (IOException e) {
+                            throw named(e);
+                        }
+                    }
+
+                    private IOException named(IOException e) {
+                        if (!expired.get()) return e;
+                        return new IOException(
+                                "the transfer did not finish within "
+                                        + timeout.toSeconds()
+                                        + " s: stalled or too slow",
+                                e);
+                    }
+                };
             }
 
             @Override
