@@ -1,4 +1,5 @@
-// Load-time weight packing, opt-in with -Djinfer.pack=true (jam's prefill reads the GGUF rows as fast
+// Load-time weight packing, opt-in with -Djinfer.pack=true (jam's prefill reads the GGUF rows as
+// fast
 // as the packed layout; packing still buys single-token decode on Apple silicon, at the cost of a
 // second copy of the weights): re-shuffle quantized weight tensors into jam's packed in-memory
 // layout (jam.h JAM_PACK_ABI 1) and swap each view's dtype to JamPacked. One page-aligned slab
@@ -33,8 +34,7 @@ final class JamPack {
 
     private JamPack() {}
 
-    private static final boolean ENABLED =
-            Boolean.getBoolean("jinfer.pack");
+    private static final boolean ENABLED = Boolean.getBoolean("jinfer.pack");
 
     /** Row-read outside matmul (embedding lookup; covers the tied-LM-head case). Never packed. */
     private static boolean rowRead(String name) {
@@ -67,8 +67,8 @@ final class JamPack {
     /**
      * Pack every tensor the jam backend asks for ({@link JAM#packSize} is the policy - it returns 0
      * on hardware without packed kernels, for unpackable dtypes, and for unsupported shapes), in
-     * place in {@code views}. No-op without jam or without {@code -Djinfer.pack=true}. The slab lives
-     * in {@code arena} - the same lifetime as the weights it replaces.
+     * place in {@code views}. No-op without jam or without {@code -Djinfer.pack=true}. The slab
+     * lives in {@code arena} - the same lifetime as the weights it replaces.
      */
     static Map<String, MemoryView<MemorySegment>> apply(
             Map<String, MemoryView<MemorySegment>> views, Arena arena) {

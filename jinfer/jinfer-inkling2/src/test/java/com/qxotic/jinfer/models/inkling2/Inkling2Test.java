@@ -124,6 +124,21 @@ final class Inkling2Test {
         int split = 40;
         CheckpointCodec<Inkling2.State> codec = model.checkpointCodec().orElseThrow();
         MemorySegment blob = arena.allocate(codec.byteSize(split), 64);
+        // the kernels settle first: interpreted and compiled Vector API code sum in different
+        // orders, so a replay is bit-exact only once two runs in a row agree
+        float[] last = null;
+        boolean settled = false;
+        for (int warm = 0; warm < 8 && !settled; warm++)
+            try (Inkling2.State state = model.newState(128, 16)) {
+                for (int at = 0; at < split; at += 8)
+                    model.ingest(state, Batch.prefill(Arrays.copyOfRange(tokens, at, at + 8)));
+                for (int at = split; at < tokens.length; at++)
+                    model.ingest(state, Batch.step(tokens[at]));
+                float[] now = logits(state);
+                settled = Arrays.equals(last, now);
+                last = now;
+            }
+        assertTrue(settled, "two identical runs agree to the bit once compiled");
         float[] straight;
         try (Inkling2.State state = model.newState(128, 16)) {
             for (int at = 0; at < split; at += 8)
