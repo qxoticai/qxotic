@@ -9,6 +9,12 @@ writes <oracle>/HF/<prompt>: logits.f32, l_last-<layer>.t (the wide residual aft
 ffn_moe_topk-<layer>.t (the routed experts), in qwen4exp-oracle.cpp's formats. It then prints how
 far llama.cpp's Q8_0 and Q4_K_M dumps sit from it.
 
+    python3 qwen4exp-transformers.py <checkout> <llama-perplexity base file> perplexity <out> [chunks]
+
+scores the chunks of a llama-perplexity --kl-divergence-base file instead and writes its own
+distributions for them in that format, for llama-perplexity --kl-divergence and jinfer-bench's
+Divergence to grade a quantized file against the checkpoint.
+
 The checkpoint is 114 GB of BF16 and has to run in less RAM than that: the routed experts and the
 n-gram table stay memory-mapped BF16 and are widened row by row as they are read, everything else
 is widened to F32 up front. Activations are F32 throughout, so the only rounding is the weights'.
@@ -114,7 +120,35 @@ def score(expected, actual):
     return "maxRel %.2e minCos %.6f" % (np.abs(expected - actual).max() / np.abs(expected).max(), cos.min())
 
 
+def perplexity_base(model, base, out, limit):
+    """llama-perplexity's file: the header and tokens, then per scored position a scale, an offset
+    and every token's log-probability in 16 bits, floored 16 under the largest."""
+    with open(base, "rb") as f:
+        assert f.read(8) == b"_logits_", base
+        context, vocab, chunks = struct.unpack("<3i", f.read(12))
+        chunks = min(chunks, limit)
+        tokens = np.frombuffer(f.read(4 * context * chunks), dtype=np.int32).reshape(chunks, context)
+    with open(out, "wb") as f:
+        f.write(b"_logits_" + struct.pack("<3i", context, vocab, chunks) + tokens.tobytes())
+        for chunk in tokens:
+            logits = model(input_ids=torch.tensor(chunk[None].astype(np.int64)), use_cache=False).logits[0]
+            logits = logits[context // 2 : context - 1].double()
+            assert logits.shape[1] == vocab, logits.shape
+            top = logits.max(-1, keepdim=True).values
+            low = torch.maximum(logits.min(-1, keepdim=True).values, top - 16)
+            scale = ((top - low) / 65535).float()
+            offset = (low - torch.logsumexp(logits, -1, keepdim=True)).float()
+            levels = torch.where(logits > low, torch.round((logits - low) / scale), 0.0).numpy().astype(np.uint16)
+            for row in range(len(levels)):
+                f.write(struct.pack("<2f", scale[row], offset[row]) + levels[row].tobytes() + b"\0\0" * (vocab % 2))
+            f.flush()
+            print("chunk done", flush=True)
+
+
 model = load()
+if prompts[0] == "perplexity":
+    perplexity_base(model, oracle, prompts[1], int(prompts[2]) if len(prompts) > 2 else 1 << 30)
+    sys.exit()
 text = model.model.language_model
 for prompt in prompts:
     tokens = np.fromfile(os.path.join(oracle, "Q8_0", prompt, "tokens.i32"), dtype=np.int32)
