@@ -1,0 +1,11 @@
+# The GGUF, readable by every pod (each maps only the tensors of its own layers).
+# Fill it once, e.g. with a Job running `jinfer pull`, or use your storage's own copy tools.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jinfer-models
+spec:
+  accessModes: [ReadOnlyMany]
+  resources:
+    requests:
+      storage: 50Gi

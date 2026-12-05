@@ -1,6 +1,8 @@
 package com.qxotic.jinfer.models.llama;
 
 import com.qxotic.format.gguf.GGUF;
+import com.qxotic.jinfer.ContextState;
+import com.qxotic.jinfer.LanguageModel;
 import com.qxotic.jinfer.chat.ChatTemplate;
 import com.qxotic.jinfer.chat.LoadedModel;
 import com.qxotic.jinfer.chat.ModelProvider;
@@ -33,7 +35,17 @@ public final class LlamaProvider implements ModelProvider {
             Tokenizer tokenizer)
             throws IOException {
         Llama model = Llama.loadModel(fileChannel, gguf, arena, tokenizer);
-        Tokenizer tok = model.tokenizer();
+        return chatModel(model, model.tokenizer(), gguf, fileChannel);
+    }
+
+    /**
+     * {@code model} with the Llama family's chat setup for this checkpoint: template source, native
+     * chat template, stop tokens and seed. Shared by every runtime of the family's graph
+     * (in-process or pipelined over several nodes).
+     */
+    public static <S extends ContextState> LoadedModel<S> chatModel(
+            LanguageModel<?, ?, S> model, Tokenizer tok, GGUF gguf, FileChannel fileChannel)
+            throws IOException {
         String source = gguf.getStringOrDefault("tokenizer.chat_template", "");
         int eos = gguf.getValueOrDefault(int.class, "tokenizer.ggml.eos_token_id", -1);
         // same-graph variants (minicpm et al.) lack the Llama 3 scaffold specials: no native

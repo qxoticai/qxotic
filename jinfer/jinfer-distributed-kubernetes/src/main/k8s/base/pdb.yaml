@@ -1,0 +1,10 @@
+# Losing any rank breaks the pipeline: no voluntary eviction.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: jinfer-pp
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: jinfer-pp

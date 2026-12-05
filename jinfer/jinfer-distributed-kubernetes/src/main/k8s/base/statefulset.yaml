@@ -1,0 +1,80 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: jinfer-pp
+spec:
+  serviceName: jinfer-pp-peers
+  replicas: 3                      # rank 0 (driver) + 2 workers
+  podManagementPolicy: Parallel    # all ranks start together; the ring waits for the slowest
+  selector:
+    matchLabels:
+      app: jinfer-pp
+  template:
+    metadata:
+      labels:
+        app: jinfer-pp
+    spec:
+      # pipeline parallelism is for models that do not fit one node: one rank per node
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:   # "required" on a real cluster
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: jinfer-pp
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: jinfer
+          image: jinfer-pp
+          env:
+            - name: JINFER_DISTRIBUTED
+              value: kubernetes
+            - name: JINFER_DISTRIBUTED_MODEL
+              value: /models/model.gguf
+            - name: JINFER_DISTRIBUTED_CONTEXT     # K/V tokens per sequence on every worker
+              value: "8192"
+            - name: JINFER_DISTRIBUTED_MAXSEQUENCES  # >= jinfer.cache.sessions (4) + 1 generating
+              value: "6"
+            - name: JINFER_DISTRIBUTED_TOKEN
+              valueFrom:
+                secretKeyRef: {name: jinfer-pp, key: ring-token}
+            - name: JINFER_API_KEY
+              valueFrom:
+                secretKeyRef: {name: jinfer-pp, key: api-key}
+            - name: JOTA_DIST_SERVICE
+              value: jinfer-pp-peers
+            - name: JOTA_DIST_WORLD_SIZE
+              value: "3"                           # = spec.replicas, keep in step
+            - name: JOTA_DIST_PORT
+              value: "7070"
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef: {fieldPath: metadata.namespace}
+            - name: JAVA_OPTS
+              value: "-Xmx1g"                      # weights and caches live off-heap
+          ports:
+            - {name: ring, containerPort: 7070}
+            - {name: http, containerPort: 8080}
+          # the planner reads the cgroup limit: what limits say is what each rank may hold
+          resources:
+            requests: {memory: 16Gi, cpu: "8"}
+            limits: {memory: 16Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+          # rank 0 opens the API only after the ring is planned and every worker has loaded its
+          # layers; workers have no API, so they report ready at once (the ring itself detects
+          # a broken link and fails the open sequences)
+          readinessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - '[ "${HOSTNAME##*-}" != 0 ] || exec 3<>/dev/tcp/127.0.0.1/8080'
+            periodSeconds: 10
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: jinfer-models
+            readOnly: true

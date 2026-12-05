@@ -1,0 +1,19 @@
+# Activations and tokens travel the ring in clear: only the ranks may reach the ring port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jinfer-pp
+spec:
+  podSelector:
+    matchLabels:
+      app: jinfer-pp
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: jinfer-pp
+      ports:
+        - {port: 7070}
+    - ports:
+        - {port: 8080}

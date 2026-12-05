@@ -14,17 +14,9 @@ import com.qxotic.jinfer.CheckpointCodec;
 import com.qxotic.jinfer.ContextConfiguration;
 import com.qxotic.jinfer.ContextState;
 import com.qxotic.jinfer.LanguageModel;
-import com.qxotic.jinfer.Parallel;
 import com.qxotic.jinfer.Views;
-import com.qxotic.jinfer.kernels.Activations;
-import com.qxotic.jinfer.kernels.Convert;
-import com.qxotic.jinfer.kernels.FlashAttention;
-import com.qxotic.jinfer.kernels.MatMul;
 import com.qxotic.jinfer.kernels.ModelLoader;
-import com.qxotic.jinfer.kernels.Norms;
-import com.qxotic.jinfer.kernels.Ops;
 import com.qxotic.jinfer.kernels.RoPE;
-import com.qxotic.jinfer.kernels.Trace;
 import com.qxotic.jota.memory.MemoryArena;
 import com.qxotic.jota.memory.MemoryView;
 import com.qxotic.toknroll.Tokenizer;
@@ -53,6 +45,11 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
         this.configuration = configuration;
         this.tokenizer = tokenizer;
         this.weights = weights;
+    }
+
+    /** A model over weights the caller already holds (e.g. built in memory, or loaded in part). */
+    public static Llama of(Configuration configuration, Tokenizer tokenizer, Weights weights) {
+        return new Llama(configuration, tokenizer, weights);
     }
 
     @Override
@@ -139,18 +136,29 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
         if (output < 0 || output >= s.outputCount())
             throw new IllegalArgumentException("output " + output + " outside retained outputs");
         Views.checkAlive(weights.finalNorm(), "finalNorm");
-        int dim = configuration.embeddingLength;
         int row = s.lastBatchSize() - s.outputCount() + output;
-        {
-            tailAt(s, row); // finish the deferred last-layer tail for this row -> s.th
-            Norms.rmsnorm(s.normed, 0, s.th, 0, weights.finalNorm(), dim, configuration.rmsNormEps);
-            MatMul.gemv(weights.wcls(), s.normed, s.logits);
-            float ls = configuration.logitScale;
-            if (ls != 1.0f) {
-                Ops.divideInPlace(s.logits, 0, configuration.vocabularySize, ls);
-            }
-            return s.logits;
-        }
+        int startPos = s.position() - s.lastBatchSize(); // global position of chunk row 0
+        int last = configuration.numberOfLayers - 1;
+        // finish the deferred last-layer tail for this row -> scratch.finished()
+        LlamaLayers.tail(
+                configuration,
+                weights.rope(),
+                weights.layers()[last],
+                last,
+                s.scratch,
+                s.keyCache[last],
+                s.valueCache[last],
+                row,
+                startPos + row);
+        LlamaLayers.head(
+                configuration,
+                weights.finalNorm(),
+                weights.wcls(),
+                s.scratch.finished(),
+                0,
+                s.scratch.headInput(),
+                s.logits);
+        return s.logits;
     }
 
     // === Forward ===
@@ -158,298 +166,38 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
     private void forward(State state, int[] tokens, int startPos, int seqLen) {
         Configuration config = configuration;
         Weights w = weights;
+        LlamaLayers.Scratch scratch = state.scratch;
         // ONCE for the batch: an angle depends on the position and the schedule, never on the
         // layer, so all of them read these rows
-        RoPE.fill(state.ropeCos, state.ropeSin, startPos, seqLen, config.ropeHalf(), w.rope());
-        int dim = config.embeddingLength;
-        float eps = config.rmsNormEps;
-        float embScale = config.embeddingScale, residScale = config.residualScale;
-
-        Views.checkAlive(w.tokenEmbeddings(), "tokenEmbeddings"); // fail-fast on freed weights
-        Convert.gatherToF32(w.tokenEmbeddings(), tokens, 0, seqLen, state.residual, 0, dim);
-        if (embScale != 1.0f) {
-            Ops.multiplyInPlace(state.residual, 0, Math.multiplyExact(seqLen, dim), embScale);
-        }
+        LlamaLayers.fillRope(config, w.rope(), scratch, startPos, seqLen);
+        LlamaLayers.embed(config, w.tokenEmbeddings(), tokens, seqLen, scratch.residual());
 
         int lastLayer = config.numberOfLayers - 1;
         for (int l = 0; l < lastLayer; l++) {
-            LayerWeights lw = w.layers()[l];
-            Norms.rmsnormRows(state.normed, state.residual, lw.attnNorm(), seqLen, dim, eps);
-            attention(state, l, startPos, seqLen);
-            Ops.addScaledRows(state.residual, state.normed, seqLen, dim, residScale);
-            Norms.rmsnormRows(state.normed, state.residual, lw.ffnNorm(), seqLen, dim, eps);
-            feedForward(state, l, seqLen);
-            Ops.addScaledRows(state.residual, state.normed, seqLen, dim, residScale);
-            if (Trace.ENABLED) {
-                Trace.sum("l_out-" + l, state.residual, seqLen * dim);
-            }
+            LlamaLayers.layer(
+                    config,
+                    w.layers()[l],
+                    l,
+                    scratch,
+                    state.keyCache[l],
+                    state.valueCache[l],
+                    startPos,
+                    seqLen);
         }
         // Lazy last-layer split: write every row's K/V into the cache (so any row can attend
-        // later), but DEFER the attention + FFN tail. state.residual is left as the last-layer
-        // INPUT residual; a query finishes exactly the rows it asks for via tailAt() in head().
-        // Prefill pays nothing for the tail here; the saving is the last layer's attention+FFN
-        // skipped for every un-queried row.
-        writeKv(state, lastLayer, startPos, seqLen);
-    }
-
-    /**
-     * Commit this chunk's F32 K/V (state.batchK/batchV) into the F16 cache at {@code [startPos,
-     * startPos+seqLen)}. Called INSIDE the layer: the batch buffers are single allocations reused
-     * by every layer, so a deferred commit would write the LAST layer's values everywhere (the Qwen
-     * 3 bug, ported as law).
-     */
-    private void commitKv(State state, int l, int startPos, int seqLen) {
-        int kvDim = configuration.kvDim();
-        long cacheOffset = Math.multiplyExact((long) startPos, kvDim);
-        Convert.f32ToF16Rows(state.batchK, state.keyCache[l], cacheOffset, seqLen, kvDim);
-        Convert.f32ToF16Rows(state.batchV, state.valueCache[l], cacheOffset, seqLen, kvDim);
-    }
-
-    /**
-     * Last-layer K/V half: pre-norm all rows, project + RoPE (NoPE-aware) K, and commit K/V to the
-     * cache. No Q, no attention, no O, no FFN - and state.residual is left untouched (the
-     * last-layer input residual).
-     */
-    private void writeKv(State state, int l, int startPos, int seqLen) {
-        Configuration config = configuration;
-        Weights w = weights;
-        LayerWeights lw = w.layers()[l];
-        int dim = config.embeddingLength, kvDim = config.kvDim(), headSize = config.headSize;
-        int kvHeads = config.numberOfKeyValueHeads, ropeHalf = config.ropeHalf();
-        float eps = config.rmsNormEps;
-        Norms.rmsnormRows(state.normed, state.residual, lw.attnNorm(), seqLen, dim, eps);
-        MatMul.gemm(lw.wk(), state.normed, state.batchK, seqLen);
-        MatMul.gemm(lw.wv(), state.normed, state.batchV, seqLen);
-        addBias(state.batchK, lw.bk(), seqLen, kvDim);
-        addBias(state.batchV, lw.bv(), seqLen, kvDim);
-        if (config.useRope(l)) {
-            Parallel.forLoop(
-                    seqLen,
-                    s -> {
-                        for (int h = 0; h < kvHeads; h++) {
-                            RoPE.applyInterleaved(
-                                    state.batchK,
-                                    (long) s * kvDim + h * headSize,
-                                    s,
-                                    state.ropeCos,
-                                    state.ropeSin,
-                                    ropeHalf);
-                        }
-                    });
-        }
-        commitKv(state, l, startPos, seqLen); // the tail reads every row from the F16 cache
-    }
-
-    /**
-     * Lazy tail: finish the last layer for retained chunk-row {@code i} into state.th, reading its
-     * input from state.residual[i] and attending cache[0..pos] inclusive - a single causal query
-     * aimed at row i (its own K/V is already in the F16 cache from writeKv, read like any other
-     * position). state.residual is never written.
-     */
-    private void tailAt(State state, int i) {
-        Configuration config = configuration;
-        Weights w = weights;
-        int L = config.numberOfLayers - 1;
-        LayerWeights lw = w.layers()[L];
-        int dim = config.embeddingLength, kvDim = config.kvDim(), queryDim = config.queryDim();
-        int heads = config.numberOfHeads,
-                headSize = config.headSize,
-                kvMul = heads / config.numberOfKeyValueHeads;
-        int ropeHalf = config.ropeHalf();
-        float eps = config.rmsNormEps,
-                residScale = config.residualScale,
-                attScale = config.attentionScale();
-        int startPos = state.position() - state.lastBatchSize(); // global position of chunk row 0
-        int pos = startPos + i; // global position of row i
-
-        // pre-norm reads residual[i] directly (read-only)
-        Norms.rmsnorm(
-                state.tailScratch, 0, state.residual, (long) i * dim, lw.attnNorm(), dim, eps);
-        // Q for this row (query is free scratch outside a forward)
-        MatMul.gemm(lw.wq(), state.tailScratch, state.query, 1);
-        addBias(state.query, lw.bq(), 1, queryDim);
-        if (config.useRope(L)) {
-            // the lazy tail runs outside any ingest, so it fills row 0 for its own position
-            // rather than trusting whatever range the last fill covered
-            RoPE.fill(state.ropeCos, state.ropeSin, pos, 1, ropeHalf, w.rope());
-            for (int h = 0; h < heads; h++) {
-                RoPE.applyInterleaved(
-                        state.query,
-                        (long) h * headSize,
-                        0,
-                        state.ropeCos,
-                        state.ropeSin,
-                        ropeHalf);
-            }
-        }
-        float aScale = config.attnTemp(pos);
-        if (aScale != 1.0f) {
-            Ops.multiplyInPlace(state.query, 0, queryDim, aScale);
-        }
-        // Single causal query over cache[0..pos] INCLUSIVE (batchK/batchV = null): row i's own
-        // K/V is already in the F16 cache from writeKv, read like every other position.
-        FlashAttention.flashDecode(
-                state.query,
-                state.attnOut,
-                state.keyCache[L],
-                state.valueCache[L],
-                null,
-                null,
-                heads,
-                pos,
-                0,
-                headSize,
-                kvDim,
-                kvMul,
-                attScale,
-                0,
-                null,
-                state.decodeScratch);
-        MatMul.gemm(lw.wo(), state.attnOut, state.tailScratch, 1);
-        addBias(state.tailScratch, lw.bo(), 1, dim);
-        // th = residual[i] + residScale*O (born, no seed copy)
-        Ops.addScaledInto(
-                state.th, state.residual, (long) i * dim, state.tailScratch, dim, residScale);
-        Norms.rmsnorm(state.tailScratch, 0, state.th, 0, lw.ffnNorm(), dim, eps);
-        feedForwardRow(state, L, state.tailScratch); // SwiGLU, one row, in place on tailScratch
-        Ops.addScaledRows(
-                state.th, state.tailScratch, 1, dim, residScale); // FFN residual -> th finished
-    }
-
-    /**
-     * Standard RoPE GQA attention: Q/K/V projections, per-row interleaved RoPE (+ optional
-     * attn-temp), K/V committed to the contiguous cache, then causal flash attention (or
-     * single-token decode), output projection written back to {@code state.normed}.
-     */
-    private void attention(State state, int layer, int startPos, int seqLen) {
-        Configuration config = configuration;
-        Weights w = weights;
-        LayerWeights lw = w.layers()[layer];
-        int dim = config.embeddingLength;
-        int headSize = config.headSize;
-        int heads = config.numberOfHeads;
-        int kvHeads = config.numberOfKeyValueHeads;
-        int kvDim = config.kvDim();
-        int queryDim = config.queryDim();
-        int kvMul = heads / kvHeads;
-        int ropeHalf = config.ropeHalf();
-
-        MatMul.gemm(lw.wq(), state.normed, state.query, seqLen);
-        MatMul.gemm(lw.wk(), state.normed, state.batchK, seqLen);
-        MatMul.gemm(lw.wv(), state.normed, state.batchV, seqLen);
-        addBias(state.query, lw.bq(), seqLen, queryDim);
-        addBias(state.batchK, lw.bk(), seqLen, kvDim);
-        addBias(state.batchV, lw.bv(), seqLen, kvDim);
-        boolean useRope = config.useRope(layer); // SmolLM3 NoPE: some layers skip RoPE entirely
-        Parallel.forLoop(
-                seqLen,
-                s -> {
-                    if (useRope) {
-                        for (int h = 0; h < heads; h++) {
-                            RoPE.applyInterleaved(
-                                    state.query,
-                                    (long) s * queryDim + h * headSize,
-                                    s,
-                                    state.ropeCos,
-                                    state.ropeSin,
-                                    ropeHalf);
-                        }
-                        for (int h = 0; h < kvHeads; h++) {
-                            RoPE.applyInterleaved(
-                                    state.batchK,
-                                    (long) s * kvDim + h * headSize,
-                                    s,
-                                    state.ropeCos,
-                                    state.ropeSin,
-                                    ropeHalf);
-                        }
-                    }
-                    float aScale = config.attnTemp(startPos + s);
-                    if (aScale != 1.0f) {
-                        Ops.multiplyInPlace(state.query, (long) s * queryDim, queryDim, aScale);
-                    }
-                });
-
-        MemoryView<MemorySegment> keyCache = state.keyCache[layer],
-                valueCache = state.valueCache[layer];
-        float attScale = config.attentionScale();
-        // Full causal attention over cache[0..startPos) + this chunk's F32 K/V; window=0.
-        if (seqLen == 1) {
-            FlashAttention.flashDecode(
-                    state.query,
-                    state.attnOut,
-                    keyCache,
-                    valueCache,
-                    state.batchK,
-                    state.batchV,
-                    heads,
-                    startPos,
-                    0,
-                    headSize,
-                    kvDim,
-                    kvMul,
-                    attScale,
-                    0,
-                    null,
-                    state.decodeScratch);
-        } else {
-            FlashAttention.slidingWindowPrefill(
-                    state.query,
-                    state.attnOut,
-                    keyCache,
-                    valueCache,
-                    state.batchK,
-                    state.batchV,
-                    heads,
-                    startPos,
-                    seqLen,
-                    headSize,
-                    kvDim,
-                    queryDim,
-                    kvDim,
-                    kvMul,
-                    attScale,
-                    0,
-                    0,
-                    null);
-        }
-        commitKv(state, layer, startPos, seqLen);
-        MatMul.gemm(lw.wo(), state.attnOut, state.normed, seqLen);
-        addBias(state.normed, lw.bo(), seqLen, dim);
-    }
-
-    /** Dense SwiGLU FFN over the pre-normed rows in {@code state.normed}, written back in place. */
-    private void feedForward(State state, int l, int seqLen) {
-        int dim = configuration.embeddingLength, hiddenDim = configuration.hiddenDim;
-        LayerWeights lw = weights.layers()[l];
-        MatMul.gemm(lw.w1(), state.normed, state.hidden, seqLen);
-        MatMul.gemm(lw.w3(), state.normed, state.hidden2, seqLen);
-        addBias(state.hidden, lw.b1(), seqLen, hiddenDim);
-        addBias(state.hidden2, lw.b3(), seqLen, hiddenDim);
-        Activations.siluMultiplyRows(state.hidden, state.hidden2, seqLen, hiddenDim);
-        MatMul.gemm(lw.w2(), state.hidden, state.normed, seqLen);
-        addBias(state.normed, lw.b2(), seqLen, dim);
-    }
-
-    /** The one-row FFN of the lazy tail, over {@code io} in place (gate into hidden/hidden2). */
-    private void feedForwardRow(State state, int l, MemoryView<MemorySegment> io) {
-        int dim = configuration.embeddingLength, hiddenDim = configuration.hiddenDim;
-        LayerWeights lw = weights.layers()[l];
-        MatMul.gemm(lw.w1(), io, state.hidden, 1);
-        MatMul.gemm(lw.w3(), io, state.hidden2, 1);
-        addBias(state.hidden, lw.b1(), 1, hiddenDim);
-        addBias(state.hidden2, lw.b3(), 1, hiddenDim);
-        Activations.siluMultiply(state.hidden, 0, state.hidden2, 0, hiddenDim);
-        MatMul.gemm(lw.w2(), state.hidden, io, 1);
-        addBias(io, lw.b2(), 1, dim);
-    }
-
-    private static void addBias(
-            MemoryView<MemorySegment> output,
-            MemoryView<MemorySegment> bias,
-            int rows,
-            int columns) {
-        if (bias != null) Ops.addRowBiasInPlace(output, 0, bias, 0, rows, columns);
+        // later), but DEFER the attention + FFN tail. The residual is left as the last-layer
+        // INPUT residual; a query finishes exactly the rows it asks for via LlamaLayers.tail in
+        // projectLogits(). Prefill pays nothing for the tail here; the saving is the last layer's
+        // attention+FFN skipped for every un-queried row.
+        LlamaLayers.writeKv(
+                config,
+                w.layers()[lastLayer],
+                lastLayer,
+                scratch,
+                state.keyCache[lastLayer],
+                state.valueCache[lastLayer],
+                startPos,
+                seqLen);
     }
 
     // === Configuration ===
@@ -511,6 +259,29 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
         public boolean useRope(int layer) {
             return noRopeLayerStep <= 0 || (layer + 1) % noRopeLayerStep != 0;
         }
+
+        /** This configuration with another {@code maxContextLength}, every other field kept. */
+        public Configuration withMaxContextLength(int newMaxContextLength) {
+            return new Configuration(
+                    embeddingLength,
+                    numberOfLayers,
+                    numberOfHeads,
+                    numberOfKeyValueHeads,
+                    headSize,
+                    vocabularySize,
+                    newMaxContextLength,
+                    rmsNormEps,
+                    ropeTheta,
+                    ropeDimensionCount,
+                    hiddenDim,
+                    embeddingScale,
+                    residualScale,
+                    logitScale,
+                    attnTempScale,
+                    attnTempFloorScale,
+                    attentionScaleValue,
+                    noRopeLayerStep);
+        }
     }
 
     // === Weights ===
@@ -544,37 +315,12 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
 
     public static final class State extends ContextState {
 
-        /** The residual stream every block adds back into. */
-        final MemoryView<MemorySegment> residual;
-
-        /** Pre-norm output - the input of EVERY projection; second life as the FFN down dest. */
-        final MemoryView<MemorySegment> normed;
-
-        /** Q projection (roped in place per row). */
-        final MemoryView<MemorySegment> query;
-
-        /** Flash-attention result, all heads concatenated, pre-o_proj. */
-        final MemoryView<MemorySegment> attnOut;
-
-        /** FFN gate projection; post silu-multiply the gated hidden. */
-        final MemoryView<MemorySegment> hidden;
-
-        /** FFN up projection (the multiplicand consumed by siluMultiply). */
-        final MemoryView<MemorySegment> hidden2;
+        /** Batch working buffers: residual stream, projections, RoPE rows, lazy-tail rows. */
+        final LlamaLayers.Scratch scratch;
 
         /** The LM head's output buffer. */
         final MemoryView<MemorySegment> logits;
 
-        /**
-         * Lazy last-layer tail: single-row finished hidden + scratch, kept DISTINCT from the batch
-         * buffers so residual/batchK/batchV stay read-only across queries (any retained row can be
-         * finished, in any order, repeatedly).
-         */
-        final MemoryView<MemorySegment> th, tailScratch;
-
-        final MemoryView<MemorySegment> ropeCos, ropeSin;
-        final FlashAttention.DecodeScratch decodeScratch;
-        final MemoryView<MemorySegment> batchK, batchV; // this chunk's K/V (uniform kvDim)
         final MemoryView<MemorySegment>[] keyCache, valueCache; // per layer, F16
 
         /** Recycles this allocation: cursor to 0; stale KV rows beyond it are attention-masked. */
@@ -603,25 +349,9 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
             }
             if (batchCapacity <= 0)
                 throw new IllegalArgumentException("batchCapacity " + batchCapacity);
-            int dim = config.embeddingLength;
-            int queryDim = config.queryDim();
             int kvDim = config.kvDim();
-            int hidden = config.hiddenDim;
-            this.residual = Views.allocateF32(memoryArena(), batchCapacity, dim);
-            this.normed = Views.allocateF32(memoryArena(), batchCapacity, dim);
-            this.batchK = Views.allocateF32(memoryArena(), batchCapacity, kvDim);
-            this.batchV = Views.allocateF32(memoryArena(), batchCapacity, kvDim);
-            this.query = Views.allocateF32(memoryArena(), batchCapacity, queryDim);
-            this.attnOut = Views.allocateF32(memoryArena(), batchCapacity, queryDim);
-            this.hidden = Views.allocateF32(memoryArena(), batchCapacity, hidden);
-            this.hidden2 = Views.allocateF32(memoryArena(), batchCapacity, hidden);
+            this.scratch = new LlamaLayers.Scratch(config, batchCapacity, memoryArena());
             this.logits = Views.allocateF32(memoryArena(), 1, config.vocabularySize);
-            this.th = Views.allocateF32(memoryArena(), 1, dim);
-            this.tailScratch = Views.allocateF32(memoryArena(), 1, dim);
-            // rotary values for the batch about to be ingested: sized by BATCH, never context
-            this.ropeCos = Views.allocateF32(memoryArena(), batchCapacity, config.ropeHalf());
-            this.ropeSin = Views.allocateF32(memoryArena(), batchCapacity, config.ropeHalf());
-            this.decodeScratch = new FlashAttention.DecodeScratch(memoryArena());
             this.keyCache = new MemoryView[config.numberOfLayers];
             this.valueCache = new MemoryView[config.numberOfLayers];
             for (int l = 0; l < config.numberOfLayers; l++) {
@@ -664,7 +394,8 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
         return new Llama(config, tokenizer, loadWeights(tensors, config, rope));
     }
 
-    static Configuration readConfiguration(GGUF gguf, String arch, int vocabularySize) {
+    /** The configuration of a Llama-family checkpoint, validated. */
+    public static Configuration readConfiguration(GGUF gguf, String arch, int vocabularySize) {
         require(
                 arch.equals("llama")
                         || arch.equals("minicpm")
@@ -795,9 +526,10 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
     /**
      * RoPE flavor from GGUF metadata: YaRN (mistral3), "llama3" per-frequency scaling
      * (rope_freqs.weight), or plain RoPE (Llama/MiniCPM). Returns the interleaved cos/sin schedule
-     * applyInterleaved consumes.
+     * applyInterleaved consumes. {@code tensors} needs only {@code rope_freqs.weight}, when the
+     * checkpoint has it.
      */
-    static RoPE.Schedule buildRope(
+    public static RoPE.Schedule buildRope(
             GGUF gguf,
             String arch,
             Configuration config,
@@ -864,7 +596,7 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
         return RoPE.withFreqFactors(ropeDim, config.ropeTheta, values);
     }
 
-    static Weights loadWeights(
+    public static Weights loadWeights(
             Map<String, MemoryView<MemorySegment>> tensors,
             Configuration config,
             RoPE.Schedule rope) {
@@ -877,30 +609,38 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
 
         LayerWeights[] layers = new LayerWeights[n];
         for (int i = 0; i < n; i++) {
-            String p = "blk." + i + ".";
-            require(
-                    !tensors.containsKey(p + "attn_qkv.weight"),
-                    "fused QKV checkpoints are not supported");
-            layers[i] =
-                    new LayerWeights(
-                            ModelLoader.requireF32(tensors, p + "attn_norm.weight"),
-                            ModelLoader.require(tensors, p + "attn_q.weight"),
-                            optionalBias(tensors, p + "attn_q.bias", config.queryDim()),
-                            ModelLoader.require(tensors, p + "attn_k.weight"),
-                            optionalBias(tensors, p + "attn_k.bias", config.kvDim()),
-                            ModelLoader.require(tensors, p + "attn_v.weight"),
-                            optionalBias(tensors, p + "attn_v.bias", config.kvDim()),
-                            ModelLoader.require(tensors, p + "attn_output.weight"),
-                            optionalBias(tensors, p + "attn_output.bias", config.embeddingLength),
-                            ModelLoader.requireF32(tensors, p + "ffn_norm.weight"),
-                            ModelLoader.require(tensors, p + "ffn_gate.weight"),
-                            optionalBias(tensors, p + "ffn_gate.bias", config.hiddenDim),
-                            ModelLoader.require(tensors, p + "ffn_down.weight"),
-                            optionalBias(tensors, p + "ffn_down.bias", config.embeddingLength),
-                            ModelLoader.require(tensors, p + "ffn_up.weight"),
-                            optionalBias(tensors, p + "ffn_up.bias", config.hiddenDim));
+            layers[i] = loadLayer(tensors, config, i);
         }
         return new Weights(tokenEmbeddings, layers, finalNorm, rope, wcls);
+    }
+
+    /**
+     * The weights of layer {@code i} ({@code blk.<i>.*}); {@code tensors} may hold only those, as a
+     * pipeline stage that owns a range of layers loads them.
+     */
+    public static LayerWeights loadLayer(
+            Map<String, MemoryView<MemorySegment>> tensors, Configuration config, int i) {
+        String p = "blk." + i + ".";
+        require(
+                !tensors.containsKey(p + "attn_qkv.weight"),
+                "fused QKV checkpoints are not supported");
+        return new LayerWeights(
+                ModelLoader.requireF32(tensors, p + "attn_norm.weight"),
+                ModelLoader.require(tensors, p + "attn_q.weight"),
+                optionalBias(tensors, p + "attn_q.bias", config.queryDim()),
+                ModelLoader.require(tensors, p + "attn_k.weight"),
+                optionalBias(tensors, p + "attn_k.bias", config.kvDim()),
+                ModelLoader.require(tensors, p + "attn_v.weight"),
+                optionalBias(tensors, p + "attn_v.bias", config.kvDim()),
+                ModelLoader.require(tensors, p + "attn_output.weight"),
+                optionalBias(tensors, p + "attn_output.bias", config.embeddingLength),
+                ModelLoader.requireF32(tensors, p + "ffn_norm.weight"),
+                ModelLoader.require(tensors, p + "ffn_gate.weight"),
+                optionalBias(tensors, p + "ffn_gate.bias", config.hiddenDim),
+                ModelLoader.require(tensors, p + "ffn_down.weight"),
+                optionalBias(tensors, p + "ffn_down.bias", config.embeddingLength),
+                ModelLoader.require(tensors, p + "ffn_up.weight"),
+                optionalBias(tensors, p + "ffn_up.bias", config.hiddenDim));
     }
 
     private static MemoryView<MemorySegment> optionalBias(

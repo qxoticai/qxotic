@@ -1,0 +1,22 @@
+# Pipeline-parallel jinfer: 1 driver + N workers as one StatefulSet.
+#   kubectl create secret generic jinfer-pp \
+#     --from-literal=ring-token="$(openssl rand -hex 32)" --from-literal=api-key="$(openssl rand -hex 32)"
+#   kubectl apply -k jinfer/jinfer-distributed-kubernetes/src/main/k8s/base
+# To change the number of ranks, change BOTH spec.replicas and JOTA_DIST_WORLD_SIZE in
+# statefulset.yaml (a pod whose ordinal is >= the world size refuses to start).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs:
+      app.kubernetes.io/name: jinfer-pp
+    includeSelectors: false
+resources:
+  - models-pvc.yaml
+  - service-peers.yaml
+  - service-api.yaml
+  - statefulset.yaml
+  - pdb.yaml
+  - networkpolicy.yaml
+images:
+  - name: jinfer-pp
+    newTag: 0.4.0

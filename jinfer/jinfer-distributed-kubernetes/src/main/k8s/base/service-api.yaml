@@ -1,0 +1,12 @@
+# The OpenAI-compatible API, served by rank 0 only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: jinfer-pp-api
+spec:
+  selector:
+    statefulset.kubernetes.io/pod-name: jinfer-pp-0
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

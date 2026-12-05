@@ -1,0 +1,56 @@
+# Smoke test on an existing kind (or any small) cluster, isolated in namespace jinfer-pp. Nothing
+# is written to the nodes: each pod gets the GGUF in an emptyDir, copied in by load-model.sh while
+# an init container waits for it. Limits fit a small model on a workstation.
+#   podman save localhost/jinfer-pp:0.4.0 -o /tmp/jinfer-pp.tar && kind load image-archive /tmp/jinfer-pp.tar
+#   kubectl create namespace jinfer-pp
+#   kubectl -n jinfer-pp create secret generic jinfer-pp --from-literal=ring-token=... --from-literal=api-key=...
+#   kubectl apply -k jinfer/jinfer-distributed-kubernetes/src/main/k8s/overlays/kind
+#   jinfer/jinfer-distributed-kubernetes/src/main/k8s/overlays/kind/load-model.sh model.gguf [jinfer-pp] [--context kind-kind]
+# Pass --context (and kubectl --context) when the kind cluster is not the current context.
+# A replaced pod waits for the model again: rerun load-model.sh.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: jinfer-pp
+resources:
+  - ../../base
+images:
+  - name: jinfer-pp
+    newName: localhost/jinfer-pp   # the name podman gives a local build
+    newTag: 0.4.0
+patches:
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: jinfer-models
+  - target: {kind: StatefulSet, name: jinfer-pp}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/volumes/0
+        value: {name: models, emptyDir: {sizeLimit: 4Gi}}
+      - op: add
+        path: /spec/template/spec/initContainers
+        value:
+          - name: wait-for-model
+            image: jinfer-pp
+            command: [sh, -c, 'until [ -f /models/.ready ]; do sleep 2; done']
+            volumeMounts:
+              - {name: models, mountPath: /models}
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value: {requests: {memory: 3Gi, cpu: "2"}, limits: {memory: 3Gi}}
+  # by name (strategic merge), not by index: independent of the base's env order
+  - patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: jinfer-pp
+      spec:
+        template:
+          spec:
+            containers:
+              - name: jinfer
+                env:
+                  - name: JINFER_DISTRIBUTED_CONTEXT
+                    value: "2048"
