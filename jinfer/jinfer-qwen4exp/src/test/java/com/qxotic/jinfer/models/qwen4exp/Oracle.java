@@ -10,6 +10,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 
 /**
  * Reads the llama.cpp dumps of {@code jinfer/scripts/qwen4exp-oracle.cpp} under {@code
@@ -76,9 +77,9 @@ final class Oracle {
 
     /**
      * How far {@code actual} is from {@code expected}, both {@code [rows][width]}: the largest
-     * error relative to the reference's largest magnitude, and the worst row cosine.
+     * error relative to the reference's largest magnitude, and the worst and the median row cosine.
      */
-    record Score(double maxRel, double minCos) {
+    record Score(double maxRel, double minCos, double medianCos) {
         @Override
         public String toString() {
             return String.format("maxRel %.2e  minCos %.9f", maxRel, minCos);
@@ -88,9 +89,10 @@ final class Oracle {
     static Score score(float[] expected, float[] actual, int width) {
         if (expected.length != actual.length)
             throw new AssertionError(expected.length + " != " + actual.length + " values");
-        double maxAbs = 0, maxErr = 0, minCos = 1;
+        double maxAbs = 0, maxErr = 0;
+        double[] cos = new double[expected.length / width];
         for (float v : expected) maxAbs = Math.max(maxAbs, Math.abs(v));
-        for (int r = 0; r < expected.length / width; r++) {
+        for (int r = 0; r < cos.length; r++) {
             double dot = 0, ee = 0, aa = 0;
             for (int i = r * width; i < (r + 1) * width; i++) {
                 maxErr = Math.max(maxErr, Math.abs(expected[i] - actual[i]));
@@ -98,9 +100,10 @@ final class Oracle {
                 ee += (double) expected[i] * expected[i];
                 aa += (double) actual[i] * actual[i];
             }
-            if (ee > 0 && aa > 0) minCos = Math.min(minCos, dot / Math.sqrt(ee * aa));
+            cos[r] = ee > 0 && aa > 0 ? dot / Math.sqrt(ee * aa) : 1;
         }
-        return new Score(maxAbs == 0 ? maxErr : maxErr / maxAbs, minCos);
+        Arrays.sort(cos);
+        return new Score(maxAbs == 0 ? maxErr : maxErr / maxAbs, cos[0], cos[cos.length / 2]);
     }
 
     /** {@code KL(p || q)} of the softmaxes of two logit rows. */
