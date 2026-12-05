@@ -55,6 +55,10 @@ FILES = [
     "DeepSeek-V4-Pro-0813-UD-Q4_K_XL-00001-of-00020.gguf",
     "Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf",
     "Kimi-K3-UD-IQ1_M-00001-of-00015.gguf",
+    "Qwen4-35B-A3B-Q4_K_M.gguf",
+    "Inkling-2-Mini-Q8_0.gguf",
+    "MiniCPM5-15B-A2.5B-Q8_0.gguf",
+    "embeddinggemma-2-Q8_0.gguf",
 ]
 
 

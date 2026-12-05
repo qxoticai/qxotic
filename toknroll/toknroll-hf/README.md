@@ -61,16 +61,16 @@ Artifacts are cached on disk and reused across runs.
 
 ## Tested Models
 
-Token-perfect against each model's own tokenizer, in both [modes](#raw-text-and-special-tokens), tested against tokenizers from 17 model vendors:
+Token-perfect against each model's own tokenizer, in both [modes](#raw-text-and-special-tokens), tested against tokenizers from 18 model vendors:
 
 - **OpenAI** - tiktoken (GPT-2, GPT-3.5, GPT-4, GPT-4o), gpt-oss
-- **Google** - Gemma 4
+- **Google** - Gemma 4, EmbeddingGemma 2
 - **Alibaba** - Qwen 3.5+
 - **Liquid AI** - LFM 2.5, LFM 3
-- **OpenBMB** - MiniCPM5
+- **OpenBMB** - MiniCPM5, MiniCPM5 MoE
 - **Moonshot AI** - Kimi 2.5+, Kimi K3
 - **DeepSeek** - DeepSeek 3.2, DeepSeek 4
-- **Mistral AI** - Tekken
+- **Mistral AI** - Tekken, Mistral Multimodal Embed
 - **IBM** - Granite 4+
 - **Meta** - Llama 3+
 - **Hugging Face** - SmolLM3
@@ -80,6 +80,7 @@ Token-perfect against each model's own tokenizer, in both [modes](#raw-text-and-
 - **Xiaomi** - MiMo V2
 - **Poolside** - Laguna XS 2.1, Laguna S 2.1
 - **inclusionAI** - Ling 3.0, Ling 3.1
+- **Thinking Machines** - Inkling 2
 
 Other models are likely to work but are not tested against reference Python tokenizers.
 

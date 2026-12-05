@@ -11,8 +11,8 @@ Run it from toknroll/ with the versions pinned in requirements.txt (the script r
 """
 
 import argparse
+import ast
 import json
-import re
 import sys
 from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
@@ -56,7 +56,7 @@ def resolve_hf_revision(model_id, revision):
 
 
 class HFAdapter:
-    """A repository's tokenizer.json, or its tiktoken.model when it has none (Kimi)."""
+    """A repository's tokenizer.json, or its tiktoken.model when it has none (Kimi, Qwen 4)."""
 
     def __init__(self, model_id, revision):
         self.model_id = model_id
@@ -166,17 +166,13 @@ def _resolve_tiktoken_pat_str(model_id, tokenizer_config, revision):
 
 
 def _parse_pat_str_from_python_module(source):
-    start = source.find('pat_str = "|".join([')
-    if start < 0:
-        return None
-    end = source.find("])", start)
-    if end < 0:
-        return None
-    block = source[start:end]
-    parts = re.findall(r'r"""(.*?)"""', block, flags=re.DOTALL)
-    if not parts:
-        return None
-    return "|".join(parts)
+    """The module's pat_str: "|".join([...]) of strings (Kimi), or adjacent strings (Qwen 4)."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "pat_str":
+            if isinstance(node.value, ast.Constant):
+                return node.value.value
+            return "|".join(ast.literal_eval(part) for part in node.value.args[0].elts)
+    return None
 
 
 class MistralTekkenAdapter:
@@ -459,6 +455,7 @@ FAMILIES = [
     ("inclusion.ling3_1", "hf", "inclusionAI/Ling-3.1-flash", "276cca72bbd8b95693032848bfd638460b529b8b"),
     ("liquid.lfm3", "hf", "LiquidAI/LFM3-1.7B", "ac2586a34f1a1c03329dbdcdefabd8b6478ddaa7"),
     ("openai.gpt-oss", "hf", "openai/gpt-oss-20b", "6cee5e81ee83917806bbde320786a8fb61efebee"),
+    ("alibaba.qwen4", "hf", "Qwen/Qwen4-35B-A3B", "849378c8db0d4537b7c6731738147378729d8920"),
 ]
 
 

@@ -32,5 +32,6 @@ public final class FamilyTestSpecs {
                     "poolside.laguna_xs2_1",
                     "poolside.laguna_s2_1",
                     "inclusion.ling3_0",
-                    "inclusion.ling3_1");
+                    "inclusion.ling3_1",
+                    "alibaba.qwen4");
 }

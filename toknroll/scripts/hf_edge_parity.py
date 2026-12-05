@@ -51,6 +51,10 @@ MODELS = [
     ("Qwen/Qwen3.6-27B", "6a9e13bd6fc8f0983b9b99948120bc37f49c13e9"),
     ("poolside/Laguna-S-2.1", "0f573140834b11cfac0c2af97a101a7a69a13e22"),
     ("inclusionAI/Ling-3.1-flash", "276cca72bbd8b95693032848bfd638460b529b8b"),
+    ("thinkingmachines/Inkling-2-Mini", "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9"),
+    ("mistralai/Mistral-Multimodal-Embed-1B", "bfdaf7bd6fd65a1c3c5cbb3cecf884ce153751ff"),
+    ("openbmb/MiniCPM5-15B-A2.5B", "7fb38b9e63b56bf2bf9558a961bccca65fc2d2b6"),
+    ("google/embeddinggemma-2", "f9972ac22e696a105c482202646979e33e4b5a1e"),
 ]
 
 EDGE_TEXTS = [

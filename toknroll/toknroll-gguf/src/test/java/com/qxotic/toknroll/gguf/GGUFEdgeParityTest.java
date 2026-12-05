@@ -37,12 +37,12 @@ import org.junit.jupiter.api.TestFactory;
  *
  * <p>Every divergence fails. A known one fails with its cause in the message: llama.cpp matching a
  * control token in raw text, which its gpt-oss workaround renders, or a normal token it retypes
- * control by its name; llama.cpp's gpt-4o, Tekken, Pixtral and Kimi K2 regexes splitting a word at
- * a non-ASCII capital, where the model's own tokenizer and toknroll do not; llama.cpp's Kimi K2
- * splitter cutting a combining mark from its letter, which Kimi's own pattern keeps; and llama.cpp
- * cutting Laguna's newlines apart from carriage returns, which its tokenizer.json keeps together.
- * The last two are keyed on the file's {@code tokenizer.ggml.pre} and name only a first difference
- * at such a capital or carriage return.
+ * control by its name; llama.cpp's gpt-4o, Tekken, Pixtral, Kimi K2 and Inkling 2 regexes splitting
+ * a word at a non-ASCII capital, where the model's own tokenizer and toknroll do not; llama.cpp's
+ * Kimi K2 splitter cutting a combining mark from its letter, which Kimi's own pattern keeps; and
+ * llama.cpp cutting Laguna's newlines apart from carriage returns, which its tokenizer.json keeps
+ * together. The last two are keyed on the file's {@code tokenizer.ggml.pre} and name only a first
+ * difference at such a capital or carriage return.
  */
 @Tag("local-external")
 class GGUFEdgeParityTest {
@@ -53,7 +53,7 @@ class GGUFEdgeParityTest {
      * The pre-tokenizers whose regex llama.cpp rewrites to take every non-ASCII letter both cases.
      */
     private static final Set<String> LLAMA_CPP_CASE_REWRITE =
-            Set.of("gpt-4o", "tekken", "pixtral", "kimi-k2");
+            Set.of("gpt-4o", "tekken", "pixtral", "kimi-k2", "inkling2");
 
     @TestFactory
     Stream<DynamicContainer> llamaCppParity() {

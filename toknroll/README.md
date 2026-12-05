@@ -49,7 +49,7 @@ See [toknroll-native](toknroll-native/).
 
 ## Why Tok'n'Roll
 
-- **Token-perfect.** Byte-exact parity with each model's own tokenizer, for [18 model vendors](#tested-implementations) and with the [known divergences](#known-divergences), not "close enough".
+- **Token-perfect.** Byte-exact parity with each model's own tokenizer, for [19 model vendors](#tested-implementations) and with the [known divergences](#known-divergences), not "close enough".
 - **Fast.** Guaranteed worst-case `O(n log n)` BPE merging, optimized fast paths per model family,
   and zero-allocation, zero-copy APIs (`encodeInto`, `decodeBytesInto`) for hot loops.
 - **Loads existing files.** Hugging Face `tokenizer.json`, ModelScope, and GGUF model files.
@@ -92,13 +92,13 @@ Tokenizer tokenizer = Toknroll.pipeline(splitter, model);
 Token-perfect against each model's own tokenizer, with the [known divergences](#known-divergences) below, backed by parity tests against the Hugging Face and llama.cpp reference tokenizers:
 
 - **OpenAI**: tiktoken (GPT-2, GPT-3.5, GPT-4, GPT-4o), gpt-oss
-- **Google**: Gemma 4
+- **Google**: Gemma 4, EmbeddingGemma 2
 - **Alibaba**: Qwen 3.5+
 - **Liquid AI**: LFM 2.5, LFM 3
-- **OpenBMB**: MiniCPM5
+- **OpenBMB**: MiniCPM5, MiniCPM5 MoE
 - **Moonshot AI**: Kimi 2.5+, Kimi K3
 - **DeepSeek**: DeepSeek 3.2, DeepSeek 4
-- **Mistral AI**: Tekken
+- **Mistral AI**: Tekken, Mistral Multimodal Embed
 - **IBM**: Granite 4+
 - **Meta**: Llama 3+
 - **Hugging Face**: SmolLM3
@@ -108,6 +108,7 @@ Token-perfect against each model's own tokenizer, with the [known divergences](#
 - **Xiaomi**: MiMo V2
 - **Poolside**: Laguna XS 2.1, Laguna S 2.1
 - **inclusionAI**: Ling 3.0, Ling 3.1
+- **Thinking Machines**: Inkling 2
 - **JetBrains**: Mellum 2
 
 Another BPE tokenizer built from the same components loads too; it is just not parity-tested.
@@ -138,7 +139,7 @@ Each mode is parity-tested against its own reference: `encode` against the refer
 
 Where llama.cpp differs from the model's own tokenizer, Tok'n'Roll follows the model's tokenizer:
 
-- llama.cpp's case-rewriting regexes for gpt-oss, Nemotron and Kimi split words at non-ASCII capitals.
+- llama.cpp's case-rewriting regexes for gpt-oss, Nemotron, Kimi and Inkling 2 split words at non-ASCII capitals.
 - llama.cpp's Laguna regex cuts `\r` from `\n`.
 - llama.cpp matches gpt-oss's Harmony control tokens even in raw text.
 - llama.cpp retypes a normal token named like an end-of-generation marker (Qwen2's `</s>`) as a control token, so `parse_special` matches it.
