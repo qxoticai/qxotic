@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <!--
+    Standalone module: NOT listed in ../pom.xml <modules>, so the existing build is unchanged.
+    Build it with:  mvn -f jinfer/jinfer-stablehlo/pom.xml test
+    Prerequisite:   the jota artifacts below installed in the local repository
+                    (mvn -f jota/pom.xml install -pl jota-stablehlo -am -DskipTests).
+  -->
+  <parent>
+    <groupId>com.qxotic</groupId>
+    <artifactId>jinfer-parent</artifactId>
+    <version>0.4.0</version>
+    <relativePath>../pom.xml</relativePath>
+  </parent>
+
+  <artifactId>jinfer-stablehlo</artifactId>
+
+  <name>Jinfer StableHLO export</name>
+  <description>Exports jinfer language models (Qwen3.5, Mellum, ...) as StableHLO programs, checks them
+    against the Java models, and runs them on StableHLO backends (interpreter, XLA, IREE).</description>
+
+  <properties>
+    <jota.stablehlo.version>0.4.0</jota.stablehlo.version>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jota-stablehlo</artifactId>
+      <version>${jota.stablehlo.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jota-core</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jota-memory</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-core</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-kernels</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-qwen35</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-qwen3</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-llama</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-mellum</artifactId>
+    </dependency>
+    <!-- Binary backends: only their public pjrt / compiler / runtime classes are used. Natives are
+         configured as for jota (jota.xla.plugin, jota.iree.compiler.lib); the runners' tests skip
+         without them. -->
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jota-backend-xla</artifactId>
+      <version>${jota.stablehlo.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jota-backend-iree</artifactId>
+      <version>${jota.stablehlo.version}</version>
+    </dependency>
+    <!-- JUnit comes from qxotic-parent. -->
+  </dependencies>
+</project>
