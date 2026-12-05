@@ -170,6 +170,23 @@ class TiktokenReconstructionTest {
         assertTrue(rules.isEmpty());
     }
 
+    /** "bc" ranks after "abc", yet tiktoken reaches "abc" through it: a, then bc. */
+    @Test
+    void mergeRulesFollowAPartRankedAfterItsToken() {
+        Map<String, Integer> mergeableRanks = new LinkedHashMap<>();
+        mergeableRanks.put("a", 0);
+        mergeableRanks.put("b", 1);
+        mergeableRanks.put("c", 2);
+        mergeableRanks.put("abc", 3);
+        mergeableRanks.put("bc", 4);
+
+        List<MergeRule> rules = TiktokenReconstruction.mergeRules(mergeableRanks);
+
+        assertEquals(2, rules.size());
+        assertEquals(0, rules.get(0).leftId());
+        assertEquals(4, rules.get(0).rightId());
+    }
+
     @Test
     void mergeRulesNullInputThrows() {
         assertThrows(NullPointerException.class, () -> TiktokenReconstruction.mergeRules(null));

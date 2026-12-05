@@ -235,17 +235,11 @@ final class TiktokenSplitter implements Splitter {
                 "'(?:[sdmt]|ll|ve|re)| ?\\p{L}++| ?\\p{N}++|"
                         + " ?[^\\s\\p{L}\\p{N}]++|\\s++$|\\s+(?!\\S)|\\s");
         // cl100k: tokenizer.json (Llama 3, SmolLM3, Granite, phi-4), then llama.cpp's spelling
-        known(
+        TiktokenSplitter cl100kFold =
                 new TiktokenSplitter(
-                        FOLD, PREFIX_LETTERS, false, UP_TO_THREE, false, NEWLINES, true),
-                "(?i:"
-                        + contraction
-                        + ")|"
-                        + prefix
-                        + "\\p{L}+|\\p{N}{1,3}|"
-                        + other
-                        + "[\\r\\n]*"
-                        + tail);
+                        FOLD, PREFIX_LETTERS, false, UP_TO_THREE, false, NEWLINES, true);
+        String foldBody = asciiBody.replace(asciiBoth, "(?i:" + contraction + ")");
+        known(cl100kFold, String.format(foldBody, "\\p{N}{1,3}"));
         TiktokenSplitter cl100kAscii =
                 new TiktokenSplitter(
                         ASCII_BOTH, PREFIX_LETTERS, false, UP_TO_THREE, false, NEWLINES, true);
@@ -308,6 +302,8 @@ final class TiktokenSplitter implements Splitter {
         // MiniCPM5: runs of up to three numbers, then cl100k with whole runs; a piece of the first
         // stage holds three at most, so cl100k's own '\p{N}{1,3}' cuts it alike
         staged(cl100kAscii, NUMBER_RUNS, "\\p{N}{1,3}", String.format(asciiBody, "\\p{N}+"));
+        // its tokenizer.json folds the contractions
+        staged(cl100kFold, NUMBER_RUNS, "\\p{N}{1,3}", String.format(foldBody, "\\p{N}+"));
         // Laguna: a newline run, CRLF included, starts a piece that runs to the next; then Qwen2
         staged(qwen2Ascii, NEWLINE_RUNS, LAGUNA_NEWLINES, qwen2);
         // Laguna's tokenizer.json: the same, its contractions case-folded as Hugging Face folds

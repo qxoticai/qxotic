@@ -43,7 +43,17 @@ class GGUFIgnoreMergesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"llama-bpe", "llama3", "lfm2", "tekken", "pixtral", "glm4", "qwen4"})
+    @ValueSource(
+            strings = {
+                "llama-bpe",
+                "llama3",
+                "lfm2",
+                "tekken",
+                "pixtral",
+                "glm4",
+                "qwen4",
+                "inkling2"
+            })
     void aWholeWordTokenWinsWhereLlamaCppIgnoresMerges(String pre) {
         assertArrayEquals(new int[] {ABC}, ids(pre, "abc"));
         assertArrayEquals(new int[] {AB}, ids(pre, "ab"));

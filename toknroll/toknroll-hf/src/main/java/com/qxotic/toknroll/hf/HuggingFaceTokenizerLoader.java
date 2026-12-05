@@ -383,7 +383,9 @@ public final class HuggingFaceTokenizerLoader {
                         mergeableRanks, addedTokens, userDefined);
         List<MergeRule> merges = ImplAccessor.reconstructTiktokenMergeRules(mergeableRanks);
 
-        TokenizationModel model = Toknroll.tiktokenModel(vocabulary, merges);
+        // tiktoken emits a piece that is a token as that token, before any merge; Qwen 4 has
+        // tokens no merge reaches
+        TokenizationModel model = ImplAccessor.createTiktokenModel(vocabulary, merges, true);
         String patStr = resolvePatStr(dir, tokenizerConfig);
         return Toknroll.pipeline(
                 Splitter.regex(Pattern.compile(patStr, UNICODE_REGEX_FLAGS)), model);
@@ -611,39 +613,36 @@ public final class HuggingFaceTokenizerLoader {
         throw new IllegalArgumentException("Unsupported source: " + source);
     }
 
+    /** A Python raw string, {@code r"..."} or {@code r"""..."""}: its text is group 2. */
+    private static final Pattern RAW_STRING =
+            Pattern.compile("r(?<quote>\"\"\"|\")((?:(?!\\k<quote>).)*)\\k<quote>", Pattern.DOTALL);
+
     /**
-     * Extracts a Python {@code pat_str}: either {@code pat_str = "|".join([...])} of triple-quoted
-     * raw strings, or adjacent raw strings in parentheses, which Python concatenates (Qwen 4).
-     *
-     * <p>The extracted pattern is adapted for Java's regex flavor by rewriting {@code \p{Han}} to
-     * {@code \p{IsHan}}.
+     * A {@code pat_str} of raw strings and nothing else: {@code "|".join([...])} (Qwen, Kimi), or
+     * in parentheses, where Python concatenates them (Qwen 4). Group 1 is the opening, group 2 the
+     * strings.
+     */
+    private static final Pattern PAT_STR =
+            Pattern.compile(
+                    "pat_str = (\"\\|\"\\.join\\(\\[|\\()((?:\\s*"
+                            + RAW_STRING.pattern()
+                            + "\\s*,?)+)\\s*]?\\)",
+                    Pattern.DOTALL);
+
+    /**
+     * The {@code pat_str} a Python tokenizer module defines, with {@code \p{Han}} rewritten to
+     * Java's {@code \p{IsHan}}; null when the module defines none in a form {@link #PAT_STR} reads.
      */
     static String parsePatStrFromPythonModule(String source) {
-        String separator = "|";
-        Pattern piece = Pattern.compile("r\"\"\"(.*?)\"\"\"", Pattern.DOTALL);
-        int start = source.indexOf("pat_str = \"|\".join([");
-        int end = start < 0 ? -1 : source.indexOf("])", start);
-        if (start < 0) {
-            start = source.indexOf("pat_str = (");
-            if (start < 0) {
-                return null;
-            }
-            Matcher close = Pattern.compile("(?m)^\\s*\\)\\s*$").matcher(source);
-            end = close.find(start) ? close.start() : -1;
-            separator = "";
-            piece = Pattern.compile("r\"((?:[^\"\\\\]|\\\\.)*)\"");
-        }
-        if (end < 0) {
+        Matcher definition = PAT_STR.matcher(source);
+        if (!definition.find()) {
             return null;
         }
-        Matcher matcher = piece.matcher(source.substring(start, end));
         List<String> parts = new ArrayList<>();
-        while (matcher.find()) {
-            parts.add(matcher.group(1));
+        for (Matcher raw = RAW_STRING.matcher(definition.group(2)); raw.find(); ) {
+            parts.add(raw.group(2));
         }
-        if (parts.isEmpty()) {
-            return null;
-        }
+        String separator = definition.group(1).startsWith("(") ? "" : "|";
         return adaptRegexForJava(String.join(separator, parts));
     }
 

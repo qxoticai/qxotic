@@ -2,6 +2,7 @@ package com.qxotic.toknroll.hf;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -50,6 +51,31 @@ class HuggingFaceTokenizerTiktokenFallbackTest {
 
         assertArrayEquals(new int[] {256, 32, 257}, tokenizer.encode("ab cd").toArray());
         assertTrue(tokenizer.vocabulary().id("<|end|>") >= 258);
+    }
+
+    /** No merge builds "abc" (there is no "ab" and no "bc"), and tiktoken emits it all the same. */
+    @Test
+    void tiktokenFallbackEmitsAPieceThatIsATokenWhole() throws Exception {
+        writeHfCacheFile(
+                "erin",
+                "demo",
+                "main",
+                "tiktoken.model",
+                tiktokenWithBaseBytes(tokenLine("abc", 256)));
+        writeHfCacheFile(
+                "erin", "demo", "main", "tokenizer_config.json", "{\"pat_str\":\"[a-z]+|\\\\s+\"}");
+
+        Tokenizer tokenizer =
+                HuggingFaceTokenizerLoader.loadFromTiktokenModel(
+                        HuggingFaceTokenizerLoader.SOURCE_HUGGING_FACE,
+                        RepositoryArtifactCache.create(tempDir, Transport.offline()),
+                        "erin",
+                        "demo",
+                        "main",
+                        false);
+
+        assertArrayEquals(
+                new int[] {256, 32, 'a', 'b', 'c', 'c'}, tokenizer.encode("abc abcc").toArray());
     }
 
     /** Kimi's tool-call markers are {@code special: false}, and matched whole all the same. */
@@ -164,10 +190,9 @@ class HuggingFaceTokenizerTiktokenFallbackTest {
                         + "r\"\"\"\\p{Han}+\"\"\",\n"
                         + "r\"\"\"[a-z]+\"\"\"\n"
                         + "])\n";
-        String pattern = HuggingFaceTokenizerLoader.parsePatStrFromPythonModule(source);
-
-        assertTrue(pattern.contains("\\p{IsHan}"));
-        assertTrue(pattern.contains("[a-z]+"));
+        assertEquals(
+                "\\p{IsHan}+|[a-z]+",
+                HuggingFaceTokenizerLoader.parsePatStrFromPythonModule(source));
     }
 
     @Test
@@ -183,6 +208,14 @@ class HuggingFaceTokenizerTiktokenFallbackTest {
         assertEquals(
                 "(?i:'s|'t)|[^\\r\\n\\p{L}]?\\p{L}+|\\s+(?!\\S)",
                 HuggingFaceTokenizerLoader.parsePatStrFromPythonModule(source));
+    }
+
+    @Test
+    void parsePatStrFromPythonModuleRefusesWhatItCannotReadWhole() {
+        // a comment between the strings: no pattern, never half of one
+        assertNull(
+                HuggingFaceTokenizerLoader.parsePatStrFromPythonModule(
+                        "pat_str = \"|\".join([\nr\"\"\"a\"\"\",  # c\nr\"\"\"b\"\"\",\n])\n"));
     }
 
     @Test

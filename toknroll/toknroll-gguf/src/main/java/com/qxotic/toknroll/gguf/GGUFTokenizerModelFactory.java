@@ -23,6 +23,7 @@ final class GGUFTokenizerModelFactory {
             Set.of(
                     "minicpm5",
                     "qwen4",
+                    "inkling2",
                     "llama3",
                     "llama-v3",
                     "llama-bpe",

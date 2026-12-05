@@ -312,7 +312,9 @@ final class TiktokenReconstruction {
                 }
             }
 
-            if (bestRank == null || (maxRank != null && bestRank >= maxRank)) {
+            // stop at the token itself, not at the first rank above it: a part may rank after the
+            // token it is part of (Qwen 4), and tiktoken merges by the lowest rank there is
+            if (bestRank == null || bestRank.equals(maxRank)) {
                 break;
             }
 
