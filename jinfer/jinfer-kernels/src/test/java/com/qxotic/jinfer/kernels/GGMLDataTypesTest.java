@@ -25,6 +25,7 @@ class GGMLDataTypesTest {
             GGMLType.Q6_K,
             GGMLType.MXFP4,
             GGMLType.NVFP4,
+            GGMLType.IQ4_NL,
             GGMLType.Q1_0,
             GGMLType.Q2_0,
             GGMLType.PQ2_0,

@@ -98,6 +98,7 @@ public interface DataType {
     DataType Q6_K = blockType("q6_k", 256, 210);
     DataType MXFP4 = blockType("mxfp4", 32, 17);
     DataType NVFP4 = blockType("nvfp4", 64, 36);
+    DataType IQ4_NL = blockType("iq4_nl", 32, 18);
     DataType Q1_0 = blockType("q1_0", 128, 18);
     DataType Q2_0 = blockType("q2_0", 64, 18);
     DataType PQ2_0 = blockType("pq2_0", 128, 34);

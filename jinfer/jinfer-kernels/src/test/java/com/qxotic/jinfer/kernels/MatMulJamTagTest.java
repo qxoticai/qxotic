@@ -51,6 +51,7 @@ class MatMulJamTagTest {
             DataType.Q5_1,
             DataType.TQ1_0,
             DataType.TQ2_0,
+            DataType.IQ4_NL,
         };
     }
 

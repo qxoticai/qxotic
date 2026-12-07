@@ -295,6 +295,40 @@ public final class Convert {
         return Float.intBitsToFloat(bits);
     }
 
+    /** IQ4_NL -> F32 over an element span. */
+    public static void dequantIq4Nl(
+            MemoryView<MemorySegment> src,
+            long srcElemOff,
+            MemoryView<MemorySegment> dst,
+            long dstElemOff,
+            int count) {
+        Raw s = Raw.of(src, DataType.IQ4_NL, "src");
+        Raw d = Raw.f32(dst, "dst");
+        int written = 0;
+        long index = srcElemOff;
+        while (written < count) {
+            long blockOffset = index / 32 * 18;
+            int inBlock = (int) (index % 32);
+            int chunk = Math.min(32 - inBlock, count - written);
+            float scale = readFloat16(s.vseg(), s.vbase() + blockOffset);
+            for (int i = 0; i < chunk; i++) {
+                int lane = inBlock + i;
+                int packed =
+                        Byte.toUnsignedInt(
+                                readByte(s.vseg(), s.vbase() + blockOffset + 2 + (lane & 15)));
+                int code = lane < 16 ? packed & 15 : packed >>> 4;
+                writeFloat(
+                        d.vseg(),
+                        d.vbase() + (dstElemOff + written + i) * Float.BYTES,
+                        MatMul.IQ4_NL_VALUES[code] * scale);
+            }
+            index += chunk;
+            written += chunk;
+        }
+        Reference.reachabilityFence(src);
+        Reference.reachabilityFence(dst);
+    }
+
     /**
      * Legacy-quant -> F32 over an element span: the old per-element {@code copyTo} (getFloat per
      * element, any alignment), sharing MatMul's scalar decoders.
@@ -344,6 +378,8 @@ public final class Convert {
             dequantQ8_0(src, srcElemOff, dst, dstElemOff, count);
         } else if (dt == DataType.MXFP4) {
             dequantMxfp4(src, srcElemOff, dst, dstElemOff, count);
+        } else if (dt == DataType.IQ4_NL) {
+            dequantIq4Nl(src, srcElemOff, dst, dstElemOff, count);
         } else if (dt == DataType.FP16) {
             f16ToF32(src, srcElemOff, dst, dstElemOff, count);
         } else if (dt == DataType.BF16) {

@@ -20,6 +20,7 @@ final class GGMLDataTypes {
         new Pair(GGMLType.Q6_K, DataType.Q6_K),
         new Pair(GGMLType.MXFP4, DataType.MXFP4),
         new Pair(GGMLType.NVFP4, DataType.NVFP4),
+        new Pair(GGMLType.IQ4_NL, DataType.IQ4_NL),
         new Pair(GGMLType.Q1_0, DataType.Q1_0),
         new Pair(GGMLType.Q2_0, DataType.Q2_0),
         new Pair(GGMLType.PQ2_0, DataType.PQ2_0),

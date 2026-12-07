@@ -47,9 +47,9 @@ import jdk.incubator.vector.VectorOperators;
  *
  * <p>Contract: activations {@code a} and result {@code c} are dense FP32; weights {@code w} are
  * dense, dtype dispatched ({@code FP32}, {@code FP16}, {@code BF16} element-strided; every jota
- * block dtype - {@code Q8_0}, {@code MXFP4}, {@code Q4_0}, {@code Q4_1}, {@code Q5_0}, {@code
- * Q5_1}, {@code Q4_K}, {@code Q5_K}, {@code Q6_K}, {@code NVFP4}, {@code Q1_0}, {@code Q2_0},
- * {@code PQ2_0}, {@code PTQ1_0}, {@code TQ1_0}, {@code TQ2_0} - via block geometry).
+ * block dtype - {@code Q8_0}, {@code MXFP4}, {@code Q4_0}, {@code IQ4_NL}, {@code Q4_1}, {@code
+ * Q5_0}, {@code Q5_1}, {@code Q4_K}, {@code Q5_K}, {@code Q6_K}, {@code NVFP4}, {@code Q1_0},
+ * {@code Q2_0}, {@code PQ2_0}, {@code PTQ1_0}, {@code TQ1_0}, {@code TQ2_0} - via block geometry).
  * Offsets/strides are in ELEMENTS (weights: quant elements, block-aligned) and must be
  * block-aligned.
  *
@@ -119,9 +119,12 @@ public final class MatMul {
     private static final byte[] MXFP4_VALUES = {
         0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
     };
+    static final byte[] IQ4_NL_VALUES = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
 
     // legacy-quant block geometry (GGUF wire formats; jota DataType carries the same numbers)
-    private static final int Q4_BLOCK = 32; // Q4_0/Q4_1/Q5_0/Q5_1 elements per block
+    private static final int Q4_BLOCK = 32; // Q4_0/IQ4_NL/Q4_1/Q5_0/Q5_1 elements per block
     private static final int Q4_0_BYTES = 18; // f16 scale + 16 packed nibbles
     private static final int Q4_1_BYTES = 20; // f16 delta + f16 min + 16 packed
     private static final int Q5_0_BYTES = 22; // f16 d + u32 qh + 16 packed
@@ -610,6 +613,7 @@ public final class MatMul {
                     ? dotQ8(w, wByte, x, xByte, k)
                     : scalarDotQ8(w, wByte, x, xByte, k);
         if (weightType == DataType.MXFP4) return dotMxfp4(w, wByte, x, xByte, k);
+        if (weightType == DataType.IQ4_NL) return dotIq4Nl(w, wByte, x, xByte, k);
         if (weightType == DataType.Q4_0) return dotQ4_0(w, wByte, x, xByte, k);
         if (weightType == DataType.Q4_1) return dotQ4_1(w, wByte, x, xByte, k);
         if (weightType == DataType.Q5_0) return dotQ5_0(w, wByte, x, xByte, k);
@@ -724,6 +728,42 @@ public final class MatMul {
     private static float mxfp4Scale(int value) {
         int bits = value < 2 ? 0x00200000 << value : (value - 1) << 23;
         return Float.intBitsToFloat(bits);
+    }
+
+    private static float dotIq4Nl(MemorySegment w, long wByte, MemorySegment x, long xByte, int k) {
+        if (!USE_VECTOR_API || k % Q4_BLOCK != 0)
+            return scalarDotLegacy(w, wByte, x, xByte, k, DataType.IQ4_NL);
+        FloatVector acc = FloatVector.zero(F_SPECIES);
+        ByteVector table = ByteVector.fromArray(ByteVector.SPECIES_128, IQ4_NL_VALUES, 0);
+        for (int block = 0; block < k; block += Q4_BLOCK, wByte += Q4_0_BYTES) {
+            float scale = readFloat16(w, wByte);
+            ByteVector packed =
+                    ByteVector.fromMemorySegment(
+                            ByteVector.SPECIES_128, w, wByte + 2, ByteOrder.LITTLE_ENDIAN);
+            ByteVector low = table.rearrange(packed.and((byte) 15).toShuffle());
+            ByteVector high = table.rearrange(packed.lanewise(VectorOperators.LSHR, 4).toShuffle());
+            int parts = 512 / F_SPECIES.vectorBitSize();
+            for (int part = 0; part < parts; part++) {
+                int offset = part * F_SPECIES.length();
+                acc =
+                        ((FloatVector) low.castShape(F_SPECIES, part))
+                                .mul(scale)
+                                .fma(
+                                        floatsAt(x, xByte + (long) (block + offset) * 4),
+                                        ((FloatVector) high.castShape(F_SPECIES, part))
+                                                .mul(scale)
+                                                .fma(
+                                                        floatsAt(
+                                                                x,
+                                                                xByte
+                                                                        + (long)
+                                                                                        (block + 16
+                                                                                                + offset)
+                                                                                * 4),
+                                                        acc));
+            }
+        }
+        return acc.reduceLanes(VectorOperators.ADD);
     }
 
     // ------------------------------------------------------------------
@@ -956,6 +996,14 @@ public final class MatMul {
     // get* decoders are the old getFloat bodies; scalar dot fallbacks and Convert's ->F32
     // dequant arms share them.
     // ------------------------------------------------------------------
+
+    static float getIq4Nl(MemorySegment w, long wByte, long i) {
+        long bo = wByte + i / Q4_BLOCK * Q4_0_BYTES;
+        int m = (int) (i % Q4_BLOCK);
+        int packed = Byte.toUnsignedInt(readByte(w, bo + 2 + (m & 15)));
+        int nibble = m < 16 ? (packed & 0xF) : (packed >>> 4);
+        return readFloat16(w, bo) * IQ4_NL_VALUES[nibble];
+    }
 
     static float getQ4_0(MemorySegment w, long wByte, long i) {
         long bo = wByte + i / Q4_BLOCK * Q4_0_BYTES;
@@ -1223,6 +1271,7 @@ public final class MatMul {
 
     static float getLegacy(MemorySegment w, long wByte, long i, DataType dt) {
         if (dt == DataType.Q4_0) return getQ4_0(w, wByte, i);
+        if (dt == DataType.IQ4_NL) return getIq4Nl(w, wByte, i);
         if (dt == DataType.Q4_1) return getQ4_1(w, wByte, i);
         if (dt == DataType.Q5_0) return getQ5_0(w, wByte, i);
         if (dt == DataType.Q5_1) return getQ5_1(w, wByte, i);

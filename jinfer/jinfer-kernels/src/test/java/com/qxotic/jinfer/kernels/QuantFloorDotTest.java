@@ -4,7 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import com.qxotic.format.gguf.GGMLType;
 import com.qxotic.jinfer.Segments;
+import com.qxotic.jinfer.Views;
 import com.qxotic.jota.DataType;
+import com.qxotic.jota.Shape;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
@@ -171,6 +173,62 @@ class QuantFloorDotTest {
     @Test
     void mxfp4() {
         check(GGMLType.MXFP4);
+    }
+
+    @Test
+    void iq4_nl() {
+        check(GGMLType.IQ4_NL);
+    }
+
+    @Test
+    void iq4NlDequantizesAndGathersAllNibbleCodes() {
+        byte[] expectedTable = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        float scale = 0.5f;
+        try (Arena arena = Arena.ofConfined()) {
+            // Two rows x 32 elements (2 blocks of 18 bytes): block 0 covers nibbles 0..15 in
+            // lower/upper halves, block 1 uses reverse codes and a second scale.
+            MemorySegment wSeg = arena.allocate(36, 64);
+            wSeg.set(ValueLayout.JAVA_SHORT_UNALIGNED, 0, Float.floatToFloat16(scale));
+            for (int lane = 0; lane < 16; lane++) {
+                int lo = lane;
+                int hi = (lane + 1) & 0xF;
+                wSeg.set(ValueLayout.JAVA_BYTE, 2 + lane, (byte) (lo | (hi << 4)));
+            }
+            float scale1 = -0.25f;
+            wSeg.set(ValueLayout.JAVA_SHORT_UNALIGNED, 18, Float.floatToFloat16(scale1));
+            for (int lane = 0; lane < 16; lane++) {
+                int lo = 15 - lane;
+                int hi = lane;
+                wSeg.set(ValueLayout.JAVA_BYTE, 20 + lane, (byte) (lo | (hi << 4)));
+            }
+            var table = Views.wrap(wSeg, DataType.IQ4_NL, Shape.flat(2, 1));
+            MemorySegment dstSeg = arena.allocate(32L * Float.BYTES, 64);
+            var dst = Oracles.f32View(dstSeg, 32);
+
+            Convert.copyToF32(table, 0, dst, 0, 32);
+            for (int i = 0; i < 32; i++) {
+                int code = i < 16 ? i : ((i - 16 + 1) & 0xF);
+                assertEquals(
+                        expectedTable[code] * scale, dstSeg.getAtIndex(ValueLayout.JAVA_FLOAT, i));
+            }
+
+            MemorySegment gSeg = arena.allocate(64L * Float.BYTES, 64);
+            var gDst = Oracles.f32View(gSeg, 64);
+            Convert.gatherToF32(table, new int[] {1, 0}, 0, 2, gDst, 0, 32);
+            for (int i = 0; i < 32; i++) {
+                int code = i < 16 ? (15 - i) : (i - 16);
+                assertEquals(
+                        expectedTable[code] * scale1, gSeg.getAtIndex(ValueLayout.JAVA_FLOAT, i));
+            }
+            for (int i = 0; i < 32; i++) {
+                int code = i < 16 ? i : ((i - 16 + 1) & 0xF);
+                assertEquals(
+                        expectedTable[code] * scale,
+                        gSeg.getAtIndex(ValueLayout.JAVA_FLOAT, 32 + i));
+            }
+        }
     }
 
     private static final float[] E2M1 = {

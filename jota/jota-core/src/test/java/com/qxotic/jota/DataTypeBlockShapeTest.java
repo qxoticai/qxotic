@@ -25,6 +25,7 @@ class DataTypeBlockShapeTest {
         DataType.Q6_K,
         DataType.MXFP4,
         DataType.NVFP4,
+        DataType.IQ4_NL,
         DataType.Q1_0,
         DataType.Q2_0,
         DataType.PQ2_0,
