@@ -5,11 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.qxotic.jinfer.testkit.TestModels;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -70,11 +71,15 @@ class MiniCpm5MoeRagIT {
     SimpleVectorStore store;
     ChatClient client;
 
-    @BeforeAll
-    void load() {
+    @BeforeEach
+    void ensureLoaded() {
+        if (client != null) return;
+        Path chatPath = TestModels.require(CHAT_REF);
+        Path embedPath = TestModels.require(EMBED_REF);
+        Path rerankerPath = TestModels.require(RERANKER_REF);
         chat =
                 JinferChatModel.builder()
-                        .modelPath(TestModels.require(CHAT_REF))
+                        .modelPath(chatPath)
                         .contextCapacity(8192)
                         .options(
                                 JinferChatOptions.builder()
@@ -83,20 +88,17 @@ class MiniCpm5MoeRagIT {
                                         .build())
                         .build();
         embedding =
-                JinferEmbeddingModel.builder()
-                        .modelPath(TestModels.require(EMBED_REF))
-                        .contextCapacity(1024)
-                        .build();
+                JinferEmbeddingModel.builder().modelPath(embedPath).contextCapacity(1024).build();
         reranker =
                 JinferDocumentPostProcessor.builder()
-                        .modelPath(TestModels.require(RERANKER_REF))
+                        .modelPath(rerankerPath)
                         .contextCapacity(2048)
                         .topK(1)
                         .build();
         // the verdict is a probability: an off-corpus question keeps nothing
         gate =
                 JinferDocumentPostProcessor.builder()
-                        .modelPath(TestModels.require(RERANKER_REF))
+                        .modelPath(rerankerPath)
                         .contextCapacity(2048)
                         .minScore(0.5)
                         .build();
