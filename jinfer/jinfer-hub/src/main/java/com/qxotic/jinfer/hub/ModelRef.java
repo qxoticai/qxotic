@@ -259,20 +259,25 @@ public record ModelRef(
     }
 
     /**
-     * QUANT when {@code file} is the root's {@code <model>-<QUANT>.gguf}, the model being the
-     * repository's name without its {@code -GGUF}, else null. The whole remainder is the most
-     * specific quant the name allows ({@code QAD-Q4_0}, never its {@code Q4_0}), so {@code :QUANT}
-     * loads this very file and no other ({@link ModelStore#ofQuant}). A file in a folder keeps its
-     * path, as a root file could win its quant.
+     * QUANT when {@code file} is the root's {@code <model>-<QUANT>.gguf} (or any part {@code
+     * <model>-<QUANT>-00001-of-0000N.gguf} of a split), the model being the repository's name
+     * without its {@code -GGUF}, else null. The whole remainder is the most specific quant the name
+     * allows ({@code QAD-Q4_0}, never its {@code Q4_0}), so {@code :QUANT} loads this very file and
+     * no other ({@link ModelStore#ofQuant}). A file in a folder keeps its path, as a root file
+     * could win its quant.
      */
     static String quantOf(String repo, String file) {
         String model = modelOf(repo) + "-";
         if (file.contains("/")
                 || !file.regionMatches(true, 0, model, 0, model.length())
-                || !file.regionMatches(true, file.length() - 5, ".gguf", 0, 5)) {
+                || !ModelStore.isGguf(file)) {
             return null;
         }
-        String quant = file.substring(model.length(), file.length() - 5);
+        String stem = ModelStore.stemOf(file);
+        if (stem.length() <= model.length()) {
+            return null;
+        }
+        String quant = stem.substring(model.length());
         return quant.matches("(?i)([a-z0-9]+-)?[a-z]+[0-9][a-z0-9_]*") ? quant : null;
     }
 

@@ -1,5 +1,6 @@
 package com.qxotic.jinfer.hub;
 
+import com.qxotic.format.gguf.GGUF;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.System.Logger.Level;
@@ -17,6 +18,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -28,6 +30,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /**
@@ -265,7 +268,8 @@ public final class ModelStore {
 
     /**
      * A local path or a remote ref. A ref names its host; everything else is a file on this
-     * machine. A URL is refused, naming the ref to use when it is a hub page.
+     * machine. A URL is refused, naming the ref to use when it is a hub page. For a split GGUF,
+     * every part is ensured present and part 1's path is returned.
      *
      * @throws ModelNotFoundException when it names nothing that exists or can be reached
      */
@@ -281,7 +285,7 @@ public final class ModelStore {
      */
     public String select(String ref) {
         requireRef(ref);
-        ModelRef parsed = ModelRef.parse(ref);
+        ModelRef parsed = whole(ModelRef.parse(ref));
         List<ModelSource> serving = sources.stream().filter(s -> s.supports(parsed)).toList();
         if (serving.isEmpty() || offlineSource() != null) { // no listing: the quant's last answer
             String known = selected(parsed);
@@ -306,7 +310,7 @@ public final class ModelStore {
 
     private Path resolve(String pathOrRef, Policy policy) {
         if (ModelRef.isRef(pathOrRef)) {
-            return resolveRef(ModelRef.parse(pathOrRef), policy);
+            return resolveRef(whole(ModelRef.parse(pathOrRef)), policy);
         }
         refuseUrl(pathOrRef);
         Path local = localFile(pathOrRef);
@@ -389,12 +393,13 @@ public final class ModelStore {
      * lookup order as resolve - jinfer's own cache first, then the Hugging Face hub cache - so a
      * hit here is exactly the file resolve would return without fetching. Never touches the
      * network, which is what makes it safe to call from a test or a {@code list} command. A URL is
-     * refused, as {@link #resolve} refuses it.
+     * refused, as {@link #resolve} refuses it. A split GGUF matches only when every part is
+     * present, returning part 1's path (any part may be named).
      */
     public Optional<Path> find(String pathOrRef) {
         if (ModelRef.isRef(pathOrRef)) {
             try {
-                return Optional.ofNullable(cachedFile(ModelRef.parse(pathOrRef)));
+                return Optional.ofNullable(cachedFile(whole(ModelRef.parse(pathOrRef))));
             } catch (IOException e) {
                 throw new UncheckedIOException("could not look up " + pathOrRef + ": " + why(e), e);
             }
@@ -493,7 +498,8 @@ public final class ModelStore {
      * <p>GGUF files in the shared Hugging Face hub cache are listed too, as refs - they resolve
      * without a download, whichever tool put them there, and with the default root that tool may
      * well have been jinfer itself. Only {@code .gguf} files: that cache also holds every tokenizer
-     * and config the Python stack ever fetched, none of which is a {@code --model}.
+     * and config the Python stack ever fetched, none of which is a {@code --model}. Split GGUFs
+     * collapse to one entry under part 1 with their combined size.
      */
     public List<Cached> cached() {
         return merged(ownCached(), Hub.cached(Hub.cache()));
@@ -504,8 +510,22 @@ public final class ModelStore {
      */
     static List<Cached> merged(List<Cached> own, List<Cached> hub) {
         Map<String, Cached> byRef = new TreeMap<>();
-        for (Cached c : own) byRef.putIfAbsent(c.ref(), c);
-        for (Cached c : hub) byRef.putIfAbsent(c.ref(), c);
+        for (Cached c : collapseSplits(own)) byRef.putIfAbsent(c.ref(), c);
+        for (Cached c : collapseSplits(hub)) byRef.putIfAbsent(c.ref(), c);
+        return List.copyOf(byRef.values());
+    }
+
+    /** A split is one model under its first part's name, as large as its parts together. */
+    static List<Cached> collapseSplits(List<Cached> entries) {
+        Map<String, Cached> byRef = new TreeMap<>();
+        for (Cached c : entries) byRef.putIfAbsent(c.ref(), c);
+        for (Cached c : List.copyOf(byRef.values())) {
+            String first = GGUF.splitNames(c.ref()).getFirst();
+            if (first.equals(c.ref()) || !byRef.containsKey(first)) continue;
+            byRef.remove(c.ref());
+            byRef.computeIfPresent(
+                    first, (ref, whole) -> new Cached(ref, whole.sizeBytes() + c.sizeBytes()));
+        }
         return List.copyOf(byRef.values());
     }
 
@@ -516,7 +536,7 @@ public final class ModelStore {
      * all of them frees.
      */
     public List<Cached> detached() {
-        return Hub.detached(Hub.cache());
+        return collapseSplits(Hub.detached(Hub.cache()));
     }
 
     /** One cache entry: the ref (or path) to ask for it again, and its size on disk. */
@@ -592,34 +612,47 @@ public final class ModelStore {
     }
 
     /**
-     * Deletes the one file {@link #find} returns for {@code pathOrRef}, and the folders that leaves
-     * empty. A file by path is deleted only inside this store's root: anywhere else it is the
-     * caller's. False when nothing was cached; {@link #pullAll} refreshes without removing.
+     * Deletes the one file {@link #find} returns for {@code pathOrRef} (every part on disk for a
+     * split GGUF), and the folders that leaves empty. A file by path is deleted only inside this
+     * store's root: anywhere else it is the caller's. False when nothing was cached; {@link
+     * #pullAll} refreshes without removing.
      */
     public boolean remove(String pathOrRef) {
         refuseUrl(pathOrRef);
         if (!ModelRef.isRef(pathOrRef)) {
             return removeOwnFile(pathOrRef);
         }
-        ModelRef ref = ModelRef.parse(pathOrRef);
+        ModelRef parsed = ModelRef.parse(pathOrRef);
+        ModelRef ref = whole(parsed);
         try {
-            Path cached = cachedFile(ref);
-            if (cached == null) {
+            Path first = cachedFirst(ref);
+            if (first == null && !parsed.equals(ref)) {
+                first = cachedFirst(parsed);
+            }
+            if (first == null) {
                 return false;
             }
-            if (cached.toAbsolutePath().startsWith(root)) {
-                // our flat cache: the file is the entry
-                if (!Files.deleteIfExists(cached)) return false;
-                pruneEmpty(cached.toAbsolutePath().getParent(), root);
-                return true;
-            }
-            // else the shared hub cache: only THIS entry, and its blob once nothing else links it;
-            // everything beyond that belongs to other snapshots and other tools
-            return Hub.remove(
-                    cached.toAbsolutePath().normalize(), Hub.cache().toAbsolutePath().normalize());
+            boolean removed = false;
+            for (Path part : GGUF.splitPaths(first)) removed |= removeCached(part);
+            return removed;
         } catch (IOException e) {
             throw new UncheckedIOException("could not remove " + ref + ": " + why(e), e);
         }
+    }
+
+    private boolean removeCached(Path cached) throws IOException {
+        if (cached.toAbsolutePath().startsWith(root)) {
+            // our flat cache: the file is the entry
+            if (!Files.deleteIfExists(cached)) return false;
+            pruneEmpty(cached.toAbsolutePath().getParent(), root);
+            return true;
+        }
+        // else the shared hub cache: only THIS entry, and its blob once nothing else links it;
+        // everything beyond that belongs to other snapshots and other tools
+        return Files.exists(cached, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                && Hub.remove(
+                        cached.toAbsolutePath().normalize(),
+                        Hub.cache().toAbsolutePath().normalize());
     }
 
     private boolean removeOwnFile(String path) {
@@ -629,11 +662,18 @@ public final class ModelStore {
         } catch (InvalidPathException notAPath) {
             return false;
         }
-        if (!file.startsWith(root) || !Files.isRegularFile(file)) return false;
+        if (!file.startsWith(root)) return false;
+        List<Path> parts = GGUF.splitPaths(file);
+        if (parts.stream().noneMatch(Files::isRegularFile)) return false;
         try {
-            Files.delete(file);
-            pruneEmpty(file.getParent(), root);
-            return true;
+            boolean removed = false;
+            for (Path part : parts) {
+                if (part.startsWith(root) && Files.isRegularFile(part)) {
+                    removed |= Files.deleteIfExists(part);
+                }
+            }
+            if (removed) pruneEmpty(file.getParent(), root);
+            return removed;
         } catch (IOException e) {
             throw new UncheckedIOException("could not remove " + path + ": " + why(e), e);
         }
@@ -663,7 +703,7 @@ public final class ModelStore {
                     && !ref.path().isEmpty()
                     && ref.quant() == null) {
                 Path cached = cachedExact(ref);
-                if (cached != null) return cached;
+                if (cached != null && allPartsPresent(cached)) return cached;
             }
             // Before creating lock files, requesting metadata, or touching a published entry.
             requireOnlineFor(ref.toString(), lookedIn(ref), policy);
@@ -733,6 +773,10 @@ public final class ModelStore {
         LOG.log(Level.WARNING, "{0} could not serve {1}: {2}", source, ref, e.getMessage());
     }
 
+    private record FetchContext(ModelSource source, Policy policy, String commit, boolean shared) {}
+
+    private record FetchResult(Path path, boolean fetched) {}
+
     private Path fetchPipeline(ModelRef ref, ModelSource source, Policy policy) throws IOException {
         String commit =
                 source instanceof RepositorySource repository ? repository.commitFor(ref) : null;
@@ -746,65 +790,209 @@ public final class ModelStore {
                                 commit,
                                 ref.path(),
                                 ref.quant());
-        RemoteFile file = select(downloadRef, source);
-        if (SPLIT_PART.matcher(file.path()).matches()) {
-            throw new UnsupportedOperationException(
-                    nameOf(file.path())
-                            + " is one part of a split GGUF, which jinfer cannot load. Merge the"
-                            + " parts first with llama.cpp's llama-gguf-split --merge, or pick a"
-                            + " quant that fits in one file.");
-        }
-        Path dest = pathOf(ref, file.path());
-        boolean shared =
-                hubShare
-                        && !Files.exists(dest)
-                        && source instanceof RepositorySource
-                        && ref.host().equals(ModelRef.Host.HF.name)
-                        && Hub.isSha256(file.sha256())
-                        && commit != null;
+        Selection selected = selectWithListing(downloadRef, source);
+        RemoteFile file = selected.file();
+        List<String> parts = GGUF.splitNames(file.path());
+        List<RemoteFile> partFiles =
+                parts.size() == 1 ? List.of(file) : splitFiles(ref, parts, selected.siblings());
+        boolean shared = useHubCache(ref, partFiles, commit, source);
+        var ctx = new FetchContext(source, policy, commit, shared);
         if (policy != Policy.USE_CACHE) {
-            requireSelectableIn(ref, file, folderDir(ref));
+            Path dir =
+                    shared
+                            ? under(
+                                    Hub.repoFolder(ref, Hub.cache())
+                                            .resolve("snapshots")
+                                            .resolve(commit),
+                                    parentOf(file.path()))
+                            : pathOf(ref, parentOf(file.path()));
+            requireSelectableIn(ref, file, dir);
             Fetch.announce("checking " + ref);
         }
-        if (!shared && policy == Policy.REFRESH) {
-            ModelRef exact =
-                    new ModelRef(
-                            ref.host(), ref.owner(), ref.repo(), ref.revision(), file.path(), null);
-            Path cached = cachedExact(exact);
-            if (cached != null
-                    && cached.equals(cachedFile(ref))
-                    && Fetch.matches(cached, file.sizeBytes(), file.sha256())) {
-                Fetch.announce("up to date: " + ref);
-                return cached;
+        if (partFiles.size() == 1) {
+            return fetchPart(ref, downloadRef, file, ctx, true, true).path();
+        }
+        long total = 0;
+        long remaining = 0;
+        boolean unknownSize = false;
+        int toFetch = 0;
+        for (RemoteFile part : partFiles) {
+            if (part.sizeBytes() < 0) unknownSize = true;
+            else total += part.sizeBytes();
+            if (shared) {
+                Path blob =
+                        Hub.repoFolder(ref, Hub.cache()).resolve("blobs").resolve(part.sha256());
+                if (!reusableBlob(blob, part, policy)) {
+                    toFetch++;
+                    long left = Fetch.replacementRemainingBytes(blob, part.sizeBytes());
+                    if (left < 0) unknownSize = true;
+                    else remaining += left;
+                }
+            } else {
+                Path partDest = pathOf(ref, part.path());
+                if (!reusableFlat(partDest, part, policy)) {
+                    toFetch++;
+                    long left =
+                            policy == Policy.USE_CACHE
+                                    ? Fetch.remainingBytes(partDest, part.sizeBytes())
+                                    : Fetch.replacementRemainingBytes(partDest, part.sizeBytes());
+                    if (left < 0) unknownSize = true;
+                    else remaining += left;
+                }
             }
         }
-        if (shared) {
-            Path snapshot = Hub.repoFolder(ref, Hub.cache()).resolve("snapshots").resolve(commit);
-            requireSelectableIn(ref, file, under(snapshot, parentOf(file.path())));
-            return Hub.fetchInto(
-                    ref,
-                    file,
-                    commit,
-                    Hub.cache(),
-                    (RepositorySource) source,
-                    policy == Policy.REDOWNLOAD);
+        Path spaceTarget = shared ? Hub.cache().resolve(file.path()) : pathOf(ref, file.path());
+        requireDiskSpace(spaceTarget, remaining);
+        if (toFetch > 0 && (policy != Policy.REFRESH || shared)) {
+            Fetch.announce(
+                    splitSummary(ref, partFiles.size(), toFetch, total, remaining, unknownSize));
+        }
+        boolean fetchedTail = false;
+        for (int i = 1; i < partFiles.size(); i++) {
+            RemoteFile part = partFiles.get(i);
+            fetchedTail |=
+                    fetchPart(
+                                    exact(ref, part.path()),
+                                    exact(downloadRef, part.path()),
+                                    part,
+                                    ctx,
+                                    false,
+                                    false)
+                            .fetched();
+        }
+        // the first part last, updating the HF branch ref only after every shard is present
+        return fetchPart(ref, downloadRef, partFiles.getFirst(), ctx, true, !fetchedTail).path();
+    }
+
+    static String splitSummary(
+            ModelRef ref,
+            int totalParts,
+            int toFetch,
+            long totalBytes,
+            long remainingBytes,
+            boolean unknownSize) {
+        String parts =
+                toFetch == totalParts
+                        ? totalParts + " parts"
+                        : toFetch + " of " + totalParts + " parts";
+        if (unknownSize || remainingBytes <= 0) {
+            return "download " + ref + " (" + parts + ")";
+        }
+        String size =
+                toFetch == totalParts && remainingBytes < totalBytes
+                        ? Fetch.size(remainingBytes) + " remaining"
+                        : Fetch.size(remainingBytes);
+        return "download " + ref + " (" + parts + ", " + size + ")";
+    }
+
+    private static List<RemoteFile> splitFiles(
+            ModelRef ref, List<String> parts, List<RemoteFile> siblings) {
+        List<RemoteFile> files = new ArrayList<>(parts.size());
+        for (String part : parts) {
+            files.add(
+                    siblings.stream()
+                            .filter(f -> f.path().equals(part))
+                            .findFirst()
+                            .orElseThrow(
+                                    () ->
+                                            new ModelNotFoundException(
+                                                    ref.toString(),
+                                                    ref.repoId() + " has no " + part,
+                                                    null)));
+        }
+        return files;
+    }
+
+    boolean useHubCache(ModelRef ref, List<RemoteFile> files, String commit, ModelSource source) {
+        return useHubCache(hubShare, path -> pathOf(ref, path), ref, files, commit, source);
+    }
+
+    static boolean useHubCache(
+            boolean hubShare,
+            Function<String, Path> pathOf,
+            ModelRef ref,
+            List<RemoteFile> files,
+            String commit,
+            ModelSource source) {
+        return hubShare
+                && source instanceof RepositorySource
+                && ref.host().equals(ModelRef.Host.HF.name)
+                && commit != null
+                && files.stream()
+                        .allMatch(
+                                f ->
+                                        !Files.exists(pathOf.apply(f.path()))
+                                                && Hub.isSha256(f.sha256()));
+    }
+
+    private FetchResult fetchPart(
+            ModelRef ref,
+            ModelRef downloadRef,
+            RemoteFile file,
+            FetchContext ctx,
+            boolean publish,
+            boolean announceUpToDate)
+            throws IOException {
+        Path dest = pathOf(ref, file.path());
+        if (!ctx.shared()) {
+            if (reusableFlat(dest, file, ctx.policy())) {
+                return new FetchResult(dest, false);
+            }
+            if (ctx.policy() == Policy.REFRESH) {
+                Path cached = cachedExact(exact(ref, file.path()));
+                if (cached != null
+                        && (!publish || cached.equals(cachedFile(ref)))
+                        && Fetch.matches(cached, file.sizeBytes(), file.sha256())) {
+                    if (announceUpToDate) Fetch.announce("up to date: " + ref);
+                    return new FetchResult(cached, false);
+                }
+            }
+        }
+        if (ctx.shared()) {
+            Path blob = Hub.repoFolder(ref, Hub.cache()).resolve("blobs").resolve(file.sha256());
+            boolean reused = reusableBlob(blob, file, ctx.policy());
+            Path published =
+                    Hub.fetchInto(
+                            ref,
+                            file,
+                            ctx.commit(),
+                            Hub.cache(),
+                            (RepositorySource) ctx.source(),
+                            ctx.policy() == Policy.REDOWNLOAD,
+                            publish,
+                            announceUpToDate);
+            return new FetchResult(published, !reused);
         }
         requireWritable(dest);
         requireDiskSpace(
                 dest,
-                policy == Policy.USE_CACHE
+                ctx.policy() == Policy.USE_CACHE
                         ? Fetch.remainingBytes(dest, file.sizeBytes())
                         : Fetch.replacementRemainingBytes(dest, file.sizeBytes()));
         tagCacheDirectory(root);
         Fetch.announce("download " + ref.host() + "/" + ref.repoId() + "/" + file.path());
-        if (policy == Policy.USE_CACHE) source.fetch(downloadRef, file, dest);
+        if (ctx.policy() == Policy.USE_CACHE) ctx.source().fetch(downloadRef, file, dest);
         else
             Fetch.replace(
                     dest,
                     file.sizeBytes(),
                     file.sha256(),
-                    stage -> source.fetch(downloadRef, file, stage));
-        return dest;
+                    stage -> ctx.source().fetch(downloadRef, file, stage));
+        return new FetchResult(dest, true);
+    }
+
+    private static boolean reusableFlat(Path dest, RemoteFile file, Policy policy)
+            throws IOException {
+        return policy == Policy.USE_CACHE
+                && Files.isRegularFile(dest)
+                && (file.sizeBytes() < 0 || Files.size(dest) == file.sizeBytes());
+    }
+
+    private static boolean reusableBlob(Path blob, RemoteFile file, Policy policy)
+            throws IOException {
+        return policy != Policy.REDOWNLOAD
+                && Files.isRegularFile(blob)
+                && (file.sizeBytes() < 0 || Files.size(blob) == file.sizeBytes());
     }
 
     /** An exact filename must not fall through to quant selection when it is absent. */
@@ -828,8 +1016,9 @@ public final class ModelStore {
                     .forEach(names::add);
             String selectedName = nameOf(selected.path());
             names.add(selectedName);
+            boolean quantFolder = ref.path().isEmpty() && !parentOf(selected.path()).isEmpty();
             require(
-                    selectedName.equals(selectCachedModel(ref, List.copyOf(names))),
+                    selectedName.equals(selectCachedModel(ref, List.copyOf(names), quantFolder)),
                     ref
                             + " would not uniquely select "
                             + selectedName
@@ -887,7 +1076,13 @@ public final class ModelStore {
      * failure or an empty answer means the path names nothing, and the parent's contents make the
      * menu.
      */
+    private record Selection(RemoteFile file, List<RemoteFile> siblings) {}
+
     RemoteFile select(ModelRef ref, ModelSource source) throws IOException {
+        return selectWithListing(ref, source).file();
+    }
+
+    Selection selectWithListing(ModelRef ref, ModelSource source) throws IOException {
         String location = ref.path();
         if (!location.isEmpty()) {
             String parent = parentOf(location);
@@ -896,7 +1091,7 @@ public final class ModelStore {
             for (RemoteFile file : siblings) {
                 if (nameOf(file.path()).equals(last)) {
                     require(ref.quant() == null, ModelRef.namedTwice(location, ref.quant()));
-                    return file;
+                    return new Selection(file, siblings);
                 }
             }
             String nothingThere =
@@ -916,9 +1111,80 @@ public final class ModelStore {
             if (inside.isEmpty()) {
                 throw new ModelNotFoundException(ref.toString(), nothingThere, null);
             }
-            return byQuant(ref, location, inside);
+            return new Selection(byQuant(ref, location, inside), inside);
         }
-        return byQuant(ref, "", source.list(ref, ""));
+        RepositorySource.Listing listing =
+                source instanceof RepositorySource repository
+                        ? repository.listWithFolders(ref, "")
+                        : new RepositorySource.Listing(source.list(ref, ""), null);
+        List<RemoteFile> rootFiles = listing.files();
+        List<String> rootFolders = listing.folders();
+        try {
+            return new Selection(byQuant(ref, "", rootFiles), rootFiles);
+        } catch (IllegalArgumentException rootMiss) {
+            boolean hasRootGgufs = rootFiles.stream().anyMatch(f -> isModelGguf(nameOf(f.path())));
+            if (hasRootGgufs && !(rootMiss instanceof ModelNotFoundException)) {
+                throw rootMiss;
+            }
+            String folder = quantOf(ref);
+            Selection found = null;
+            if (rootFolders != null && !rootFolders.isEmpty()) {
+                String matched =
+                        rootFolders.stream()
+                                .filter(f -> f.equals(folder))
+                                .findFirst()
+                                .orElseGet(
+                                        () ->
+                                                rootFolders.stream()
+                                                        .filter(f -> f.equalsIgnoreCase(folder))
+                                                        .findFirst()
+                                                        .orElse(null));
+                if (matched != null) found = listQuantFolder(ref, matched, source);
+                if (found == null && !hasRootGgufs && !hasSafetensors(rootFiles)) {
+                    throw new ModelNotFoundException(
+                            ref.toString(),
+                            "no "
+                                    + folder
+                                    + " in "
+                                    + ref.repoId()
+                                    + "; folders: "
+                                    + String.join(
+                                            ", ",
+                                            rootFolders.stream()
+                                                    .distinct()
+                                                    .sorted(String.CASE_INSENSITIVE_ORDER)
+                                                    .toList()),
+                            null);
+                }
+            } else {
+                found = listQuantFolder(ref, folder, source);
+                if (found == null && !folder.equals(folder.toUpperCase(Locale.ROOT))) {
+                    found = listQuantFolder(ref, folder.toUpperCase(Locale.ROOT), source);
+                }
+            }
+            if (found == null) {
+                throw rootMiss;
+            }
+            return found;
+        }
+    }
+
+    private Selection listQuantFolder(ModelRef ref, String folder, ModelSource source) {
+        List<RemoteFile> subFiles;
+        try {
+            subFiles = source.list(ref, folder);
+        } catch (IOException | IllegalArgumentException noSubfolder) {
+            return null;
+        }
+        List<RemoteFile> models =
+                subFiles.stream().filter(f -> isModelGguf(nameOf(f.path()))).toList();
+        if (models.isEmpty()) {
+            return null;
+        }
+        if (models.size() == 1) {
+            return new Selection(models.getFirst(), subFiles);
+        }
+        return new Selection(byQuant(ref, folder, subFiles), subFiles);
     }
 
     /**
@@ -961,7 +1227,7 @@ public final class ModelStore {
                         + ref.repoId()
                         + (folder.isEmpty() ? "" : "/" + folder)
                         + " - name the one you want:"
-                        + menu(ref, matches));
+                        + menu(ref, matches, files));
     }
 
     /**
@@ -969,17 +1235,15 @@ public final class ModelStore {
      * a caller waiting for twenty gigabytes of safetensors and then being told jinfer cannot open
      * them.
      */
+    private static boolean hasSafetensors(List<RemoteFile> files) {
+        return files.stream()
+                .anyMatch(f -> nameOf(f.path()).toLowerCase(Locale.ROOT).endsWith(".safetensors"));
+    }
+
     private static IllegalArgumentException noGguf(
             ModelRef ref, String folder, List<RemoteFile> files) {
-        boolean safetensors =
-                files.stream()
-                        .anyMatch(
-                                f ->
-                                        nameOf(f.path())
-                                                .toLowerCase(Locale.ROOT)
-                                                .endsWith(".safetensors"));
         String where = ref.repoId() + (folder.isEmpty() ? "" : "/" + folder);
-        if (safetensors) {
+        if (hasSafetensors(files)) {
             return new IllegalArgumentException(
                     where
                             + " has no GGUF files (it ships safetensors): convert it with"
@@ -992,8 +1256,20 @@ public final class ModelStore {
 
     // ---- the cache ----
 
-    private static final Pattern SPLIT_PART =
-            Pattern.compile(".*-\\d{5}-of-\\d{5}\\.gguf$", Pattern.CASE_INSENSITIVE);
+    private static boolean isLaterPart(String path) {
+        return !GGUF.splitNames(path).getFirst().equals(path);
+    }
+
+    /** {@code ref} with a split's later part replaced by its first: any part names the model. */
+    private static ModelRef whole(ModelRef ref) {
+        if (ref.path().isEmpty()) return ref;
+        String first = GGUF.splitNames(ref.path()).getFirst();
+        return first.equals(ref.path()) ? ref : exact(ref, first);
+    }
+
+    private static ModelRef exact(ModelRef ref, String path) {
+        return new ModelRef(ref.host(), ref.owner(), ref.repo(), ref.revision(), path, null);
+    }
 
     /**
      * Where a repository-relative file lives (or would live) in the cache: subfolders preserved, a
@@ -1083,19 +1359,40 @@ public final class ModelStore {
      * found rather than downloaded again - and with the default root, jinfer's own downloads land
      * there too ({@link Hub#fetchInto}).
      */
+    private static boolean allPartsPresent(Path first) {
+        for (Path part : GGUF.splitPaths(first)) {
+            if (!Files.isRegularFile(part)) return false;
+        }
+        return true;
+    }
+
     private Path cachedFile(ModelRef ref) throws IOException {
+        Path first = cachedFirst(ref);
+        return first != null && allPartsPresent(first) ? first : null;
+    }
+
+    /** The cached file {@code ref} names, a split's first part whether or not the rest is there. */
+    private Path cachedFirst(ModelRef ref) throws IOException {
         Path named = pathOf(ref, ref.path());
         if (!ref.path().isEmpty() && Files.isRegularFile(named)) return named;
-        Path own = cachedIn(ref, folderDir(ref));
+        Path dir = folderDir(ref);
+        Path own = cachedIn(ref, dir, false);
+        if (own == null && ref.path().isEmpty()) {
+            own = cachedIn(ref, anyCase(dir, quantOf(ref)), true);
+        }
         if (own != null) {
             return own;
         }
         Path shared = Hub.cachedPath(ref, Hub.cache());
         if (!ref.path().isEmpty() && shared != null && Files.isRegularFile(shared)) return shared;
-        return cachedIn(ref, shared);
+        Path inHub = cachedIn(ref, shared, false);
+        if (inHub == null && ref.path().isEmpty() && shared != null) {
+            inHub = cachedIn(ref, anyCase(shared, quantOf(ref)), true);
+        }
+        return inHub;
     }
 
-    private static Path cachedIn(ModelRef ref, Path dir) throws IOException {
+    private static Path cachedIn(ModelRef ref, Path dir, boolean quantFolder) throws IOException {
         if (dir == null || !Files.isDirectory(dir)) {
             return null;
         }
@@ -1106,14 +1403,15 @@ public final class ModelStore {
                             .filter(ModelStore::isModelGguf)
                             .sorted()
                             .toList();
-            String selected = selectCachedModel(ref, models);
+            String selected = selectCachedModel(ref, models, quantFolder);
             return selected == null ? null : dir.resolve(selected);
         }
     }
 
     /** The same selection rule for current lookup and the cache a pull would publish. */
-    private static String selectCachedModel(ModelRef ref, List<String> models) {
-        if (models.size() == 1 && ref.quant() == null) return models.getFirst();
+    private static String selectCachedModel(
+            ModelRef ref, List<String> models, boolean quantFolder) {
+        if (models.size() == 1 && (ref.quant() == null || quantFolder)) return models.getFirst();
         List<String> matches = ofQuant(ref, models);
         return matches.size() == 1 ? matches.getFirst() : null;
     }
@@ -1180,9 +1478,10 @@ public final class ModelStore {
         return fileName.toLowerCase(Locale.ROOT).endsWith(".gguf");
     }
 
-    /** A model file: a .gguf that is not one of a model's companions. */
+    /** A model file: a .gguf that is not one of a model's companions, nor a split's later part. */
     private static boolean isModelGguf(String fileName) {
         return isGguf(fileName)
+                && !isLaterPart(fileName)
                 && COMPANIONS.stream().noneMatch(prefix -> startsWith(fileName, prefix));
     }
 
@@ -1192,12 +1491,11 @@ public final class ModelStore {
 
     /**
      * The files among {@code names} that are {@code ref}'s quant, its {@code :QUANT} or llama.cpp's
-     * default: each ends in {@code -<QUANT>.gguf} or {@code .<QUANT>.gguf}, a split's parts too (to
-     * be refused with the merge instructions). A file named after the repository's model ({@link
-     * ModelRef#modelOf}) is its quant only when the quant is the whole rest of its name, so {@code
-     * :Q4_0} is never {@code LFM2.5-350M-QAD-Q4_0.gguf} and {@code :Q4_K} never {@code Q4_K_M}. The
-     * same rule online and in the cache, so a cached {@code QAD-Q4_0} never stands in for {@code
-     * Q4_0}.
+     * default: each ends in {@code -<QUANT>.gguf} or {@code .<QUANT>.gguf}, a split's first part
+     * too. A file named after the repository's model ({@link ModelRef#modelOf}) is its quant only
+     * when the quant is the whole rest of its name, so {@code :Q4_0} is never {@code
+     * LFM2.5-350M-QAD-Q4_0.gguf} and {@code :Q4_K} never {@code Q4_K_M}. The same rule online and
+     * in the cache, so a cached {@code QAD-Q4_0} never stands in for {@code Q4_0}.
      */
     static List<String> ofQuant(ModelRef ref, List<String> names) { // package-visible for its test
         String quant = quantOf(ref);
@@ -1205,8 +1503,14 @@ public final class ModelStore {
         return names.stream().filter(name -> isQuant(name, quant, model)).toList();
     }
 
+    private static final Pattern GGUF_SUFFIX = Pattern.compile("(?i)(-\\d{5}-of-\\d{5})?\\.gguf$");
+
+    static String stemOf(String fileName) {
+        return GGUF_SUFFIX.matcher(fileName).replaceFirst("");
+    }
+
     private static boolean isQuant(String name, String quant, String model) {
-        String stem = name.replaceFirst("(?i)(-\\d{5}-of-\\d{5})?\\.gguf$", "");
+        String stem = stemOf(name);
         int cut = stem.length() - quant.length() - 1;
         if (cut <= 0
                 || "-.".indexOf(stem.charAt(cut)) < 0
@@ -1243,27 +1547,43 @@ public final class ModelStore {
      * list dumped into a sentence. Ambiguity is always resolved by NAMING one, never by guessing,
      * so the message's job is to make naming a copy and a paste.
      */
-    private static String menu(ModelRef ref, List<RemoteFile> matches) {
-        List<RemoteFile> sorted =
+    private static String menu(ModelRef ref, List<RemoteFile> matches, List<RemoteFile> allFiles) {
+        Map<String, Long> sizeByPath = HashMap.newHashMap(allFiles.size());
+        for (RemoteFile f : allFiles) sizeByPath.put(f.path(), f.sizeBytes());
+        record Candidate(String path, long sizeBytes) {}
+        List<Candidate> sorted =
                 matches.stream()
+                        .map(f -> new Candidate(f.path(), splitSize(f, sizeByPath)))
                         .sorted(
-                                Comparator.comparingLong(RemoteFile::sizeBytes)
-                                        .thenComparing(RemoteFile::path))
+                                Comparator.comparingLong(Candidate::sizeBytes)
+                                        .thenComparing(Candidate::path))
                         .toList();
-        int width = sorted.stream().mapToInt(f -> f.path().length()).max().orElse(0);
+        int width = sorted.stream().mapToInt(c -> c.path().length()).max().orElse(0);
         StringBuilder out = new StringBuilder();
-        for (RemoteFile f : sorted) {
+        for (Candidate c : sorted) {
             out.append("\n  ")
                     .append(ref.host())
                     .append('/')
                     .append(ref.repoId())
                     .append('/')
-                    .append(f.path())
-                    .append(" ".repeat(width - f.path().length()))
+                    .append(c.path())
+                    .append(" ".repeat(width - c.path().length()))
                     .append("   ")
-                    .append(Fetch.size(f.sizeBytes()));
+                    .append(Fetch.size(c.sizeBytes()));
         }
         return out.toString();
+    }
+
+    private static long splitSize(RemoteFile file, Map<String, Long> sizeByPath) {
+        List<String> parts = GGUF.splitNames(file.path());
+        if (parts.size() <= 1) return file.sizeBytes();
+        long total = 0;
+        for (String part : parts) {
+            Long partSize = sizeByPath.get(part);
+            if (partSize == null || partSize < 0) return file.sizeBytes();
+            total += partSize;
+        }
+        return total;
     }
 
     private static String names(List<RemoteFile> files) {
@@ -1276,10 +1596,7 @@ public final class ModelStore {
      */
     static String quants(List<RemoteFile> files) {
         List<String> stems =
-                files.stream()
-                        .map(f -> nameOf(f.path()).replaceFirst("(?i)\\.gguf$", ""))
-                        .sorted()
-                        .toList();
+                files.stream().map(f -> stemOf(nameOf(f.path()))).distinct().sorted().toList();
         String first = stems.getFirst(), last = stems.getLast(); // sorted: their prefix is all's
         int shared = 0;
         while (shared < Math.min(first.length(), last.length())

@@ -153,6 +153,21 @@ class ModelRefUrlTest {
         suggests(
                 "modelscope.cn/Qwen/Qwen3-0.6B-GGUF@v1:Q8_0",
                 MS + "/file/view/v1/Qwen3-0.6B-Q8_0.gguf");
+        // Any part of a root split suggests :QUANT, and that quant selects part 1
+        FakeSource splitRepo =
+                new FakeSource("split")
+                        .serving(
+                                "",
+                                files(
+                                        "LFM2.5-350M-Q5_K_M-00001-of-00002.gguf",
+                                        "LFM2.5-350M-Q5_K_M-00002-of-00002.gguf"));
+        suggests(
+                "hf.co/LiquidAI/LFM2.5-350M-GGUF:Q5_K_M",
+                lfm + "/blob/main/LFM2.5-350M-Q5_K_M-00001-of-00002.gguf",
+                lfm + "/blob/main/LFM2.5-350M-Q5_K_M-00002-of-00002.gguf");
+        assertEquals(
+                "LFM2.5-350M-Q5_K_M-00001-of-00002.gguf",
+                ModelStore.of(root, splitRepo).select("LiquidAI/LFM2.5-350M-GGUF:Q5_K_M"));
     }
 
     @Test
@@ -164,9 +179,6 @@ class ModelRefUrlTest {
         suggests(
                 "hf.co/LiquidAI/LFM2.5-350M-GGUF/MTP/LFM2.5-350M-Q8_0.gguf",
                 lfm + "MTP/LFM2.5-350M-Q8_0.gguf");
-        suggests(
-                "hf.co/LiquidAI/LFM2.5-350M-GGUF/LFM2.5-350M-Q8_0-00001-of-00002.gguf",
-                lfm + "LFM2.5-350M-Q8_0-00001-of-00002.gguf");
         suggests(
                 "hf.co/LiquidAI/LFM2.5-350M-GGUF/LFM2.5-350M-Q8_0-imat.gguf",
                 lfm + "LFM2.5-350M-Q8_0-imat.gguf");

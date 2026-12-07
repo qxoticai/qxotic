@@ -1,5 +1,6 @@
 /** Model reference resolution and downloads. */
 module com.qxotic.jinfer.hub {
+    requires com.qxotic.format.gguf;
     requires com.qxotic.format.json;
     requires com.qxotic.jinfer.fetch;
 

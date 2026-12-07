@@ -72,12 +72,12 @@ final class AOT {
         }
         List<PreloadedFile> baked = new ArrayList<>();
         for (String entry : paths.split(File.pathSeparator)) {
-            Path path = Path.of(entry.strip());
+            Path path = GGUF.splitPaths(Path.of(entry.strip())).getFirst();
             if (!Files.isRegularFile(path)) {
                 throw new IllegalArgumentException("cannot pre-load model: " + path);
             }
             try (FileChannel fileChannel = FileChannel.open(path, StandardOpenOption.READ)) {
-                GGUF gguf = readGguf(fileChannel);
+                GGUF gguf = readModelHeader(fileChannel);
                 if (!gguf.containsKey("tokenizer.ggml.tokens")) {
                     throw new IllegalArgumentException(
                             path
@@ -103,7 +103,7 @@ final class AOT {
     }
 
     /** The header parse, exactly as {@link Models} does it on its own loads. */
-    private static GGUF readGguf(FileChannel fileChannel) throws IOException {
+    private static GGUF readModelHeader(FileChannel fileChannel) throws IOException {
         fileChannel.position(0L);
         return GGUF.read(
                 Channels.newChannel(
@@ -145,9 +145,10 @@ final class AOT {
      * {@code preloaded}, for its test.
      */
     static PreloadedFile match(List<PreloadedFile> preloaded, Path path) {
+        Path first = GGUF.splitPaths(path).getFirst();
         long size;
         try {
-            size = Files.size(path);
+            size = Files.size(first);
         } catch (IOException unreadable) {
             return null; // the real load will say what is wrong, with its own message
         }
@@ -157,12 +158,12 @@ final class AOT {
             for (PreloadedFile candidate : preloaded) {
                 // a NAME match with a size mismatch is a swapped or re-downloaded file: the
                 // preload silently missing here would just look like a slow start
-                if (candidate.fileName().equals(path.getFileName().toString())) {
+                if (candidate.fileName().equals(first.getFileName().toString())) {
                     LOG.log(
                             System.Logger.Level.WARNING,
                             "{0} is not the preloaded {1}: expected {2} bytes but the file is {3}"
                                     + " - loading it fresh",
-                            path,
+                            first,
                             candidate.fileName(),
                             candidate.fileSize(),
                             size);
@@ -171,7 +172,7 @@ final class AOT {
             }
             return null;
         }
-        try (FileChannel fileChannel = FileChannel.open(path, StandardOpenOption.READ)) {
+        try (FileChannel fileChannel = FileChannel.open(first, StandardOpenOption.READ)) {
             for (PreloadedFile candidate : sameSize) {
                 if (headerSha256(fileChannel, candidate.headerLength())
                         .equals(candidate.headerSha256())) {
@@ -185,7 +186,7 @@ final class AOT {
                 System.Logger.Level.WARNING,
                 "{0} is the same size as the preloaded {1} but its header bytes differ - loading"
                         + " it fresh",
-                path,
+                first,
                 sameSize.getFirst().fileName());
         return null;
     }
@@ -205,16 +206,17 @@ final class AOT {
      * when the file is a proven preload, built fresh otherwise.
      */
     static Tokenizer tokenizerFrom(Path path) throws IOException {
-        PreloadedFile baked = match(PRELOADED, path);
+        Path first = GGUF.splitPaths(path).getFirst();
+        PreloadedFile baked = match(PRELOADED, first);
         if (baked != null) {
             return baked.tokenizer();
         }
-        try (FileChannel fileChannel = FileChannel.open(path, StandardOpenOption.READ)) {
-            return tokenizerFrom(readGguf(fileChannel));
+        try (FileChannel fileChannel = FileChannel.open(first, StandardOpenOption.READ)) {
+            return tokenizerFrom(readModelHeader(fileChannel));
         } catch (IllegalArgumentException | EOFException e) {
             // the reader names the fault, not the file; a truncated file is not a GGUF either
             throw new IllegalArgumentException(
-                    "cannot load tokenizer from '" + path + "': " + e.getMessage(), e);
+                    "cannot load tokenizer from '" + first + "': " + e.getMessage(), e);
         }
     }
 
@@ -228,12 +230,12 @@ final class AOT {
     static LoadedModel<?> load(
             Path modelPath, Map<String, Path> companions, Path tokenizerOverride, Arena arena)
             throws IOException {
-        PreloadedFile main = match(PRELOADED, modelPath);
+        Path first = GGUF.splitPaths(modelPath).getFirst();
+        PreloadedFile main = match(PRELOADED, first);
         Tokenizer tokenizer =
                 tokenizerOverride != null
                         ? tokenizerFrom(tokenizerOverride)
                         : main == null ? null : main.tokenizer();
-        return Models.load(
-                modelPath, main == null ? null : main.gguf(), arena, companions, tokenizer);
+        return Models.load(first, main == null ? null : main.gguf(), arena, companions, tokenizer);
     }
 }

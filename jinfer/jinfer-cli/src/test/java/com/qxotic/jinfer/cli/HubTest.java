@@ -328,4 +328,106 @@ class HubTest {
         assertTrue(capture.out().contains("2.0 GB"), capture.out());
         assertTrue(lines.getLast().endsWith("  total"), lines.getLast());
     }
+
+    @Test
+    void listAndRemoveReportTotalSizeAndShortNameForSplits() throws Exception {
+        var source =
+                new ModelSource() {
+                    public boolean supports(ModelRef ref) {
+                        return true;
+                    }
+
+                    public List<RemoteFile> list(ModelRef ref, String directory) {
+                        if (!directory.isEmpty() && !directory.equals("Q8_0")) return List.of();
+                        return List.of(
+                                new RemoteFile("Q8_0/m-Q8_0-00001-of-00002.gguf", 5, null),
+                                new RemoteFile("Q8_0/m-Q8_0-00002-of-00002.gguf", 7, null));
+                    }
+
+                    public void fetch(ModelRef ref, RemoteFile file, Path into) throws IOException {
+                        Files.createDirectories(into.getParent());
+                        Files.write(into, new byte[(int) file.sizeBytes()]);
+                    }
+                };
+        ModelStore store = ModelStore.of(dir, source);
+        var pulled = new CliFixtures.Capture("");
+        assertEquals(0, Main.run(new String[] {"pull", "owner/repo:Q8_0"}, pulled.io, store));
+
+        var listing = new CliFixtures.Capture("");
+        assertEquals(0, Main.run(new String[] {"list"}, listing.io, store));
+        String listed = listing.out().replace("\r\n", "\n");
+        assertTrue(listed.contains("12 B  owner/repo:Q8_0\n"), listed);
+
+        var removed = new CliFixtures.Capture("");
+        assertEquals(0, Main.run(new String[] {"remove", "owner/repo:Q8_0"}, removed.io, store));
+        assertEquals(
+                "removed m-Q8_0-00001-of-00002.gguf (2 parts, 12 B)\n",
+                removed.out().replace("\r\n", "\n"));
+
+        // Subfolder whose split filename does not repeat -Q8_0 still shortens to owner/repo:Q8_0
+        var subSource =
+                new ModelSource() {
+                    public boolean supports(ModelRef ref) {
+                        return true;
+                    }
+
+                    public List<RemoteFile> list(ModelRef ref, String directory) {
+                        if (!directory.isEmpty() && !directory.equals("Q8_0")) return List.of();
+                        return List.of(
+                                new RemoteFile("Q8_0/model-00001-of-00002.gguf", 4, null),
+                                new RemoteFile("Q8_0/model-00002-of-00002.gguf", 5, null));
+                    }
+
+                    public void fetch(ModelRef ref, RemoteFile file, Path into) throws IOException {
+                        Files.createDirectories(into.getParent());
+                        Files.write(into, new byte[(int) file.sizeBytes()]);
+                    }
+                };
+        ModelStore subStore = ModelStore.of(dir.resolve("sub"), subSource);
+        assertEquals(
+                0,
+                Main.run(
+                        new String[] {"pull", "owner/subrepo:Q8_0"},
+                        new CliFixtures.Capture("").io,
+                        subStore));
+        var subListing = new CliFixtures.Capture("");
+        assertEquals(0, Main.run(new String[] {"list"}, subListing.io, subStore));
+        assertTrue(
+                subListing.out().replace("\r\n", "\n").contains("9 B  owner/subrepo:Q8_0\n"),
+                subListing.out());
+    }
+
+    @Test
+    void removeCleansUpOrphanedSplitPartsListedByList() throws Exception {
+        Path p2 = dir.resolve("hf.co/owner/partial/m-Q8_0-00002-of-00003.gguf");
+        Path p3 = dir.resolve("hf.co/owner/partial/m-Q8_0-00003-of-00003.gguf");
+        Files.createDirectories(p2.getParent());
+        Files.write(p2, new byte[4]);
+        Files.write(p3, new byte[6]);
+
+        ModelStore store = ModelStore.of(dir);
+        var listed = new CliFixtures.Capture("");
+        assertEquals(0, Main.run(new String[] {"list"}, listed.io, store));
+        assertTrue(
+                listed.out().contains("owner/partial/m-Q8_0-00002-of-00003.gguf (incomplete)"),
+                listed.out());
+        assertTrue(
+                listed.out().contains("owner/partial/m-Q8_0-00003-of-00003.gguf (incomplete)"),
+                listed.out());
+
+        var removed = new CliFixtures.Capture("");
+        assertEquals(
+                0,
+                Main.run(
+                        new String[] {"remove", "owner/partial/m-Q8_0-00002-of-00003.gguf"},
+                        removed.io,
+                        store),
+                removed.err());
+        assertEquals(
+                "removed owner/partial/m-Q8_0-00002-of-00003.gguf (2 parts, 10 B)\n",
+                removed.out().replace("\r\n", "\n"));
+        assertFalse(Files.exists(p2));
+        assertFalse(Files.exists(p3));
+        assertFalse(Files.exists(dir.resolve("hf.co")));
+    }
 }

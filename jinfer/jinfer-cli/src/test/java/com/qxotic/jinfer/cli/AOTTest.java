@@ -134,4 +134,28 @@ final class AOTTest {
                 assertThrows(IllegalArgumentException.class, () -> AOT.tokenizerFrom(corrupt));
         assertTrue(err.getMessage().contains("cannot load tokenizer"), err.getMessage());
     }
+
+    @Test
+    void splitSecondPartResolvesPartOneForPreloadMatchAndTokenizer(@TempDir Path dir)
+            throws Exception {
+        Path part1 = dir.resolve("model-00001-of-00002.gguf");
+        Path part2 = dir.resolve("model-00002-of-00002.gguf");
+        GGUF.write(
+                Builder.newBuilder()
+                        .putString("general.architecture", "llama")
+                        .putString("tokenizer.ggml.model", "llama")
+                        .putString("tokenizer.ggml.pre", "default")
+                        .putArrayOfString("tokenizer.ggml.tokens", new String[] {"<unk>", "hi"})
+                        .putArrayOfFloat("tokenizer.ggml.scores", new float[] {0f, 0f})
+                        .putArrayOfInteger("tokenizer.ggml.token_type", new int[] {2, 1})
+                        .build(),
+                part1);
+        GGUF.write(Builder.newBuilder().build(), part2);
+
+        List<AOT.PreloadedFile> baked = AOT.preload(part2.toString());
+        assertEquals(1, baked.size());
+        assertEquals(part1.getFileName().toString(), baked.getFirst().fileName());
+        assertSame(baked.getFirst(), AOT.match(baked, part2));
+        assertEquals(2, AOT.tokenizerFrom(part2).vocabulary().size());
+    }
 }

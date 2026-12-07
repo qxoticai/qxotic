@@ -1,5 +1,6 @@
 package com.qxotic.jinfer.cli;
 
+import com.qxotic.format.gguf.GGUF;
 import com.qxotic.jinfer.cache.FrozenBlocks;
 import com.qxotic.jinfer.hub.ModelRef;
 import com.qxotic.jinfer.hub.ModelStore;
@@ -15,9 +16,12 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
 
 /** Downloaded model files and prompt-cache inspection, using their existing storage APIs. */
 final class Hub {
+    private static final Pattern GGUF_SUFFIX = Pattern.compile("(?i)(-\\d{5}-of-\\d{5})?\\.gguf$");
+
     private Hub() {}
 
     static boolean read(Options options, Options.Args args) {
@@ -103,15 +107,25 @@ final class Hub {
                                     + " cached files; name the one to remove:"
                                     + menu(choices));
                 } else if (file.isEmpty()) {
+                    String summary = orphanSummary(store, ref);
+                    if (store.remove(ref)) {
+                        out.println(
+                                "removed " + ref + (summary == null ? "" : " (" + summary + ")"));
+                        continue;
+                    }
                     err.println("jinfer remove: " + miss(store, ref));
                 } else {
-                    long bytes = Files.size(file.get());
+                    List<Path> parts = GGUF.splitPaths(file.get());
+                    long bytes = 0;
+                    for (Path part : parts) {
+                        if (Files.isRegularFile(part)) bytes += Files.size(part);
+                    }
                     if (store.remove(ref)) {
                         out.println(
                                 "removed "
                                         + file.get().getFileName()
                                         + " ("
-                                        + humanBytes(bytes)
+                                        + sizeSummary(parts.size(), bytes)
                                         + ")");
                         continue;
                     }
@@ -177,11 +191,20 @@ final class Hub {
                         + (parsed.revision() == null ? "" : "@" + parsed.revision());
         String full = repo + "/" + parsed.path();
         Optional<Path> file = store.find(ref);
-        if (file.isEmpty() || parsed.path().contains("/")) return full;
+        if (file.isEmpty()) return full;
+        int slash = parsed.path().indexOf('/');
+        if (slash >= 0) {
+            String folder = parsed.path().substring(0, slash);
+            if (parsed.path().indexOf('/', slash + 1) < 0 && !folder.isEmpty()) {
+                String candidate = repo + ":" + folder.toUpperCase(Locale.ROOT);
+                if (file.equals(store.find(candidate))) return candidate;
+            }
+            return full;
+        }
         // first what follows the model's own name: LFM2.5-1.2B-Instruct-GGUF holds
         // LFM2.5-1.2B-Instruct-QAD-Q4_0, whose quant is QAD-Q4_0, though Q4_0 may load it too;
         // then each tail after a separator, shortest first: Q8_0, Q4_K_M
-        String stem = parsed.path().replaceFirst("(?i)\\.gguf$", "");
+        String stem = GGUF_SUFFIX.matcher(parsed.path()).replaceFirst("");
         String model = parsed.repo().replaceFirst("(?i)[-_.]gguf$", "") + "-";
         List<String> quants = new ArrayList<>();
         if (stem.regionMatches(true, 0, model, 0, model.length())) {
@@ -212,11 +235,50 @@ final class Hub {
     }
 
     static void list(ModelStore store, PrintStream out) {
-        list(store.cached(), ref -> name(store, ref), store.root(), out);
+        list(store.cached(), ref -> displayName(store, ref), store.root(), out);
         long older = store.detached().stream().mapToLong(ModelStore.Cached::sizeBytes).sum();
         if (older > 0) {
             out.printf("%10s  in older versions: 'jinfer prune' frees it%n", humanBytes(older));
         }
+    }
+
+    private static String displayName(ModelStore store, String ref) {
+        String shortName = name(store, ref);
+        return GGUF.splitNames(ref).size() > 1 && store.find(ref).isEmpty()
+                ? shortName + " (incomplete)"
+                : shortName;
+    }
+
+    private static String orphanSummary(ModelStore store, String ref) {
+        String family = splitFamily(ref);
+        if (family == null) return null;
+        int count = 0;
+        long bytes = 0;
+        for (ModelStore.Cached entry : store.cached()) {
+            if (family.equals(splitFamily(entry.ref()))) {
+                count++;
+                bytes += entry.sizeBytes();
+            }
+        }
+        return count == 0 ? null : sizeSummary(count, bytes);
+    }
+
+    private static String splitFamily(String pathOrRef) {
+        if (ModelStore.isRef(pathOrRef)) {
+            ModelRef parsed = ModelRef.parse(pathOrRef);
+            if (parsed.path().isEmpty()) return null;
+            String first = GGUF.splitNames(parsed.path()).getFirst();
+            return new ModelRef(
+                            parsed.host(),
+                            parsed.owner(),
+                            parsed.repo(),
+                            parsed.revision(),
+                            first,
+                            null)
+                    .toString()
+                    .toLowerCase(Locale.ROOT);
+        }
+        return GGUF.splitNames(pathOrRef.replace('\\', '/')).getFirst();
     }
 
     /** Deletes the files of versions no branch names, saying what each one frees. */
@@ -227,7 +289,9 @@ final class Hub {
             ModelRef ref = ModelRef.parse(entry.ref());
             out.printf(
                     "removed %s (%s), an older version from %s%n",
-                    Path.of(ref.path()).getFileName(), humanBytes(entry.sizeBytes()), ref.repoId());
+                    Path.of(ref.path()).getFileName(),
+                    sizeSummary(GGUF.splitNames(ref.path()).size(), entry.sizeBytes()),
+                    ref.repoId());
             freed += entry.sizeBytes();
         }
         out.println(freed == 0 ? "no older versions cached" : "freed " + humanBytes(freed));
@@ -268,6 +332,10 @@ final class Hub {
         } catch (IOException e) {
             throw Main.failure("cannot inspect prompt cache '" + file + "'", e);
         }
+    }
+
+    private static String sizeSummary(int parts, long bytes) {
+        return parts > 1 ? parts + " parts, " + humanBytes(bytes) : humanBytes(bytes);
     }
 
     private static String humanBytes(long bytes) {

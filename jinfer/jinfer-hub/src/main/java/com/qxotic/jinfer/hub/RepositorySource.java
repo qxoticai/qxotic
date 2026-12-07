@@ -39,8 +39,14 @@ class RepositorySource implements ModelSource {
         return ref.host().equals(host.name);
     }
 
+    record Listing(List<RemoteFile> files, List<String> folders) {}
+
     @Override
     public List<RemoteFile> list(ModelRef ref, String dir) throws IOException {
+        return listWithFolders(ref, dir).files();
+    }
+
+    Listing listWithFolders(ModelRef ref, String dir) throws IOException {
         return switch (host) {
             case HF -> listHuggingFace(ref, dir);
             case MODELSCOPE -> listModelScope(ref, dir);
@@ -120,7 +126,7 @@ class RepositorySource implements ModelSource {
     /**
      * {@code /api/models/owner/repo/tree/<rev>/<path>}: a JSON array, sha256 under {@code lfs.oid}.
      */
-    private List<RemoteFile> listHuggingFace(ModelRef ref, String path) throws IOException {
+    private Listing listHuggingFace(ModelRef ref, String path) throws IOException {
         String url =
                 base
                         + "/api/models/"
@@ -129,12 +135,19 @@ class RepositorySource implements ModelSource {
                         + ref.revisionOrDefault()
                         + (path.isEmpty() ? "" : "/" + encoded(path));
         List<RemoteFile> files = new ArrayList<>();
+        List<String> folders = new ArrayList<>();
         for (Object entry : Json.parseList(get(ref, url))) {
             if (!(entry instanceof Map<?, ?> map)) {
                 continue;
             }
-            if (!"file".equals(map.get("type"))) {
-                continue; // directories are not files; the store asks again with the folder as dir
+            Object type = map.get("type");
+            if ("directory".equals(type)) {
+                String folder = ModelStore.nameOf(str(map.get("path")));
+                if (!folder.isBlank()) folders.add(folder);
+                continue;
+            }
+            if (!"file".equals(type)) {
+                continue;
             }
             // a plain file's "oid" is a git blob sha1, not content: only LFS entries carry a
             // sha256, and every GGUF worth downloading is one
@@ -144,11 +157,11 @@ class RepositorySource implements ModelSource {
                             : null;
             files.add(new RemoteFile(str(map.get("path")), num(map.get("size")), sha256));
         }
-        return files;
+        return new Listing(files, folders);
     }
 
     /** {@code /api/v1/models/owner/repo/repo/files}: {@code Data.Files}, sha256 on every entry. */
-    private List<RemoteFile> listModelScope(ModelRef ref, String path) throws IOException {
+    private Listing listModelScope(ModelRef ref, String path) throws IOException {
         String url =
                 base
                         + "/api/v1/models/"
@@ -169,11 +182,16 @@ class RepositorySource implements ModelSource {
                                                         + url
                                                         + " - API changed?"));
         List<RemoteFile> files = new ArrayList<>();
+        List<String> folders = new ArrayList<>();
         for (Object entry : entries) {
             if (!(entry instanceof Map<?, ?> map)) {
                 continue;
             }
-            if ("blob".equals(map.get("Type"))) {
+            Object type = map.get("Type");
+            if ("tree".equals(type)) {
+                String folder = ModelStore.nameOf(str(map.get("Path")));
+                if (!folder.isBlank()) folders.add(folder);
+            } else if ("blob".equals(type)) {
                 files.add(
                         new RemoteFile(
                                 str(map.get("Path")),
@@ -181,7 +199,7 @@ class RepositorySource implements ModelSource {
                                 map.get("Sha256") instanceof String s && !s.isBlank() ? s : null));
             }
         }
-        return files;
+        return new Listing(files, folders);
     }
 
     /**

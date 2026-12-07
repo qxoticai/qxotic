@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -202,17 +203,116 @@ class ModelStoreSelectionTest {
         assertFalse(failure.getMessage().contains("jinfer"), failure.getMessage());
     }
 
+    private static FakeSource split() {
+        return new FakeSource("fake")
+                .serving(
+                        "",
+                        new RemoteFile("m-Q8_0-00001-of-00002.gguf", 1, null),
+                        new RemoteFile("m-Q8_0-00002-of-00002.gguf", 1, null),
+                        new RemoteFile("m-Q4_0.gguf", 1, null));
+    }
+
     @Test
-    void aSplitPartIsRefusedWithTheMergeInstructions(@TempDir Path root) {
+    void aQuantThatIsASplitResolvesToItsFirstPartWithEveryPartBesideIt(@TempDir Path root) {
+        Path first = ModelStore.of(root, split()).resolve("hf.co/acme/repo:Q8_0");
+
+        assertEquals("m-Q8_0-00001-of-00002.gguf", first.getFileName().toString());
+        assertTrue(Files.isRegularFile(first.resolveSibling("m-Q8_0-00002-of-00002.gguf")));
+    }
+
+    @Test
+    void anyPartOfASplitNamesTheModel(@TempDir Path root) {
+        ModelStore store = ModelStore.of(root, split());
+
+        Path first = store.resolve("hf.co/acme/repo/m-Q8_0-00002-of-00002.gguf");
+
+        assertEquals("m-Q8_0-00001-of-00002.gguf", first.getFileName().toString());
+        assertEquals(Optional.of(first), store.find("hf.co/acme/repo/m-Q8_0-00002-of-00002.gguf"));
+    }
+
+    @Test
+    void aSplitIsListedAndRemovedAsOneModel(@TempDir Path root) throws IOException {
+        ModelStore store = ModelStore.of(root, split());
+        Path first = store.resolve("hf.co/acme/repo:Q8_0");
+
+        assertEquals(
+                List.of(
+                        new ModelStore.Cached(
+                                "hf.co/acme/repo/m-Q8_0-00001-of-00002.gguf",
+                                2 * Files.size(first))),
+                store.cached().stream().filter(c -> c.ref().contains("acme/repo")).toList());
+
+        assertTrue(store.remove("hf.co/acme/repo:Q8_0"));
+        assertFalse(Files.exists(first.resolveSibling("m-Q8_0-00002-of-00002.gguf")));
+        assertFalse(Files.exists(first));
+    }
+
+    @Test
+    void aSplitMissingAPartIsNotCached(@TempDir Path root) throws IOException {
+        ModelStore store = ModelStore.of(root, split());
+        Path first = store.resolve("hf.co/acme/repo:Q8_0");
+        Files.delete(first.resolveSibling("m-Q8_0-00002-of-00002.gguf"));
+
+        assertEquals(Optional.empty(), store.find("hf.co/acme/repo:Q8_0"));
+    }
+
+    @Test
+    void aQuantSubfolderSplitResolvesAndFindsOfflineWithOneListPerPull(@TempDir Path root)
+            throws IOException {
         FakeSource source =
                 new FakeSource("fake")
-                        .serving("", new RemoteFile("m-Q8_0-00001-of-00002.gguf", 1, null));
+                        .serving("", new RemoteFile("README.md", 10, null))
+                        .serving(
+                                "Q8_0",
+                                new RemoteFile("Q8_0/m-Q8_0-00001-of-00003.gguf", 7, null),
+                                new RemoteFile("Q8_0/m-Q8_0-00002-of-00003.gguf", 7, null),
+                                new RemoteFile("Q8_0/m-Q8_0-00003-of-00003.gguf", 7, null));
+        ModelStore store = ModelStore.of(root, source);
 
+        Path first = store.resolve("hf.co/acme/repo:Q8_0");
+
+        assertEquals(root.resolve("hf.co/acme/repo/Q8_0/m-Q8_0-00001-of-00003.gguf"), first);
+        assertTrue(Files.isRegularFile(first.resolveSibling("m-Q8_0-00002-of-00003.gguf")));
+        assertTrue(Files.isRegularFile(first.resolveSibling("m-Q8_0-00003-of-00003.gguf")));
+        assertEquals(List.of("", "Q8_0"), source.requestedDirs());
+        assertEquals(Optional.of(first), ModelStore.of(root).find("hf.co/acme/repo:Q8_0"));
+        assertEquals(List.of(first), store.pullAll(List.of("hf.co/acme/repo:Q8_0"), false));
+    }
+
+    @Test
+    void quantsMenuAndLocalRemoveHandleSplits(@TempDir Path root) throws IOException {
+        assertEquals(
+                "Q4_0, Q8_0",
+                ModelStore.quants(
+                        List.of(
+                                new RemoteFile("m-Q8_0-00001-of-00003.gguf", 10, null),
+                                new RemoteFile("m-Q4_0.gguf", 5, null))));
+
+        FakeSource ambiguous =
+                new FakeSource("fake")
+                        .serving(
+                                "",
+                                new RemoteFile("b-Q8_0.gguf", 5000, null),
+                                new RemoteFile("a-Q8_0-00001-of-00002.gguf", 4000, null),
+                                new RemoteFile("a-Q8_0-00002-of-00002.gguf", 4000, null));
         var failure =
                 assertThrows(
-                        UnsupportedOperationException.class,
-                        () -> ModelStore.of(root, source).resolve("hf.co/acme/repo:Q8_0"));
-        assertTrue(failure.getMessage().contains("llama-gguf-split"), failure.getMessage());
+                        IllegalArgumentException.class,
+                        () -> ModelStore.of(root, ambiguous).resolve("hf.co/acme/repo:Q8_0"));
+        // 8000 total > 5000, so b-Q8_0.gguf sorts first in the menu
+        assertTrue(
+                failure.getMessage().indexOf("b-Q8_0.gguf")
+                        < failure.getMessage().indexOf("a-Q8_0-00001-of-00002.gguf"),
+                failure.getMessage());
+
+        Path local1 = root.resolve("legacy/m-00001-of-00002.gguf");
+        Path local2 = root.resolve("legacy/m-00002-of-00002.gguf");
+        Files.createDirectories(local1.getParent());
+        Files.writeString(local1, "a");
+        Files.writeString(local2, "b");
+        assertTrue(ModelStore.of(root).remove(local2.toString()));
+        assertFalse(Files.exists(local1));
+        assertFalse(Files.exists(local2));
     }
 
     @Test

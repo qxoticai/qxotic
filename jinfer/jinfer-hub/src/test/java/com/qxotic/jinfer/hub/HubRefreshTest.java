@@ -112,6 +112,25 @@ class HubRefreshTest {
         }
     }
 
+    @Test
+    void fetchIntoDefersBranchRefUpdateUntilFinalPart(@TempDir Path temp) throws Exception {
+        try (FileServer server = FileServer.start()) {
+            RepositorySource source = new HuggingFaceSource(URI.create(server.url("")));
+            server.serve(url(OLD), "before").serve(url(NEW), "after!");
+            Hub.fetchInto(REF, file("before"), OLD, temp, source, false, true, true);
+            Path refFile = temp.resolve("models--refresh-test--model/refs/main");
+            assertEquals(OLD, Files.readString(refFile));
+
+            Path staged =
+                    Hub.fetchInto(REF, file("after!"), NEW, temp, source, false, false, false);
+            assertEquals("after!", Files.readString(staged));
+            assertEquals(OLD, Files.readString(refFile), "ref waits for updateRef=true");
+
+            Hub.fetchInto(REF, file("after!"), NEW, temp, source, false, true, true);
+            assertEquals(NEW, Files.readString(refFile));
+        }
+    }
+
     private Path refFile() {
         return cache.resolve("models--refresh-test--model/refs/main");
     }

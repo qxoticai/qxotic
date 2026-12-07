@@ -335,6 +335,19 @@ final class Hub {
             RepositorySource source,
             boolean force)
             throws IOException {
+        return fetchInto(ref, file, commit, hubCache, source, force, true, true);
+    }
+
+    static Path fetchInto(
+            ModelRef ref,
+            RemoteFile file,
+            String commit,
+            Path hubCache,
+            RepositorySource source,
+            boolean force,
+            boolean updateRef,
+            boolean announceUpToDate)
+            throws IOException {
         Path repo = repoFolder(ref, hubCache);
         Path blob = repo.resolve("blobs").resolve(file.sha256());
         Path dest = ModelStore.under(repo.resolve("snapshots").resolve(commit), file.path());
@@ -365,10 +378,10 @@ final class Hub {
                                     source.headers()));
         }
         Path published = link(blob, dest);
-        if (!isCommit(ref.revisionOrDefault())) {
+        if (updateRef && !isCommit(ref.revisionOrDefault())) {
             writeRef(repo.resolve("refs").resolve(ref.revisionOrDefault()), commit);
         }
-        if (reuse) Fetch.announce("up to date: " + ref);
+        if (reuse && announceUpToDate) Fetch.announce("up to date: " + ref);
         return published;
     }
 
