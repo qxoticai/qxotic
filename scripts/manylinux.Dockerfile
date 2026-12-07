@@ -12,11 +12,11 @@
 ARG ARCH=x86_64
 FROM quay.io/pypa/manylinux_2_28_${ARCH}
 ARG ARCH
-# Oracle GraalVM 25.5 (JDK 25.0.5.0.3), from Oracle's GDS, which publishes no checksum: the archives' SHA-256,
+# Oracle GraalVM 25.6 (JDK 25.0.5.1), from Oracle's GDS, which publishes no checksum: the archives' SHA-256,
 # x86_64 and aarch64, are pinned here
-ARG GRAALVM=25i5/archive/graalvm-jdk-25i5-25.0.5.0.3
-ARG GRAALVM_SHA256_x86_64=90582f405cb89a825a43297cdacc7f427ce04039a249f5f0fc75c95b50600b08
-ARG GRAALVM_SHA256_aarch64=c4e423cdbf21963329d4fb7846fdc2236dcd9cb3e996484d06c3b6d363b58a83
+ARG GRAALVM=25i6/archive/graalvm-jdk-25i6-25.0.5.1
+ARG GRAALVM_SHA256_x86_64=c258365739c022ee2189bc83dac72c3627f34cb0b02668e4bd3969380ed54b69
+ARG GRAALVM_SHA256_aarch64=aa02942ba8a8860e330737919d5b77c28489fc56661d500bdb1436ab96d11799
 # Maven from the Apache archive, which keeps every release (the mirrors drop all but the current ones), its
 # SHA-512 as Apache publishes it
 ARG MAVEN=3.9.16
