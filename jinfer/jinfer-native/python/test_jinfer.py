@@ -220,7 +220,7 @@ try:
     m.chat("x", schema=dict[str, int]); ok(False, "dict[str, int] cannot be enforced")
 except jinfer.InvalidArgument as e:
     ok("dict" in str(e), f"typed open object refused: {e}")
-ok(isinstance(m.chat("A person named Ada as JSON.", schema=dict, max_tokens=40, temperature=0).parsed, dict), "schema=dict is a free-form object")
+ok(isinstance(m.chat("A person named Ada as JSON.", schema=dict, max_tokens=200, temperature=0).parsed, dict), "schema=dict is a free-form object")
 ok(m.tokenizer.decode(m.tokenizer.encode("hello world")) == "hello world", "decode inverts encode")
 # a model is this process's: a pickle or a copy would carry an address that means nothing elsewhere
 for clone in (pickle.dumps, copy.copy, lambda x: pickle.dumps(x.conversation())):
