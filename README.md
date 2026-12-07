@@ -1,20 +1,39 @@
-<h1 align="center"><a href="https://qxotic.ai">Quixotic AI</a></h1>
+<p align="center">
+  <a href="https://qxotic.ai">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/qxoticai/assets/main/qxotic/banner.png?v=4">
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/qxoticai/assets/main/qxotic/banner-light.png">
+      <img alt="Quixotic AI" src="https://raw.githubusercontent.com/qxoticai/assets/main/qxotic/banner-light.png" width="100%">
+    </picture>
+  </a>
+</p>
 
 <p align="center"><strong>AI sovereignty for the JVM</strong></p>
 
 <p align="center">
-  <a href="https://central.sonatype.com/namespace/com.qxotic"><img src="https://img.shields.io/maven-central/v/com.qxotic/jinfer-bom?label=Maven%20Central" alt="Maven Central"></a>
-  <a href="https://www.youtube.com/watch?v=S7x4DxwRnk4"><img src="https://img.shields.io/badge/Devoxx_Belgium_2026-talk-FF0000?logo=youtube&logoColor=white" alt="Devoxx Belgium 2026 talk"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License"></a>
-  <a href="https://www.graalvm.org/latest/reference-manual/native-image/"><img src="https://img.shields.io/badge/GraalVM-Native_Image-F29111?labelColor=00758F" alt="GraalVM Native Image"></a>
-  <a href="https://x.com/qxoticai"><img src="https://img.shields.io/badge/-grey?logo=X" alt="Qxotic AI on X"></a>
-  <a href="https://bsky.app/profile/qxotic.ai"><img src="https://img.shields.io/badge/-grey?logo=bluesky&logoColor=f5f5f5" alt="Qxotic AI on Bluesky"></a>
+  <a href="https://central.sonatype.com/namespace/com.qxotic"><img src="https://img.shields.io/maven-central/v/com.qxotic/jinfer-bom?style=flat-square&label=Maven%20Central&color=d1563d&labelColor=211a15" alt="Maven Central"></a>
+  <a href="https://pypi.org/project/jinfer/"><img src="https://img.shields.io/pypi/v/jinfer?style=flat-square&label=PyPI&color=d1563d&labelColor=211a15" alt="PyPI"></a>
+  <a href="https://openjdk.org/projects/jdk/25/"><img src="https://img.shields.io/badge/Java-25%2B-d1563d?style=flat-square&labelColor=211a15" alt="Java 25+"></a>
+  <a href="https://www.graalvm.org/latest/reference-manual/native-image/"><img src="https://img.shields.io/badge/GraalVM-Native_Image-d1563d?style=flat-square&labelColor=211a15" alt="GraalVM Native Image"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-d1563d?style=flat-square&labelColor=211a15" alt="Apache 2.0"></a>
+</p>
+
+<p align="center">
+  <a href="https://qxotic.ai">Website</a> ·
+  <a href="https://qxotic.ai/jinfer">Docs</a> ·
+  <a href="https://javadoc.io/doc/com.qxotic/jinfer-core">Javadoc</a> ·
+  <a href="https://qxotic.ai/#benchmarks">Benchmarks</a> ·
+  <a href="RELEASE-NOTES.md">Release Notes</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="https://x.com/qxoticai">X</a> ·
+  <a href="https://bsky.app/profile/qxotic.ai">Bluesky</a> ·
+  <a href="https://www.linkedin.com/company/quixotic-ai">LinkedIn</a>
 </p>
 
 <div align="center">
 
 Quixotic AI provides a complete, open stack for local AI on the JVM.<br>
-From tokenizers and model formats to a full inference engine with multi-modal capabilities.
+From tokenizers and model formats to a full multimodal inference engine.
 
 _No Python. No ONNX. No external services. Just_ **AI, in a jar.**
 
@@ -22,45 +41,50 @@ _No Python. No ONNX. No external services. Just_ **AI, in a jar.**
 
 ## Highlights
 
-- **Designed from first principles for the JVM.** AI runs end-to-end on the JVM. No sidecar servers, no ONNX, no IPC, no Python.
-- **Write once, accelerate everywhere.** A common tensor API for CPUs and GPUs.
-- **Optional native acceleration.** Fast matrix multiplication routines, [competitive with `llama.cpp`](https://qxotic.ai/#benchmarks).
-- **GraalVM's Native Image.** First-class support for GraalVM Native Image: self-contained binaries, with small footprint and millisecond startup.
+- **End-to-end JVM execution.** Chat, vision, audio, embeddings, reranking, decisions and speech run in-process with no sidecar server or IPC.
+- **Drop-in integrations.** First-class providers for [LangChain4j](jinfer/jinfer-langchain4j/README.md) and [Spring AI](jinfer/jinfer-spring-ai/README.md), an [OpenAI-compatible server](jinfer/jinfer-server), and [C and Python bindings](jinfer/jinfer-native/README.md).
+- **Native speed.** Pure Java Vector API fallback with optional hand-tuned CPU and Metal kernels: 2x faster prompt processing than `llama.cpp` on CPU, decode on par ([benchmarks](https://qxotic.ai/#benchmarks)).
+- **GraalVM Native Image.** Self-contained binaries with small footprint and millisecond startup.
 
-## [Quixotic: Pure Java Inference at Native Speed](https://www.youtube.com/watch?v=S7x4DxwRnk4)
+## The stack
 
-[![Watch "Quixotic: Pure Java Inference at Native Speed" at Devoxx Belgium 2026](https://img.youtube.com/vi/S7x4DxwRnk4/maxresdefault.jpg)](https://www.youtube.com/watch?v=S7x4DxwRnk4)
+| Module | Role | Summary |
+|--------|------|---------|
+| [`jinfer`](./jinfer) | Inference engine | Chat, vision, audio, embeddings, reranking, decisions and text-to-speech |
+| [`toknroll`](./toknroll) | LLM tokenization | Token-perfect tokenizers, pure Java, zero dependencies |
+| [`jam`](./jam) | Quantized matmul | Native kernels for x86, ARM and Apple Silicon, plus Vector API fallback |
+| [`jota`](./jota) | Tensor engine | Common tensor API for Java, C, CUDA, HIP, Metal, OpenCL and Mojo |
+| [`gguf`](./gguf) | GGUF reader/writer | `llama.cpp` model format, pure Java, zero dependencies |
+| [`safetensors`](./safetensors) | Safetensors reader/writer | Hugging Face model format, pure Java, zero dependencies |
 
-<p align="center"><strong>Presented at Devoxx Belgium 2026</strong></p>
+## Quick start
 
-## The Quixotic AI stack
+### Java
 
-| Module | What it is | One-liner |
-|--------|------------|-----------|
-| [`jinfer`](./jinfer) | AI inference engine | **Local AI inference for the JVM.** Chat, vision, audio, embeddings, reranking, decisions, text-to-speech |
-| [`toknroll`](./toknroll) | LLM tokenization | **Token-perfect.** Fast tokenizers for LLMs, pure Java, zero dependencies |
-| [`jam`](./jam) | Quantized matrix multiplication | **Just a matmul.** Native implementations for several CPU ISAs |
-| [`jota`](./jota) | Tensor engine | **Write once, accelerate everywhere.** Java, C, CUDA, HIP, Metal, OpenCL, Mojo |
-| [`gguf`](./gguf) | GGUF reader/writer | llama.cpp's model format, pure Java, zero dependencies |
-| [`safetensors`](./safetensors) | Safetensors reader/writer | Hugging Face's model format, pure Java, zero dependencies |
+Run a local model directly in your JVM with [LangChain4j](jinfer/jinfer-langchain4j/README.md) or [Spring AI](jinfer/jinfer-spring-ai/README.md):
 
-## Demos
-
-The demos need Java 25+ and [JBang](https://www.jbang.dev/). The first run downloads the CLI and the model.
-
-### Chat
-
-```bash
-jbang jinfer@qxoticai chat -m LiquidAI/LFM2.5-350M-GGUF:Q8_0
+```java
+try (var model = JinferChatModel.builder()
+        .model("LiquidAI/LFM2.5-350M-GGUF:Q8_0")
+        .build()) {
+    System.out.println(model.chat("Explain why 'it works on my machine' is finally a feature."));
+}
 ```
 
-### OpenAI-compatible server
+### CLI and OpenAI-compatible server
+
+Requires Java 25+ and [JBang](https://www.jbang.dev/).
+The first run downloads the CLI and the model.
 
 ```bash
+# Interactive chat
+jbang jinfer@qxoticai chat -m LiquidAI/LFM2.5-350M-GGUF:Q8_0
+
+# OpenAI-compatible server on http://localhost:54154/v1
 jbang jinfer@qxoticai server -m openbmb/MiniCPM5-2B-GGUF:Q4_K_M --context-capacity 16384
 ```
 
-Then, from another terminal, any OpenAI client works against `http://localhost:54154/v1`:
+Then any OpenAI client works against `http://localhost:54154/v1`:
 
 ```bash
 curl -s http://localhost:54154/v1/chat/completions \
@@ -74,8 +98,7 @@ curl -s http://localhost:54154/v1/chat/completions \
 </p>
 <p align="center"><sub>Live transcription with <a href="jinfer/jinfer-parakeet">jinfer-parakeet</a>, running on the JVM.</sub></p>
 
-**Try it yourself.** Run the command for your platform, start talking, and watch the words appear as you speak.
-[ffmpeg](https://ffmpeg.org/) captures the microphone:
+Pipe your microphone via [ffmpeg](https://ffmpeg.org/) and watch words appear as you speak:
 
 ```bash
 # Linux
@@ -87,19 +110,30 @@ ffmpeg -nostats -loglevel error -f avfoundation -i ":default" -ar 16000 -ac 1 -f
   | jbang jinfer@qxoticai transcribe -m mudler/parakeet-cpp-gguf/tdt-0.6b-v3-q4_k.gguf - --raw-pcm
 ```
 
-On Linux and macOS these use the system's default microphone.
-On Windows, ffmpeg has no default input, so it needs the microphone's name. List the devices first:
+<details>
+<summary>Windows (DirectShow)</summary>
+
+On Windows, ffmpeg has no default input, so list devices first:
 
 ```bat
 ffmpeg -hide_banner -list_devices true -f dshow -i dummy
 ```
 
-Then put the name of the `(audio)` entry in `audio="..."`, and run from `cmd` or PowerShell 7.4+:
+Then pass the `(audio)` device name in `audio="..."` from `cmd` or PowerShell 7.4+:
 
 ```bat
 ffmpeg -nostats -loglevel error -f dshow -i audio="Microphone (Realtek(R) Audio)" -ar 16000 -ac 1 -f s16le - ^
   | jbang jinfer@qxoticai transcribe -m mudler/parakeet-cpp-gguf/tdt-0.6b-v3-q4_k.gguf - --raw-pcm
 ```
+
+</details>
+
+## Talk
+
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=S7x4DxwRnk4"><img src="https://img.youtube.com/vi/S7x4DxwRnk4/maxresdefault.jpg" alt="Watch Quixotic: Pure Java Inference at Native Speed at Devoxx Belgium 2026" width="720"></a>
+</p>
+<p align="center"><sub><a href="https://www.youtube.com/watch?v=S7x4DxwRnk4">Quixotic: Pure Java Inference at Native Speed</a> - Devoxx Belgium 2026</sub></p>
 
 ## Build and test
 
@@ -112,7 +146,7 @@ make ci              # what a pull request runs: formatting, the suite, the corp
 ```
 
 `make help` lists the rest.
-The suites that need models or hardware are opt-in; each module's README describes how to run them.  
+The suites that need models or hardware are opt-in; each module's README describes how to run them.
 See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 ## License
