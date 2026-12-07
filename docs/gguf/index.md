@@ -74,7 +74,7 @@ import TabItem from '@theme/TabItem';
 <dependency>
     <groupId>com.qxotic</groupId>
     <artifactId>gguf</artifactId>
-    <version>0.4.0</version>
+    <version>0.4.1</version>
 </dependency>
 ```
 
@@ -82,14 +82,14 @@ import TabItem from '@theme/TabItem';
   <TabItem value="gradle" label="Gradle">
 
 ```groovy
-implementation 'com.qxotic:gguf:0.4.0'
+implementation 'com.qxotic:gguf:0.4.1'
 ```
 
   </TabItem>
   <TabItem value="mill" label="Mill">
 
 ```scala
-mvn"com.qxotic:gguf:0.4.0"
+mvn"com.qxotic:gguf:0.4.1"
 ```
 
   </TabItem>
@@ -100,6 +100,22 @@ mvn"com.qxotic:gguf:0.4.0"
 ### From a Local File
 
 ```snippet path="gguf/src/test/java/com/qxotic/format/gguf/snippets/ReadingSnippets.java" tag="read-path"
+```
+
+### A Split Model
+
+llama.cpp's `llama-gguf-split` writes a model as `<name>-00001-of-0000N.gguf` and the files numbered after it.
+`GGUF.splitPaths` takes any one of them, or a single-file model, and returns every part path in order (pure path rule, no I/O).
+The first part's header holds the model's metadata.
+
+```java
+List<Path> parts = GGUF.splitPaths(Path.of("model-00002-of-00003.gguf"));
+GGUF first = GGUF.read(parts.get(0));
+System.out.println("Architecture: " + first.getString("general.architecture"));
+for (int i = 0; i < parts.size(); i++) {
+    GGUF header = i == 0 ? first : GGUF.read(parts.get(i));
+    System.out.println(parts.get(i) + ": " + header.getTensors().size() + " tensors");
+}
 ```
 
 ### From a ByteChannel

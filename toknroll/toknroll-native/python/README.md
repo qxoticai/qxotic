@@ -5,7 +5,7 @@ Each model's own tokens, id for id, faster than Hugging Face `tokenizers` and ti
 
 [![PyPI](https://img.shields.io/pypi/v/toknroll)](https://pypi.org/project/toknroll/)
 [![Python](https://img.shields.io/pypi/pyversions/toknroll)](https://pypi.org/project/toknroll/)
-[![License](https://img.shields.io/badge/license-Apache%202.0-green)](https://github.com/qxoticai/qxotic/blob/v0.4.0/LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-green)](https://github.com/qxoticai/qxotic/blob/v0.4.1/LICENSE)
 
 ![Encoding speed on six models: toknroll ahead of Hugging Face tokenizers 1.0 rc4 and 0.23.3 and of tiktoken](https://raw.githubusercontent.com/qxoticai/qxotic/main/toknroll/toknroll-native/python/benchmarks/encode.png)
 
@@ -30,7 +30,7 @@ tokenizer.encode_batch(["Hello", "world"])       # spread over every core
 ## What it reads
 
 `toknroll.load` reads a `tokenizer.json` or its folder, a GGUF file (its header only, never the weights), or a tiktoken checkout, on disk or by Hugging Face or ModelScope reference (`owner/repo[@rev][:quant]`), fetched once and cached; a URL is refused; the error shows the reference to use instead.
-Parity is tested on the tokenizers of 19 vendors' models, Qwen, Llama, Gemma 4, gpt-oss, DeepSeek, Mistral, Granite, Kimi and [more](https://github.com/qxoticai/qxotic/blob/v0.4.0/toknroll/README.md#tested-implementations); a tokenizer toknroll cannot reproduce exactly is refused at load, never approximated.
+Parity is tested on the tokenizers of 19 vendors' models, Qwen, Llama, Gemma 4, gpt-oss, DeepSeek, Mistral, Granite, Kimi and [more](https://github.com/qxoticai/qxotic/blob/v0.4.1/toknroll/README.md#tested-implementations); a tokenizer toknroll cannot reproduce exactly is refused at load, never approximated.
 
 ## Requirements
 
@@ -49,7 +49,7 @@ Parity is tested on the tokenizers of 19 vendors' models, Qwen, Llama, Gemma 4, 
 | many texts | `encode_batch(texts)` |
 | the vocabulary | `vocabulary_size`, `token(id)`, `id(token)` |
 
-The [full API reference](https://github.com/qxoticai/qxotic/blob/v0.4.0/toknroll/toknroll-native/python/API.md) covers every call, sources, errors, the cache and the C library.
+The [full API reference](https://github.com/qxoticai/qxotic/blob/v0.4.1/toknroll/toknroll-native/python/API.md) covers every call, sources, errors, the cache and the C library.
 
 ## License
 

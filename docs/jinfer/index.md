@@ -98,12 +98,14 @@ Architecture dispatch comes from providers on the classpath.
 | Ling 3 | chat |
 | Llama family | chat (Llama, Ministral, MiniCPM, SmolLM3, Granite) |
 | MiniCPM5 MoE | chat |
+| Mistral Multimodal Embed (Clipstral) | embeddings of text, images and video (with vision companion) |
 | gpt-oss, Nemotron-H | chat |
 | Inflect | speech synthesis |
 | Kokoro 82M | speech synthesis |
 | Parakeet | speech recognition |
 
-GGUF support: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q8_0, MXFP4, NVFP4, Q1_0, Q2_0, PQ2_0, PTQ1_0, TQ1_0, TQ2_0.
+GGUF support: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, MXFP4, NVFP4, Q1_0, Q2_0, PQ2_0, PTQ1_0, TQ1_0, TQ2_0.
+Split GGUFs (`<name>-00001-of-0000N.gguf` and subsequent parts) load as one model from any shard path.
 
 ### Capability → artifact
 
@@ -132,7 +134,7 @@ Add `jinfer-models-all` for every provider, or individual `jinfer-<model>` artif
     <dependency>
       <groupId>com.qxotic</groupId>
       <artifactId>jinfer-bom</artifactId>
-      <version>0.4.0</version>
+      <version>0.4.1</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>

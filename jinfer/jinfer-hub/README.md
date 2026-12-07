@@ -17,7 +17,7 @@ A local path is used as it is, and a URL is refused; the error shows the referen
     <dependency>
       <groupId>com.qxotic</groupId>
       <artifactId>jinfer-bom</artifactId>
-      <version>0.4.0</version>
+      <version>0.4.1</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -84,6 +84,9 @@ Q8_0 matches 2 files in acme/models - name the one you want:
 ```
 
 An explicit quant never falls back to a different file.
+
+Split GGUFs (`-00001-of-0000N.gguf`, at the root or in a quant subfolder) resolve, cache, list, and remove as one model, returning part 1's path.
+Naming any part in a reference refers to the same split.
 
 ## Cache layout
 

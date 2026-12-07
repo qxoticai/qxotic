@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jinfer"
-version = "0.4.0"
+version = "0.4.1"
 description = "Local AI inference for Python: chat, vision, audio, embeddings, speech and transcription in one wheel, no server, no ML stack."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,11 +29,11 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
     "Typing :: Typed",
 ]
-dependencies = ["toknroll==0.4.0"]   # the toknroll inside libjinfer, exactly: its Python layer is bound to this library (make check-pin)
+dependencies = ["toknroll==0.4.1"]   # the toknroll inside libjinfer, exactly: its Python layer is bound to this library (make check-pin)
 
 [project.urls]
 Homepage = "https://qxotic.ai"
-Documentation = "https://github.com/qxoticai/qxotic/blob/v0.4.0/jinfer/jinfer-native/python/API.md"
+Documentation = "https://github.com/qxoticai/qxotic/blob/v0.4.1/jinfer/jinfer-native/python/API.md"
 Source = "https://github.com/qxoticai/qxotic"
 Issues = "https://github.com/qxoticai/qxotic/issues"
 

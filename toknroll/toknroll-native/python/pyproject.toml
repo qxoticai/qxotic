@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "toknroll"
-version = "0.4.0"
+version = "0.4.1"
 description = "Token-perfect LLM tokenization for Python: the model's own tokens, faster, with no dependencies."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -33,7 +33,7 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://qxotic.ai"
-Documentation = "https://github.com/qxoticai/qxotic/blob/v0.4.0/toknroll/toknroll-native/python/API.md"
+Documentation = "https://github.com/qxoticai/qxotic/blob/v0.4.1/toknroll/toknroll-native/python/API.md"
 Source = "https://github.com/qxoticai/qxotic"
 Issues = "https://github.com/qxoticai/qxotic/issues"
 

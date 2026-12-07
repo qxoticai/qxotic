@@ -1,5 +1,103 @@
 # Release notes
 
+## 0.4.1
+
+Four new model families, faster ARM kernels and a release-wide round of fixes.
+gguf, json, safetensors, jota, jam, toknroll and jinfer move to `0.4.1`, on Maven Central, PyPI and the native libraries alike; the sonames are `libtoknroll.so.0.4.1` and `libjinfer.so.0.4.1`.
+jota adds `DataType.IQ4_NL`.
+`jinfer-bom` 0.4.1 names every artifact at its version, so one import pins a coherent set.
+
+### Models
+
+- **Qwen 4.** Alibaba Qwen 4 (`jinfer-qwen4exp`, Qwen4-35B-A3B) is a chat and vision family, with its native chat template, reasoning and tool calls, and toknroll has the `qwen4` pre-tokenizer.
+  Its draft head is a separate file, attached as the `speculation` companion, and its `mmproj` as the `media` companion.
+  It matches llama.cpp.
+  It loads the GGUFs of [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (including split uploads and `IQ4_NL` tables) and [ggml-org/Qwen4-35B-A3B-GGUF-old](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF-old).
+- **MiniCPM5 MoE.** OpenBMB MiniCPM5 MoE (`jinfer-minicpm5moe`, MiniCPM5-15B-A2.5B) is a chat family, with tool calls and structured output, in LangChain4j and Spring AI too.
+- **Inkling 2 Mini.** Thinking Machines Inkling 2 Mini (`jinfer-inkling2`, architecture `inkling2_loop`) is a chat family: a 128-expert MoE whose layers 6 to 17 run three times per token, each pass over its own attention and convolution history, with a relative-position attention bias in place of rotary positions.
+  The chat template is native, with reasoning, tool calls and structured output, and toknroll has the `inkling2` pre-tokenizer.
+  With its `mmproj` as the `media` companion it reads images, each at its own size up to 4096 rows.
+  It matches llama.cpp.
+- **Mistral Multimodal Embed.** `jinfer-clipstral` embeds text, images and video in one 1024-dimensional space, from the published one-file GGUF with its `tokenizer.json` beside it, or from llama.cpp's layout with the vision towers as the `media` companion.
+  A text is read up to 8192 tokens.
+- **Ternary Bonsai 2.5.** PrismML Ternary Bonsai 2.5 27B loads in `jinfer-qwen35`, with its Hadamard rotation and untied output head.
+
+### Speed
+
+- **ARM prefill, up to 2x.** jam-native's ARM prefill runs an 8-row band that reads the GGUF's own rows: 2x for `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` and `MXFP4`, and 1.5x for `Q8_0` on a Cortex-A76.
+- **ARM decode.** The single-token kernels for `Q4_0`, `MXFP4`, `Q5_K` and `Q6_K` read GGUF rows at the speed of the packed layout, and `Q8_0` is 25% faster on one M3 core.
+- **Weights are no longer packed at load.** Packing kept a second copy of the weights and prefill no longer needs it, so it is off by default; `-Djinfer.pack=true` turns it back on, which still helps single-token decode on Apple silicon.
+- **Low-bit weights.** Metal runs prefill for `Q2_0`, `PQ2_0` and `PTQ1_0`, and the `PTQ1_0` decode dot on x86 is faster, which puts Ternary Bonsai's generation ahead of PrismML's llama.cpp fork where it had trailed it.
+- **More CPUs take the fast paths.** AVX-512 hosts without VNNI run the 8-row AVX2 band for `Q8_0`, `Q5_0` and `Q4_0`, and ARMv8.0 CPUs without dotprod get the `F16` and `BF16` dense kernels.
+- **Single-token decode.** BailingMoe3, Laguna, Nemotron-H and Qwen 3.5 decode through the decode attention kernel in place of the prefill one, and the MoE dispatch and the norms skip their batch machinery for one row.
+- **The CLI uses its preloaded headers.** The native command parsed a model's GGUF header again on every load, where only the tokenizer came from the image.
+
+### Chat, tools and grammars
+
+- **Tool arguments take their declared types.** A string argument whose schema type is not `string` becomes the JSON or Python literal it spells, `3`, `True` or `[{'name': 'Ada'}]`, for every caller of the chat engine; LangChain4j alone had unwrapped stringified arrays and objects.
+  Declared strings, undeclared arguments and text that does not parse stay as written.
+- **A constrained reply ends where its grammar does.** When a grammar segment may stop, only what can follow it is allowed: an unbounded grammar no longer runs to the token limit, and a stray call opener no longer surfaces as text.
+- **A repetition after a literal repeats the literal.** In GBNF, `"ab"+` accepts `abab` and refuses `abb`, as in llama.cpp; it had bound to the last byte.
+  A `{min,max}` above 4096 and a grammar that compiles past 262144 slots are refused.
+- **MiniCPM5 ends its turn on `<|im_end|>`,** and a CDATA tool argument holding `]]>` is read whole.
+- **Thinking that shares its close with the reply.** A model whose reasoning ends with the marker that ends the message, as Inkling 2's does, can be asked not to think without losing the way to end its reply.
+  With tool calls disabled, a reply no longer writes a made-up call as text.
+- **Templates.** Jinja has the `float` filter, `}}` inside a dict literal no longer ends an expression, and special-token spellings are scrubbed from tool-call arguments after they are parsed, map keys included.
+  `tojson` indents above 64, a `range()` above 100000 elements and macro recursion past 64 levels are refused.
+- **Samplers survive degenerate logits.** All `-Infinity` or all `NaN` picks token 0 where it failed, and top-K never picks a masked token.
+
+### Fixes in the models
+
+- **Gemma 4 speculation past the sliding window.** A rejected draft left the attention ring slots it had overwritten, which corrupted the history of the sliding-window layers; they are restored.
+- **Fresh states start from zero.** LFM2, LFM3 and Nemotron-H zero their recurrent buffers, where an arena handing out used memory gave a state garbage to start from.
+- **Qwen 3.5.** Targeted logits on a MoE model with a batch capacity under the embedding width never advanced, and a quantized shared-expert gate was wrapped at the wrong size.
+- **Parakeet streaming** no longer frees its buffer under a decode on another thread.
+- **Inflect 2** read a longer utterance's leftover durations for the last token of a shorter one.
+- **Attention past 2^31 elements.** KV-cache offsets are computed in 64 bits.
+- **`PTQ1_0`** rows whose width is not a multiple of the block no longer read past the row.
+- **Cached scoring.** A `Batch.score` batch partly served from the cache lost its per-position outputs, and causal and bidirectional embedding batches over the same rows could take each other's cached state.
+
+### Formats and tokenizers
+
+- **Split GGUFs.** A model that llama.cpp's `llama-gguf-split` wrote as `<name>-00001-of-0000N.gguf` and the files after it loads as one model, from any of its parts.
+  A quant that is a split downloads whole, and `list`, `find` and `remove` treat it as one model.
+  In `gguf`, `GGUF.splitNames(String)` and `GGUF.splitPaths(Path)` resolve a shard name or path to every part's path in order; `GGUF` remains one file.
+  For provider authors, `ModelProvider`'s load methods no longer take a `FileChannel`, speech excepted: they take the header and the model's path, and `ModelLoader.loadTensors(path, gguf, arena)` maps every part.
+- **gguf.** A string or an array longer than the file fails at once as truncated, before anything is allocated, and a stream is read as it arrives, so a corrupt header cannot ask for gigabytes.
+- **json.** A decimal past `double`'s range is an error where one is parsed as `double`, `\u` escapes take ASCII hex digits only, and an error shows 80 characters either side of its position, not the whole line.
+- **safetensors.** A negative dimension, a tensor named `__metadata__` and a tensor name written twice are refused.
+- **toknroll.** SentencePiece BPE no longer merges text into a byte or control token; the tiktoken splitters decode UTF-8 strictly, each invalid byte one `U+FFFD`; and the vectorized encoder no longer matches a longer vocabulary entry on a shared prefix.
+  A tiktoken `pat_str` written as adjacent raw strings loads, which Qwen/Qwen4-35B-A3B needs.
+  A revision is checked like every other path segment of the cache.
+  Concurrent `fork()`s no longer clear each other's guard in libtoknroll, and Python's `Tokenizer.close()` is safe from two threads.
+  Qwen 4 from its repository matches tiktoken, and Inkling 2's GGUF matches llama.cpp.
+
+### jam
+
+- **Results must be writable and reachable.** `mm` refuses a read-only result segment, and a confined segment owned by another thread, by name.
+- **The bundled library is verified at every load.** jam-native checks the cached `libjam` against its SHA-256 and unpacks it again when it is missing, a symlink or different; without a writable cache it goes to a private temporary directory.
+- **Tiny activations and extreme scale bytes.** `Q8_0` blocks under 128/`FLT_MAX` count as zero, where the reciprocal overflowed; an `NVFP4` scale byte of `0xFF` is zero as `0x7F` is.
+- **A task that throws stops the product.** With a host `JAM.Parallel`, the remaining fan-outs are skipped and the exception is thrown again.
+- **jam-vector's `Q8_0` register tiles are gone,** and with them `-Djam.vector.q8`, `tile`, `seqTile` and `rowTile`; `Q8_0` prefill takes the band.
+
+### Downloads, media and the server
+
+- **Tokens stay home.** The hub never sends a token to an `http://` endpoint, and the `hf auth login` token file only to Hugging Face itself.
+  A redirect to another origin drops `Cookie` and `Proxy-Authorization` with `Authorization`, and a refused header no longer prints its value.
+- **Proxies.** A proxy variable's default port is 80 for `http` and 443 for `https`, where it was 8080, and its host is not resolved when the variable is read.
+- **curl is bounded.** Header lines, header counts and its error output have limits, the connect timeout never exceeds the transfer's, and curl is stopped on every failure.
+  A read cut by the deadline says the transfer did not finish in time, not `closed`.
+- **The cache cannot be led outside itself.** A cached ref that names a path is ignored, and removing a file never follows a link out of the repository's blobs.
+- **ffmpeg reads files only.** Every ffmpeg, ffprobe and ffplay call pins its protocols and takes paths as `file:` URLs, so a file name shaped like an option or a URL is a file name.
+  An image is at most 4096 by 4096 pixels, `framesAt` takes at most 256 timestamps, and a tool past its output limit is stopped at once.
+- **Video length is the video's.** `VideoCodec.totalDuration` reads the video stream's duration, so an audio track that outlasts the picture no longer hides the last frame.
+- **Server.** With a queue capacity of 0 a request right after another was refused as full; one in flight plus the queue are admitted.
+  `/v1/audio/transcriptions` keeps the audio's own sample rate, and a bad request is a 400.
+- **Spring AI** refuses every media URI that is not a local file, where only `http` ones were refused, and `stream()` prepares its request once.
+  **LangChain4j** renders a recursive `$ref` schema without recursing.
+- **Decisions.** A predicate reads a row of two or more probabilities, and answers refuse probabilities outside 0 to 1.
+- **CLI.** `--with tokenizer=` given twice is a usage error, and the live transcription display no longer fails when its word list shrinks.
+
 ## 0.4.0
 
 Maven Central, PyPI, the native libraries and their archives all carry `0.4.0`; the libraries' sonames are `libtoknroll.so.0.4.0` and `libjinfer.so.0.4.0`.
@@ -26,10 +124,6 @@ The native libraries, the jinfer command and the wheels are built with Oracle Gr
   A header that is not UTF-8, and a shape or offset written as `1.0` or `1e0`, are refused, as upstream refuses them.
 - **jinfer-fetch, new.** `com.qxotic:jinfer-fetch` is the HTTP GET jinfer-hub, toknroll-hf and toknroll-gguf download through, on Java 11 with no dependencies: the JDK's `HttpClient`, or `curl` as a process in native images, which then carry no TLS stack.
   It reads the proxy variables as curl does, `https_proxy` and `no_proxy` in either case and `http_proxy` only in lowercase, and a redirect to another host drops the `Authorization` header.
-- **Inkling 2 Mini.** Thinking Machines Inkling 2 Mini (`jinfer-inkling2`, architecture `inkling2_loop`) is a chat family: a 128-expert MoE whose layers 6 to 17 run three times per token, each pass over its own attention and convolution history, with a relative-position attention bias in place of rotary positions.
-  The chat template is native, with reasoning, tool calls and structured output, and toknroll has the `inkling2` pre-tokenizer.
-  With its `mmproj` as the `media` companion it reads images, each at its own size up to 4096 rows.
-  It matches llama.cpp.
 - **PrismML Ternary Bonsai 2.** `Q2_0` and PrismML's `PQ2_0` and `PTQ1_0` load across gguf, jota, jam and jinfer, and the Qwen3.5 port applies Bonsai's `prism.hadamard` rotation, so Ternary Bonsai 2 runs in all three, images included.
   Checkpoints with an MTP head and a Hadamard rotation are refused.
 - **Faster quantized matrix products in jam-native.** On AVX-512-VNNI CPUs prefill runs 8 to 13% faster end to end (LFM2.5-2.6B, 512 tokens, 16 threads), and calls of 3 to 7 tokens run twice as fast in the `Q4_0`, `Q5_0` and `MXFP4` kernels.

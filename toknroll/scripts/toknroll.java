@@ -1,8 +1,8 @@
 ///usr/bin/env jbang "$0" "$@" ; exit $?
 //JAVA 25+
-//DEPS com.qxotic:toknroll-gguf:0.4.0
-//DEPS com.qxotic:toknroll-hf:0.4.0
-//DEPS com.qxotic:jinfer-hub:0.4.0
+//DEPS com.qxotic:toknroll-gguf:0.4.1
+//DEPS com.qxotic:toknroll-hf:0.4.1
+//DEPS com.qxotic:jinfer-hub:0.4.1
 //DEPS info.picocli:picocli:4.7.7
 //DEPS info.picocli:picocli-codegen:4.7.7
 //JAVAC_OPTIONS -proc:full
@@ -25,7 +25,7 @@ import picocli.CommandLine.Option;
 
 @Command(
         name = "toknroll",
-        version = "toknroll 0.4.0",
+        version = "toknroll 0.4.1",
         description = "Tokenize text or decode token IDs with Hugging Face / ModelScope / GGUF tokenizers")
 class toknroll implements Callable<Integer> {
 

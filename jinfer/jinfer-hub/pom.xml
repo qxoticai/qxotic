@@ -5,7 +5,7 @@
   <parent>
     <groupId>com.qxotic</groupId>
     <artifactId>jinfer-parent</artifactId>
-    <version>0.4.0</version>
+    <version>0.4.1</version>
   </parent>
 
   <artifactId>jinfer-hub</artifactId>
@@ -19,6 +19,11 @@
   </properties>
 
   <dependencies>
+    <!-- Pure split-filename helpers (zero transitive dependencies). -->
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>gguf</artifactId>
+    </dependency>
     <!-- The repository listing APIs. No inference dependency on purpose: this module is a
          downloader, and nothing here may drag the engine onto a classpath that only wants files. -->
     <dependency>

@@ -5,7 +5,7 @@ Chat, vision, audio, embeddings, reranking, speech and transcription from one wh
 
 [![PyPI](https://img.shields.io/pypi/v/jinfer)](https://pypi.org/project/jinfer/)
 [![Python](https://img.shields.io/pypi/pyversions/jinfer)](https://pypi.org/project/jinfer/)
-[![License](https://img.shields.io/badge/license-Apache%202.0-green)](https://github.com/qxoticai/qxotic/blob/v0.4.0/LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-green)](https://github.com/qxoticai/qxotic/blob/v0.4.1/LICENSE)
 
 ```sh
 pip install jinfer
@@ -68,8 +68,8 @@ GGUF models, `Q8_0` recommended, of these families:
 | `Speaker` | `speak(text)`: PCM, or `.save("out.wav")` |
 | `Transcriber` | `transcribe("speech.wav")`: `.text` and timed `.words` |
 
-The [full API reference](https://github.com/qxoticai/qxotic/blob/v0.4.0/jinfer/jinfer-native/python/API.md) covers every option, conversations, errors, threads and the C library.
-The [comparison](https://github.com/qxoticai/qxotic/blob/v0.4.0/docs/jinfer/python-comparison.md) sets jinfer beside ollama, transformers and llama-cpp-python, use case by use case.
+The [full API reference](https://github.com/qxoticai/qxotic/blob/v0.4.1/jinfer/jinfer-native/python/API.md) covers every option, conversations, errors, threads and the C library.
+The [comparison](https://github.com/qxoticai/qxotic/blob/v0.4.1/docs/jinfer/python-comparison.md) sets jinfer beside ollama, transformers and llama-cpp-python, use case by use case.
 
 ## License
 
