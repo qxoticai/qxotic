@@ -1230,10 +1230,7 @@ public final class Lfm2
     // === Loading ===
 
     public static Lfm2 loadModel(Path ggufPath, Arena arena) throws IOException {
-        try (FileChannel fileChannel = FileChannel.open(ggufPath, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(fileChannel, ggufPath.toString());
-            return loadModel(fileChannel, gguf, arena);
-        }
+        return loadModel(ggufPath, ModelLoader.readModelHeader(ggufPath), arena, null);
     }
 
     /** Loads the text backbone and its LFM2 vision sidecar into {@code arena}. */
@@ -1263,25 +1260,17 @@ public final class Lfm2
         }
     }
 
-    public static Lfm2 loadModel(FileChannel fileChannel, GGUF gguf, Arena arena)
-            throws IOException {
-        return loadModel(fileChannel, gguf, arena, null);
-    }
-
     /**
      * As above with a caller-supplied tokenizer; null = the GGUF's own (toknroll's builtin
      * registrations, with the {@code -Dtoknroll.gguf.pre.*} escape hatch applied at build).
      */
-    public static Lfm2 loadModel(
-            FileChannel fileChannel, GGUF gguf, Arena arena, Tokenizer tokenizer)
+    public static Lfm2 loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
             throws IOException {
         if (tokenizer == null) {
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         }
         Configuration config = readConfiguration(gguf, tokenizer.vocabulary().size());
-
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(fileChannel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         return new Lfm2(config, tokenizer, loadWeights(tensors, config));
     }
 

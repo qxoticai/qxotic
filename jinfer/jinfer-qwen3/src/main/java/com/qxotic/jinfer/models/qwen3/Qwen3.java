@@ -42,9 +42,7 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -660,25 +658,15 @@ public final class Qwen3
             MemoryView<MemorySegment> wcls) {}
 
     public static Qwen3 loadModel(Path ggufPath, Arena arena) throws IOException {
-        try (FileChannel fileChannel = FileChannel.open(ggufPath, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(fileChannel, ggufPath.toString());
-            return loadModel(fileChannel, gguf, arena);
-        }
+        return loadModel(ggufPath, ModelLoader.readModelHeader(ggufPath), arena, null);
     }
 
-    public static Qwen3 loadModel(FileChannel fileChannel, GGUF gguf, Arena arena)
-            throws IOException {
-        return loadModel(fileChannel, gguf, arena, null);
-    }
-
-    public static Qwen3 loadModel(
-            FileChannel fileChannel, GGUF gguf, Arena arena, Tokenizer tokenizer)
+    public static Qwen3 loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
             throws IOException {
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         Configuration config = readConfiguration(gguf, tokenizer.vocabulary().size());
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(fileChannel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         return new Qwen3(config, tokenizer, loadWeights(tensors, config));
     }
 

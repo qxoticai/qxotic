@@ -8,7 +8,6 @@ import com.qxotic.jinfer.Arenas;
 import com.qxotic.jinfer.Transcription;
 import com.qxotic.jinfer.TranscriptionStream;
 import com.qxotic.jinfer.Workspace;
-import com.qxotic.jinfer.kernels.ModelLoader;
 import com.qxotic.jinfer.testkit.SystemProperty;
 import com.qxotic.jota.memory.MemoryArena;
 import java.io.IOException;
@@ -19,7 +18,6 @@ import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -50,9 +48,7 @@ final class Fixtures {
 
     /** Loads a Parakeet checkpoint into {@code arena}. */
     static Parakeet load(Path model, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(model, StandardOpenOption.READ)) {
-            return Parakeet.load(channel, ModelLoader.readGguf(channel, model.toString()), arena);
-        }
+        return Parakeet.load(model, arena);
     }
 
     /** Runs {@code body} on a workspace that lives for this call only. */

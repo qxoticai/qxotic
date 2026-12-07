@@ -294,9 +294,9 @@ class ModelsTest {
 
         for (Executable load :
                 List.<Executable>of(
-                        () -> speechOnly.loadLanguage(null, gguf, none, null, Map.of(), null),
-                        () -> speechOnly.loadEmbedder(null, gguf, none, null, null),
-                        () -> speechOnly.loadReranker(null, gguf, none, null, null),
+                        () -> speechOnly.loadLanguage(gguf, none, null, Map.of(), null),
+                        () -> speechOnly.loadEmbedder(gguf, none, null, null),
+                        () -> speechOnly.loadReranker(gguf, none, null, null),
                         () -> speechOnly.loadSpeech(null, gguf, none, null, Map.of()))) {
             var refused = assertThrows(ModelProvider.IncompatibleModelException.class, load);
             assertTrue(
@@ -338,6 +338,16 @@ class ModelsTest {
                     UnsupportedOperationException.class,
                     () -> Models.loadSpeech(channel, split, 0, 0, file, Arena.global(), Map.of()));
         }
+    }
+
+    @Test
+    void modelSeedOfSplitChangesWhenLaterPartChanges(@TempDir Path dir) throws Exception {
+        Path p1 = Files.writeString(dir.resolve("m-00001-of-00002.gguf"), "header");
+        Path p2 = Files.writeString(dir.resolve("m-00002-of-00002.gguf"), "weights-a");
+        ContentKey before = Models.modelSeed(p1);
+        assertEquals(before, Models.modelSeed(p2));
+        Files.writeString(p2, "weights-b");
+        assertNotEquals(before, Models.modelSeed(p1));
     }
 
     private static LoadedModel<?> loadedModel(ContentKey seed) {

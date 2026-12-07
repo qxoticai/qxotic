@@ -15,7 +15,7 @@ import com.qxotic.jota.memory.MemoryView;
 import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import java.nio.channels.FileChannel;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -102,12 +102,16 @@ public final class Parakeet
         this.name = name;
     }
 
-    public static Parakeet load(FileChannel channel, GGUF gguf, Arena arena) throws IOException {
+    public static Parakeet load(Path path, Arena arena) throws IOException {
+        return load(path, ModelLoader.readModelHeader(path), arena);
+    }
+
+    public static Parakeet load(Path path, GGUF gguf, Arena arena) throws IOException {
         String architecture = gguf.getValue(String.class, "general.architecture");
         if (!ARCHITECTURE.equals(architecture))
             throw new IllegalArgumentException(
                     "expected general.architecture=parakeet but was '" + architecture + "'");
-        Tensors tensors = new Tensors(ModelLoader.loadTensors(channel, gguf, arena));
+        Tensors tensors = new Tensors(ModelLoader.loadTensors(path, gguf, arena));
         ParakeetEncoder encoder = ParakeetEncoder.load(gguf, tensors);
         ParakeetTdt decoder = ParakeetTdt.load(gguf, tensors);
         Configuration configuration =

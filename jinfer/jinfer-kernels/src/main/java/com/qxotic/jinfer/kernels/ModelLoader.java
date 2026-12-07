@@ -1,6 +1,7 @@
 package com.qxotic.jinfer.kernels;
 
 import com.qxotic.format.gguf.GGUF;
+import com.qxotic.format.gguf.GGUFFormatException;
 import com.qxotic.format.gguf.TensorEntry;
 import com.qxotic.jinfer.Arenas;
 import com.qxotic.jinfer.Views;
@@ -17,10 +18,19 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Shared GGUF loading support: parses metadata, memory-maps tensor data read-only, and exposes each
@@ -33,6 +43,18 @@ import java.util.Optional;
 public final class ModelLoader {
 
     private ModelLoader() {}
+
+    /**
+     * The model's metadata: the header of {@code path}, or of the first part when {@code path} is
+     * any part of a split.
+     */
+    public static GGUF readModelHeader(Path path) throws IOException {
+        Objects.requireNonNull(path, "path");
+        Path first = GGUF.splitPaths(path).getFirst();
+        try (FileChannel channel = FileChannel.open(first, StandardOpenOption.READ)) {
+            return readGguf(channel, first.toString());
+        }
+    }
 
     /**
      * Parses the GGUF metadata (com.qxotic:gguf) from the channel, leaving its position past the
@@ -73,7 +95,121 @@ public final class ModelLoader {
      */
     public static Map<String, MemoryView<MemorySegment>> loadTensors(
             FileChannel fileChannel, GGUF gguf, Arena arena) throws IOException {
+        // one part alone would load as a model missing most of its weights
+        if (splitLong(gguf, "split.count") > 1)
+            throw new IllegalArgumentException(
+                    "a split GGUF's tensors are in "
+                            + splitLong(gguf, "split.count")
+                            + " files: load them with loadTensors(Path, GGUF, Arena)");
         return loadTensors(fileChannel, gguf.getTensorDataOffset(), gguf.getTensors(), arena);
+    }
+
+    /**
+     * Memory-maps every tensor of the model {@code path} belongs to: the file's, or those of every
+     * part when it is any part of a split. {@code gguf} is the model's header, as {@link
+     * #readModelHeader(Path)} returns it, and is not read again.
+     *
+     * @throws IllegalArgumentException for a confined arena, or for the header of a later part
+     */
+    public static Map<String, MemoryView<MemorySegment>> loadTensors(
+            Path path, GGUF gguf, Arena arena) throws IOException {
+        Objects.requireNonNull(path, "path");
+        Objects.requireNonNull(gguf, "gguf");
+        requireVectorApi();
+        Arenas.requireCrossThread(arena);
+        List<Path> partPaths = GGUF.splitPaths(path);
+        int count = partPaths.size();
+        int given = partPaths.indexOf(path);
+        long statedCount = splitLong(gguf, "split.count");
+        if (given > 0 && splitLong(gguf, "split.no") == given)
+            throw new IllegalArgumentException(
+                    "gguf is the header of "
+                            + path.getFileName()
+                            + ", not the model's: pass what readModelHeader(path) returns");
+        if (count == 1 && statedCount > 1)
+            throw new GGUFFormatException(
+                    path
+                            + " is part "
+                            + (splitLong(gguf, "split.no") + 1)
+                            + " of "
+                            + statedCount
+                            + " but its name does not say so: a split's files are named"
+                            + " <name>-00001-of-0000N.gguf");
+        List<GGUF> partGgufs = readSplitHeaders(path, partPaths, gguf);
+        // a file alone that states no split has nothing to agree with
+        if (count > 1 || statedCount == 1) validateSplit(partPaths, partGgufs);
+        Map<String, MemoryView<MemorySegment>> tensors = new HashMap<>();
+        for (int i = 0; i < count; i++) {
+            Path partPath = partPaths.get(i);
+            GGUF partGguf = partGgufs.get(i);
+            try (FileChannel channel = FileChannel.open(partPath, StandardOpenOption.READ)) {
+                requireComplete(partGguf, channel.size(), partPath.toString());
+                tensors.putAll(
+                        loadTensors(
+                                channel,
+                                partGguf.getTensorDataOffset(),
+                                partGguf.getTensors(),
+                                arena));
+            }
+        }
+        return tensors;
+    }
+
+    private static List<GGUF> readSplitHeaders(Path path, List<Path> partPaths, GGUF firstGguf)
+            throws IOException {
+        int count = partPaths.size();
+        List<GGUF> partGgufs = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            Path partPath = partPaths.get(i);
+            if (count > 1 && !Files.exists(partPath))
+                throw new NoSuchFileException(
+                        partPath.toString(),
+                        null,
+                        "a part of " + path.getFileName() + "'s split is missing");
+            partGgufs.add(i == 0 ? firstGguf : GGUF.read(partPath));
+        }
+        return partGgufs;
+    }
+
+    private static void validateSplit(List<Path> partPaths, List<GGUF> partGgufs)
+            throws GGUFFormatException {
+        int count = partPaths.size();
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < count; i++) {
+            Path partPath = partPaths.get(i);
+            GGUF partGguf = partGgufs.get(i);
+            if (splitLong(partGguf, "split.no") != i || splitLong(partGguf, "split.count") != count)
+                throw new GGUFFormatException(
+                        partPath
+                                + " says it is part "
+                                + (splitLong(partGguf, "split.no") + 1)
+                                + " of "
+                                + splitLong(partGguf, "split.count"));
+            for (TensorEntry tensor : partGguf.getTensors())
+                if (!seen.add(tensor.name()))
+                    throw new GGUFFormatException(
+                            partPath
+                                    + " holds tensor "
+                                    + tensor.name()
+                                    + ", as an earlier part does");
+        }
+        long stated = splitLong(partGgufs.getFirst(), "split.tensors.count");
+        if (stated != seen.size())
+            throw new GGUFFormatException(
+                    partPaths.getFirst()
+                            + " states "
+                            + stated
+                            + " tensors, its "
+                            + count
+                            + " parts hold "
+                            + seen.size());
+    }
+
+    private static long splitLong(GGUF gguf, String key) {
+        Object value = gguf.getValueOrDefault(Object.class, key, null);
+        if (value instanceof Short s) return Short.toUnsignedLong(s);
+        if (value instanceof Byte b) return Byte.toUnsignedLong(b);
+        return value instanceof Number n ? n.longValue() : 0;
     }
 
     /**

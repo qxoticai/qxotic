@@ -8,7 +8,6 @@ import com.qxotic.jinfer.llm.SpecialTokens;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
@@ -27,14 +26,9 @@ public final class MellumProvider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
-        Mellum model = Mellum.loadModel(channel, gguf, arena, tokenizer);
+        Mellum model = Mellum.loadModel(path, gguf, arena, tokenizer);
         Tokenizer tok = model.tokenizer();
         int eos = gguf.getValueOrDefault(int.class, "tokenizer.ggml.eos_token_id", -1);
         String template = gguf.getStringOrDefault("tokenizer.chat_template", "");
@@ -43,7 +37,7 @@ public final class MellumProvider implements ModelProvider {
                 tok,
                 template,
                 SpecialTokens.stops(tok, eos, "<|im_end|>", "<|endoftext|>"),
-                Models.modelSeed(channel),
+                Models.modelSeed(path),
                 Optional.of(new MellumChatTemplate(tok, template.contains("enable_thinking"))),
                 SAMPLING_DEFAULTS);
     }

@@ -8,7 +8,6 @@ import com.qxotic.format.gguf.Builder;
 import com.qxotic.jinfer.chat.ModelProvider;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -30,22 +29,19 @@ class Qwen3ProviderTest {
     void generativeLoadPointsToBothRetrievalEntryPoints(@TempDir Path directory)
             throws IOException {
         Path file = Files.createFile(directory.resolve("qwen3.gguf"));
-        try (FileChannel channel = FileChannel.open(file)) {
-            ModelProvider.IncompatibleModelException failure =
-                    assertThrows(
-                            ModelProvider.IncompatibleModelException.class,
-                            () ->
-                                    new Qwen3Provider()
-                                            .loadLanguage(
-                                                    channel,
-                                                    Builder.newBuilder().build(),
-                                                    file,
-                                                    Arena.ofAuto(),
-                                                    Map.of(),
-                                                    null));
-            assertTrue(failure.getMessage().contains("as an embedder"), failure.getMessage());
-            assertTrue(failure.getMessage().contains("as a reranker"), failure.getMessage());
-            assertTrue(failure.getMessage().contains("Qwen 3.5"), failure.getMessage());
-        }
+        ModelProvider.IncompatibleModelException failure =
+                assertThrows(
+                        ModelProvider.IncompatibleModelException.class,
+                        () ->
+                                new Qwen3Provider()
+                                        .loadLanguage(
+                                                Builder.newBuilder().build(),
+                                                file,
+                                                Arena.ofAuto(),
+                                                Map.of(),
+                                                null));
+        assertTrue(failure.getMessage().contains("as an embedder"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("as a reranker"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("Qwen 3.5"), failure.getMessage());
     }
 }

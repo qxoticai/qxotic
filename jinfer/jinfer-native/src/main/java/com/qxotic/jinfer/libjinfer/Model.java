@@ -216,10 +216,10 @@ final class Model {
     }
 
     /** The GGUF header's general.* metadata, what jinfer_model_info describes the file with. */
-    private static Map<String, Object> header(Path path) {
+    static Map<String, Object> header(Path path) {
         Map<String, Object> out = new LinkedHashMap<>();
         try {
-            GGUF gguf = GGUF.read(path);
+            GGUF gguf = GGUF.read(GGUF.splitPaths(path).getFirst());
             for (String key : gguf.getMetadataKeys()) {
                 if (!key.startsWith("general.") || key.contains("tokens")) continue;
                 Object value = gguf.getValue(Object.class, key);

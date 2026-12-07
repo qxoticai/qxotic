@@ -7,7 +7,6 @@ import com.qxotic.jinfer.chat.Models;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.LinkedHashSet;
 import java.util.Map;
@@ -29,14 +28,9 @@ public final class Gemma4Provider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel fileChannel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
-        Gemma4 model = Gemma4.loadModel(fileChannel, gguf, arena, tokenizer);
+        Gemma4 model = Gemma4.loadModel(path, gguf, arena, tokenizer);
         Path media = companions.get("media");
         if (media != null) {
             model = model.withMedia(media, arena);
@@ -69,7 +63,7 @@ public final class Gemma4Provider implements ModelProvider {
                 tok,
                 source,
                 stops,
-                Models.modelSeed(fileChannel),
+                Models.modelSeed(path),
                 Optional.of(new Gemma4ChatTemplate(model, scaffoldsNonThinking)),
                 // Google's recommended sampling for Gemma - GGUFs converted before the
                 // general.sampling.* convention lack it; container values override these

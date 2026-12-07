@@ -43,7 +43,8 @@ import java.util.TreeSet;
 /**
  * Loads any generative model, dispatching on {@code general.architecture} to the matching port via
  * {@link ModelProvider} services - the ports on the classpath define what is loadable. The one
- * "path to model" entry every consumer (server, CLI, benches) shares.
+ * "path to model" entry every consumer (server, CLI, benches) shares; split GGUFs load as one model
+ * from any part.
  *
  * <p><b>Every loading method requires a cross-thread-accessible arena; a confined arena is refused
  * with {@link IllegalArgumentException} at load.</b> Even with one worker thread a custom pool or
@@ -58,6 +59,8 @@ public final class Models {
     private static final int MODEL_SEED_SAMPLES = 5;
     private static final byte[] MODEL_SEED_DOMAIN =
             "jinfer:model:sampled:v2".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] SPLIT_SEED_DOMAIN =
+            "jinfer:model:split:v1".getBytes(StandardCharsets.UTF_8);
 
     private Models() {}
 
@@ -246,11 +249,11 @@ public final class Models {
                 preloaded,
                 attached,
                 tokenizer,
-                (provider, fc, gguf) ->
+                (provider, fc, gguf, file) ->
                         companionSeeded(
                                 sampled(
                                         provider.loadLanguage(
-                                                fc, gguf, path, arena, attached, tokenizer),
+                                                gguf, file, arena, attached, tokenizer),
                                         gguf),
                                 attached));
     }
@@ -285,9 +288,9 @@ public final class Models {
                 path,
                 attached,
                 tokenizer,
-                (provider, fc, gguf) -> {
-                    requireRetrieval(provider, gguf, path, ModelProvider.Retrieval.EMBEDDING);
-                    return provider.loadEmbedder(fc, gguf, path, arena, attached, tokenizer);
+                (provider, fc, gguf, file) -> {
+                    requireRetrieval(provider, gguf, file, ModelProvider.Retrieval.EMBEDDING);
+                    return provider.loadEmbedder(gguf, file, arena, attached, tokenizer);
                 });
     }
 
@@ -306,9 +309,9 @@ public final class Models {
                 path,
                 Map.of(),
                 tokenizer,
-                (provider, fc, gguf) -> {
-                    requireRetrieval(provider, gguf, path, ModelProvider.Retrieval.RERANKING);
-                    return provider.loadReranker(fc, gguf, path, arena, tokenizer);
+                (provider, fc, gguf, file) -> {
+                    requireRetrieval(provider, gguf, file, ModelProvider.Retrieval.RERANKING);
+                    return provider.loadReranker(gguf, file, arena, tokenizer);
                 });
     }
 
@@ -357,8 +360,8 @@ public final class Models {
                 path,
                 attached,
                 tokenizer,
-                (provider, fc, gguf) ->
-                        provider.loadDecisionModel(fc, gguf, path, arena, attached, tokenizer));
+                (provider, fc, gguf, file) ->
+                        provider.loadDecisionModel(gguf, file, arena, attached, tokenizer));
     }
 
     /** Loads a SPEECH model at the port's own defaults. */
@@ -380,7 +383,7 @@ public final class Models {
                 path,
                 attached,
                 null,
-                (provider, fc, gguf) -> provider.loadSpeech(fc, gguf, path, arena, attached));
+                (provider, fc, gguf, file) -> provider.loadSpeech(fc, gguf, file, arena, attached));
     }
 
     /**
@@ -401,7 +404,9 @@ public final class Models {
         if (baseOffset < 0 || byteSize < 0 || baseOffset > channel.size() - byteSize)
             throw new IllegalArgumentException(
                     "invalid embedded model range: " + baseOffset + " + " + byteSize);
-        rejectSplit(gguf, "embedded GGUF");
+        if (metadataLong(gguf, "split.count") > 1)
+            throw new UnsupportedOperationException(
+                    "the embedded GGUF is one part of a split: embed the model as one file");
         ModelLoader.requireComplete(gguf, byteSize, "embedded GGUF");
         Map<String, Path> attached = Map.copyOf(companions);
         ModelProvider provider = provider(gguf);
@@ -423,8 +428,8 @@ public final class Models {
                 path,
                 attached,
                 null,
-                (provider, fc, gguf) ->
-                        provider.loadTranscription(fc, gguf, path, arena, attached));
+                (provider, fc, gguf, file) ->
+                        provider.loadTranscription(gguf, file, arena, attached));
     }
 
     /**
@@ -433,7 +438,7 @@ public final class Models {
      * architecture does not have BEFORE fetching anything for it.
      */
     public static Map<String, String> companionFiles(Path path) throws IOException {
-        return open(path, Map.of(), null, (provider, fc, gguf) -> provider.companionFiles());
+        return open(path, Map.of(), null, (provider, fc, gguf, file) -> provider.companionFiles());
     }
 
     /**
@@ -451,7 +456,7 @@ public final class Models {
      * right one of {@link #loadEmbedder} and {@link #loadReranker}.
      */
     public static Optional<ModelProvider.Retrieval> retrieval(Path path) throws IOException {
-        return open(path, Map.of(), null, (provider, fc, gguf) -> provider.retrieval(gguf));
+        return open(path, Map.of(), null, (provider, fc, gguf, file) -> provider.retrieval(gguf));
     }
 
     /**
@@ -465,7 +470,7 @@ public final class Models {
     }
 
     private interface Load<T> {
-        T apply(ModelProvider provider, FileChannel fc, GGUF gguf) throws IOException;
+        T apply(ModelProvider provider, FileChannel fc, GGUF gguf, Path file) throws IOException;
     }
 
     /**
@@ -480,12 +485,13 @@ public final class Models {
     }
 
     private static <T> T open(
-            Path path,
+            Path given,
             GGUF preloaded,
             Map<String, Path> companions,
             Tokenizer tokenizer,
             Load<T> load)
             throws IOException {
+        Path path = GGUF.splitPaths(given).getFirst();
         // the absolute path: a relative one or an unexpanded ~ shows where it was looked for
         String file = path.toAbsolutePath().toString();
         if (Files.isDirectory(path))
@@ -493,7 +499,8 @@ public final class Models {
         if (!Files.exists(path)) throw new NoSuchFileException(file, null, "model file not found");
         try (FileChannel fc = FileChannel.open(path, StandardOpenOption.READ)) {
             GGUF gguf;
-            if (preloaded != null) {
+            if (preloaded != null
+                    && path.equals(given)) { // a later part's header is not the model's
                 gguf = preloaded;
             } else {
                 fc.position(0L);
@@ -507,11 +514,10 @@ public final class Models {
                     throw new IllegalArgumentException(unreadable(path, fc, e), e);
                 }
             }
-            rejectSplit(gguf, path.getFileName().toString());
             ModelProvider provider = provider(gguf);
             requireAccepted(provider, gguf, companions.keySet());
             if (tokenizer != null) requireSameIdSpace(gguf, tokenizer);
-            return load.apply(provider, fc, gguf);
+            return load.apply(provider, fc, gguf, path);
         }
     }
 
@@ -534,20 +540,6 @@ public final class Models {
         return path
                 + " is not a GGUF model file; convert a Hugging Face checkpoint (safetensors,"
                 + " PyTorch) with llama.cpp's convert_hf_to_gguf.py";
-    }
-
-    private static void rejectSplit(GGUF gguf, String source) {
-        // A split part carries only its own tensor slice; loading one alone silently drops weights.
-        long splitCount = metadataLong(gguf, "split.count");
-        if (splitCount > 1)
-            throw new UnsupportedOperationException(
-                    source
-                            + " is part "
-                            + (metadataLong(gguf, "split.no") + 1)
-                            + " of a "
-                            + splitCount
-                            + "-file split GGUF - split models are not supported yet; merge the"
-                            + " parts first: llama.cpp's llama-gguf-split --merge <part1> <out>");
     }
 
     /**
@@ -770,11 +762,28 @@ public final class Models {
     /**
      * A bounded model-file fingerprint for cache compatibility: size plus five evenly distributed 1
      * MiB samples. Files up to 1 MiB are hashed in full; larger files require at most 5 MiB of I/O.
-     * This detects changes in sampled regions, not arbitrary mutations elsewhere in the file.
+     * This detects changes in sampled regions, not arbitrary mutations elsewhere in the file. For a
+     * split GGUF, every part is hashed in order.
      */
     public static ContentKey modelSeed(Path gguf) {
-        try (var ch = FileChannel.open(gguf, StandardOpenOption.READ)) {
-            return modelSeed(ch);
+        List<Path> parts = GGUF.splitPaths(gguf);
+        if (parts.size() == 1) {
+            try (var ch = FileChannel.open(parts.getFirst(), StandardOpenOption.READ)) {
+                return modelSeed(ch);
+            } catch (IOException e) {
+                throw new IllegalStateException("modelSeed(" + gguf + ")", e);
+            }
+        }
+        try {
+            MessageDigest d = sha256();
+            d.update(SPLIT_SEED_DOMAIN);
+            d.update(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(0, parts.size()));
+            for (Path part : parts) {
+                try (var ch = FileChannel.open(part, StandardOpenOption.READ)) {
+                    d.update(modelSeed(ch).digestBytes());
+                }
+            }
+            return new ContentKey("sha256:" + HexFormat.of().formatHex(d.digest()));
         } catch (IOException e) {
             throw new IllegalStateException("modelSeed(" + gguf + ")", e);
         }

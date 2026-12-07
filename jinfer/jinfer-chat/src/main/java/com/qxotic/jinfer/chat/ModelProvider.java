@@ -18,15 +18,14 @@ import java.util.Set;
  * classpath - no hand-maintained arch table in every consumer.
  *
  * <p>A port declares its {@link #architectures()} and overrides the {@code load*} method of each
- * kind it can produce - language, embedding, reranker, speech, transcription. The others keep their
- * default, which refuses with the architecture's name. All five take the same picture of the model:
- * the {@code channel} holding the bytes, the parsed {@code gguf} (whose tensor offsets are absolute
- * in that channel - an embedded GGUF arrives as {@link GGUF#at(long)}), the {@code path} of the
- * file on disk (the GGUF itself, or the archive holding it: the loaded model's name, and where a
+ * kind it can produce - language, embedding, reranker, decision, speech, transcription. The others
+ * keep their default, which refuses with the architecture's name. All take the parsed {@code gguf}
+ * header, the {@code path} of the model file on disk (part 1 when the model is a split, or where a
  * port looks for a sibling file), and the {@code arena} the weights are mapped into (who provides
- * the arena owns the weights' lifetime; it must outlive every model sharing them). Nothing here is
- * sized by context: a state's size is chosen at {@code newState}, and the model's own context
- * length comes from the GGUF.
+ * the arena owns the weights' lifetime; it must outlive every model sharing them). Speech models
+ * additionally accept a {@code channel} so embedded GGUFs in self-archives can arrive as {@link
+ * GGUF#at(long)}. Nothing here is sized by context: a state's size is chosen at {@code newState},
+ * and the model's own context length comes from the GGUF.
  *
  * <p><b>WARNING: confined arenas MUST NOT be supplied to any loading method. Misuse can corrupt
  * memory or crash the JVM; a confined arena is refused at load.</b> Even one worker may run on a
@@ -103,12 +102,7 @@ public interface ModelProvider {
      * one must keep the GGUF's token-id space (checked before this is called).
      */
     default LoadedModel<?> loadLanguage(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
         throw notA(gguf, "a language");
     }
@@ -117,33 +111,26 @@ public interface ModelProvider {
      * Loads an EMBEDDING model ({@link Models#loadEmbedder}). {@code tokenizer} is the validated
      * caller override, or null for the GGUF's own.
      */
-    default LoadedEmbedder<?> loadEmbedder(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
+    default LoadedEmbedder<?> loadEmbedder(GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
             throws IOException {
         throw notA(gguf, "an embedding");
     }
 
     /**
-     * As {@link #loadEmbedder(FileChannel, GGUF, Path, Arena, Tokenizer)} with {@code companions}
-     * already validated against {@link #companionFiles()}; a port that offers none never sees one.
+     * As {@link #loadEmbedder(GGUF, Path, Arena, Tokenizer)} with {@code companions} already
+     * validated against {@link #companionFiles()}; a port that offers none never sees one.
      */
     default LoadedEmbedder<?> loadEmbedder(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
-        return loadEmbedder(channel, gguf, path, arena, tokenizer);
+        return loadEmbedder(gguf, path, arena, tokenizer);
     }
 
     /**
      * Loads a RERANKER ({@link Models#loadReranker}). {@code tokenizer} is the validated caller
      * override, or null for the GGUF's own.
      */
-    default LoadedReranker<?> loadReranker(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
+    default LoadedReranker<?> loadReranker(GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
             throws IOException {
         throw notA(gguf, "a reranker");
     }
@@ -155,12 +142,7 @@ public interface ModelProvider {
      * validated caller override, or null for the GGUF's own.
      */
     default DecisionModel loadDecisionModel(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
         throw notA(gguf, "a decision");
     }
@@ -180,8 +162,7 @@ public interface ModelProvider {
      * companions} arrive already validated against {@link #companionFiles()}.
      */
     default TranscriptionModel<?, ?, ?> loadTranscription(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Map<String, Path> companions)
-            throws IOException {
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions) throws IOException {
         throw notA(gguf, "a transcription");
     }
 
@@ -201,7 +182,7 @@ public interface ModelProvider {
      * {@code load*} default a port leaves in place throws it, before any weights are touched.
      *
      * <p>It is distinct from the other refusals a load can raise, and callers rely on the
-     * difference: an architecture no port claims, a file that is not a GGUF, or one part of a split
+     * difference: an architecture no port claims, a file that is not a GGUF, or an incomplete split
      * model are refused with other exceptions, because in each of those cases no loader would have
      * worked. Here another one would. So a caller that offers several kinds (the CLI server, which
      * serves language or transcription models) catches this to try the next loader, and a caller

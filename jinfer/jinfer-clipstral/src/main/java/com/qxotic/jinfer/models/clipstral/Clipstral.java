@@ -504,25 +504,21 @@ public final class Clipstral
 
     /** Loads a GGUF: one carrying its tokenizer, or with {@code tokenizer.json} beside it. */
     public static Clipstral loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(channel, path.toString());
-            return loadModel(channel, gguf, path, arena, null);
-        }
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
     /**
      * Loads over an already-parsed header. A null {@code tokenizer} takes the GGUF's own, or for a
      * GGUF without one the repository's {@code tokenizer.json} beside {@code path}.
      */
-    public static Clipstral loadModel(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
+    public static Clipstral loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
             throws IOException {
         String architecture = gguf.getString("general.architecture");
         if (!ARCHITECTURES.contains(architecture))
             throw new IllegalArgumentException("unsupported architecture: " + architecture);
         if (tokenizer == null) tokenizer = tokenizer(gguf, path);
         Map<String, MemoryView<MemorySegment>> tensors = new HashMap<>();
-        ModelLoader.loadTensors(channel, gguf, arena)
+        ModelLoader.loadTensors(path, gguf, arena)
                 .forEach((name, tensor) -> tensors.put(CheckpointNames.standard(name), tensor));
         return new Clipstral(tensors, gguf, tokenizer);
     }

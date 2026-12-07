@@ -74,8 +74,8 @@ public final class Divergence {
     }
 
     /** The token llama.cpp puts first in every chunk, or -1: the file's {@code add_bos_token}. */
-    private static int bos(Path model) throws Exception {
-        GGUF gguf = GGUF.read(model);
+    static int bos(Path model) throws Exception {
+        GGUF gguf = GGUF.read(GGUF.splitPaths(model).getFirst());
         return gguf.getValueOrDefault(Boolean.class, "tokenizer.ggml.add_bos_token", false)
                 ? gguf.getValue(Number.class, "tokenizer.ggml.bos_token_id").intValue()
                 : -1;

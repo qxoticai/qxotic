@@ -1564,19 +1564,15 @@ public final class Qwen4Exp
     }
 
     public static Qwen4Exp loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(channel, path.toString());
-            return loadModel(channel, gguf, arena, null);
-        }
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
-    public static Qwen4Exp loadModel(
-            FileChannel channel, GGUF gguf, Arena arena, Tokenizer tokenizer) throws IOException {
+    public static Qwen4Exp loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
+            throws IOException {
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         Configuration config = readConfiguration(gguf, tokenizer.vocabulary().size());
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         return new Qwen4Exp(config, tokenizer, loadWeights(tensors, config));
     }
 

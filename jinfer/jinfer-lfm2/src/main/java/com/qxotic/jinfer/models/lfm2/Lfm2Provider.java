@@ -11,7 +11,6 @@ import com.qxotic.toknroll.IntSequence;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Map;
@@ -33,12 +32,7 @@ public final class Lfm2Provider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel fileChannel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
         // a retrieval checkpoint "loads" as a chat model and then generates noise: refuse it from
         // the header, before a weight is mapped, so a caller offering several kinds tries the next
@@ -49,7 +43,7 @@ public final class Lfm2Provider implements ModelProvider {
                             + " generative one; load it with Models.loadEmbedder or"
                             + " Models.loadReranker");
         }
-        Lfm2 model = Lfm2.loadModel(fileChannel, gguf, arena, tokenizer);
+        Lfm2 model = Lfm2.loadModel(path, gguf, arena, tokenizer);
         Path media = companions.get("media");
         if (media != null) model = model.withMedia(media, arena);
         Tokenizer tok = model.tokenizer();
@@ -60,7 +54,7 @@ public final class Lfm2Provider implements ModelProvider {
                 source,
                 SpecialTokens.stops(
                         tok, -1, "<|im_end|>", "<eos>", "<|endoftext|>", "<end_of_turn>"),
-                Models.modelSeed(fileChannel),
+                Models.modelSeed(path),
                 Optional.of(Lfm2ChatTemplate.fromGguf(model, gguf)),
                 samplingDefaults(gguf, model.configuration(), model.vision() != null));
     }
@@ -111,10 +105,9 @@ public final class Lfm2Provider implements ModelProvider {
      * here: its header says reranker, and {@code Models} refuses it before calling this.
      */
     @Override
-    public LoadedEmbedder<?> loadEmbedder(
-            FileChannel fileChannel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
+    public LoadedEmbedder<?> loadEmbedder(GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
             throws IOException {
-        Lfm2 model = Lfm2.loadModel(fileChannel, gguf, arena, tokenizer);
+        Lfm2 model = Lfm2.loadModel(path, gguf, arena, tokenizer);
         if (!model.configuration().isEmbedder())
             throw new IllegalArgumentException(
                     path.getFileName()
@@ -142,10 +135,9 @@ public final class Lfm2Provider implements ModelProvider {
      * file refuses by name instead of producing numbers.
      */
     @Override
-    public LoadedReranker<?> loadReranker(
-            FileChannel fileChannel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
+    public LoadedReranker<?> loadReranker(GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
             throws IOException {
-        Lfm2 model = Lfm2.loadModel(fileChannel, gguf, arena, tokenizer);
+        Lfm2 model = Lfm2.loadModel(path, gguf, arena, tokenizer);
         if (!model.configuration().isColbert() || model.weights().dense2() == null)
             throw new IllegalArgumentException(
                     path.getFileName()

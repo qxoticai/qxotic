@@ -9,7 +9,6 @@ import com.qxotic.jinfer.llm.SpecialTokens;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
@@ -25,14 +24,9 @@ public final class LlamaProvider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel fileChannel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
-        Llama model = Llama.loadModel(fileChannel, gguf, arena, tokenizer);
+        Llama model = Llama.loadModel(path, gguf, arena, tokenizer);
         Tokenizer tok = model.tokenizer();
         String source = gguf.getStringOrDefault("tokenizer.chat_template", "");
         int eos = gguf.getValueOrDefault(int.class, "tokenizer.ggml.eos_token_id", -1);
@@ -84,7 +78,7 @@ public final class LlamaProvider implements ModelProvider {
                 tok,
                 source,
                 stops,
-                Models.modelSeed(fileChannel),
+                Models.modelSeed(path),
                 template,
                 LoadedModel.SamplingDefaults.NONE);
     }

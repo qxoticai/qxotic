@@ -28,9 +28,7 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
@@ -536,22 +534,14 @@ public final class Laguna
      * @throws IllegalArgumentException if the file is not a {@code laguna} architecture model
      */
     public static Laguna loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(channel, path.toString());
-            return loadModel(channel, gguf, arena);
-        }
-    }
-
-    /** As {@link #loadModel(Path, Arena)} over an already-parsed GGUF header. */
-    public static Laguna loadModel(FileChannel channel, GGUF gguf, Arena arena) throws IOException {
-        return loadModel(channel, gguf, arena, null);
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
     /**
      * As {@link #loadModel(Path, Arena)} with a caller-supplied {@code tokenizer}; {@code null}
      * builds one from the GGUF metadata.
      */
-    public static Laguna loadModel(FileChannel channel, GGUF gguf, Arena arena, Tokenizer tokenizer)
+    public static Laguna loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
             throws IOException {
         String arch = gguf.getString("general.architecture");
         if (!"laguna".equals(arch))
@@ -559,8 +549,7 @@ public final class Laguna
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         Configuration c = loadConfiguration(gguf, tokenizer.vocabulary().size(), arch);
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         return new Laguna(c, tokenizer, loadWeights(tensors, c));
     }
 

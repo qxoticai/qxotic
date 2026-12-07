@@ -33,9 +33,7 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.Map;
 import java.util.Optional;
 
@@ -634,32 +632,21 @@ public final class Llama implements LanguageModel<Llama.Configuration, Llama.Wei
     // === Loading ===
 
     public static Llama loadModel(Path ggufPath, Arena arena) throws IOException {
-        try (FileChannel fileChannel = FileChannel.open(ggufPath, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(fileChannel, ggufPath.toString());
-            return loadModel(fileChannel, gguf, arena);
-        }
-    }
-
-    public static Llama loadModel(FileChannel fileChannel, GGUF gguf, Arena arena)
-            throws IOException {
-        return loadModel(fileChannel, gguf, arena, null);
+        return loadModel(ggufPath, ModelLoader.readModelHeader(ggufPath), arena, null);
     }
 
     /**
      * As above with a caller-supplied tokenizer; null = the GGUF's own (the differential gate feeds
      * ONE tokenizer instance to both trees).
      */
-    public static Llama loadModel(
-            FileChannel fileChannel, GGUF gguf, Arena arena, Tokenizer tokenizer)
+    public static Llama loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
             throws IOException {
         if (tokenizer == null) {
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         }
         String arch = gguf.getString("general.architecture");
         Configuration config = readConfiguration(gguf, arch, tokenizer.vocabulary().size());
-
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(fileChannel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         RoPE.Schedule rope = buildRope(gguf, arch, config, tensors);
         return new Llama(config, tokenizer, loadWeights(tensors, config, rope));
     }

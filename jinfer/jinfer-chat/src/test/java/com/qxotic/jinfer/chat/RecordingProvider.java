@@ -62,27 +62,21 @@ public final class RecordingProvider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer) {
-        last = new Call("language", channel, gguf, path, arena, companions, tokenizer);
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer) {
+        last = new Call("language", null, gguf, path, arena, companions, tokenizer);
         return new LoadedModel<>(
                 new TestLanguageModel(),
                 tokenizer != null ? tokenizer : TestLanguageModel.TOKENIZER,
                 gguf.getStringOrDefault("tokenizer.chat_template", ""),
                 Set.of(),
-                Models.modelSeed(channel),
+                Models.modelSeed(path),
                 Optional.empty(),
                 LoadedModel.SamplingDefaults.NONE);
     }
 
     @Override
-    public LoadedReranker<?> loadReranker(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer) {
-        last = new Call("reranker", channel, gguf, path, arena, Map.of(), tokenizer);
+    public LoadedReranker<?> loadReranker(GGUF gguf, Path path, Arena arena, Tokenizer tokenizer) {
+        last = new Call("reranker", null, gguf, path, arena, Map.of(), tokenizer);
         return new LoadedReranker<>(
                 proxy(ContextModel.class), proxy(Reranker.class), path.getFileName().toString());
     }

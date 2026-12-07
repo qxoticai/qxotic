@@ -199,7 +199,7 @@ public final class JinferBench {
      * capability metrics. States are owned-arena, GC/Cleaner-freed - allocation never enters a
      * timed region.
      */
-    private static final class BenchModel<S extends ContextState> {
+    static final class BenchModel<S extends ContextState> {
         final LoadedModel<S> loaded;
 
         /** A decision checkpoint's network: it reads a prompt both ways and generates nothing. */
@@ -232,8 +232,8 @@ public final class JinferBench {
          * refuses it; its network still ingests a prompt, both ways in its full-attention layers,
          * which is what {@code llama-bench -p} times on the same file. Null for any other file.
          */
-        private static BenchModel<?> openDecision(Path path) throws IOException {
-            GGUF gguf = GGUF.read(path);
+        static BenchModel<?> openDecision(Path path) throws IOException {
+            GGUF gguf = GGUF.read(GGUF.splitPaths(path).getFirst());
             String arch = gguf.getStringOrDefault("general.architecture", "");
             if (gguf.getValueOrDefault(boolean.class, arch + ".attention.causal", true))
                 return null;

@@ -8,7 +8,6 @@ import com.qxotic.jinfer.llm.SpecialTokens;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
@@ -33,14 +32,9 @@ public final class Qwen4ExpProvider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel fileChannel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
-        Qwen4Exp model = Qwen4Exp.loadModel(fileChannel, gguf, arena, tokenizer);
+        Qwen4Exp model = Qwen4Exp.loadModel(path, gguf, arena, tokenizer);
         Path media = companions.get("media");
         if (media != null) model = model.withMedia(media, arena);
         Path speculation = companions.get("speculation");
@@ -52,7 +46,7 @@ public final class Qwen4ExpProvider implements ModelProvider {
                 tok,
                 gguf.getStringOrDefault("tokenizer.chat_template", ""),
                 SpecialTokens.stops(tok, eos, "<|im_end|>", "<|endoftext|>"),
-                Models.modelSeed(fileChannel),
+                Models.modelSeed(path),
                 // the GGUF template frames; the codec keeps the reply grammar (thinking, calls,
                 // constrained and forced replies) on the native path
                 Optional.of(new Qwen4ExpChatTemplate(model)),

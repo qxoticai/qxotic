@@ -29,9 +29,7 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -720,25 +718,22 @@ public final class GemmaEmbedding2
     // === Loading ===
 
     public static GemmaEmbedding2 loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            return loadModel(channel, ModelLoader.readGguf(channel, path.toString()), arena, null);
-        }
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
     /**
      * Loads an EmbeddingGemma 2 GGUF over an already-parsed header; {@code tokenizer} null builds
      * the GGUF's own.
      */
-    public static GemmaEmbedding2 loadModel(
-            FileChannel channel, GGUF gguf, Arena arena, Tokenizer tokenizer) throws IOException {
+    public static GemmaEmbedding2 loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
+            throws IOException {
         String arch = gguf.getString("general.architecture");
         if (!ARCHITECTURE.equals(arch))
             throw new IllegalArgumentException("unsupported architecture: " + arch);
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         Configuration c = loadConfiguration(gguf, tokenizer.vocabulary().size());
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         int bos = gguf.getValue(int.class, "tokenizer.ggml.bos_token_id");
         int eos = gguf.getValue(int.class, "tokenizer.ggml.eos_token_id");
         return new GemmaEmbedding2(

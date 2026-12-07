@@ -29,9 +29,7 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.Map;
 import java.util.Optional;
 
@@ -549,25 +547,22 @@ public final class MiniCpm5Moe
      * @throws IllegalArgumentException if the file is not a {@code minicpm5_moe} model
      */
     public static MiniCpm5Moe loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            return loadModel(channel, ModelLoader.readGguf(channel, path.toString()), arena, null);
-        }
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
     /**
      * As {@link #loadModel(Path, Arena)} over an already-parsed GGUF header, with a caller-supplied
      * {@code tokenizer}; {@code null} builds one from the GGUF metadata.
      */
-    public static MiniCpm5Moe loadModel(
-            FileChannel channel, GGUF gguf, Arena arena, Tokenizer tokenizer) throws IOException {
+    public static MiniCpm5Moe loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
+            throws IOException {
         String arch = gguf.getString("general.architecture");
         if (!ARCH.equals(arch))
             throw new IllegalArgumentException("unsupported architecture: " + arch);
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         Configuration c = loadConfiguration(gguf, tokenizer.vocabulary().size());
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         return new MiniCpm5Moe(c, tokenizer, loadWeights(tensors, c));
     }
 

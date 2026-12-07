@@ -8,7 +8,6 @@ import com.qxotic.jinfer.llm.SpecialTokens;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
@@ -24,14 +23,9 @@ public final class NemotronHProvider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel fileChannel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
-        NemotronH model = NemotronH.loadModel(fileChannel, gguf, arena, tokenizer);
+        NemotronH model = NemotronH.loadModel(path, gguf, arena, tokenizer);
         Tokenizer tok = model.tokenizer();
         int eos = gguf.getValueOrDefault(int.class, "tokenizer.ggml.eos_token_id", -1);
         return new LoadedModel<>(
@@ -39,7 +33,7 @@ public final class NemotronHProvider implements ModelProvider {
                 tok,
                 gguf.getStringOrDefault("tokenizer.chat_template", ""),
                 SpecialTokens.stops(tok, eos, "<|im_end|>", "<|endoftext|>"),
-                Models.modelSeed(fileChannel),
+                Models.modelSeed(path),
                 // the GGUF template frames; the attached codec keeps the family's reply grammar
                 // (call parsing, constrained decoding, forced calls) on the whole-render path
                 Optional.of(

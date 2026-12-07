@@ -8,7 +8,6 @@ import com.qxotic.jinfer.llm.SpecialTokens;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
@@ -23,21 +22,16 @@ public final class BailingMoe3Provider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
-        BailingMoe3 model = BailingMoe3.loadModel(channel, gguf, arena, tokenizer);
+        BailingMoe3 model = BailingMoe3.loadModel(path, gguf, arena, tokenizer);
         int eos = gguf.getValueOrDefault(int.class, "tokenizer.ggml.eos_token_id", -1);
         return new LoadedModel<>(
                 model,
                 model.tokenizer(),
                 gguf.getStringOrDefault("tokenizer.chat_template", ""),
                 SpecialTokens.stops(model.tokenizer(), eos, "<|role_end|>", "<|endoftext|>"),
-                Models.modelSeed(channel),
+                Models.modelSeed(path),
                 Optional.of(new BailingMoe3ChatTemplate(model.tokenizer())),
                 LoadedModel.SamplingDefaults.NONE);
     }

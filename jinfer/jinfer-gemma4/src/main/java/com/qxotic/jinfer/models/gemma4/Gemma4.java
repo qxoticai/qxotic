@@ -876,10 +876,7 @@ public final class Gemma4
     }
 
     public static Gemma4 loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(channel, path.toString());
-            return loadModel(channel, gguf, arena);
-        }
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
     /** Loads the text backbone and its paired Gemma 4 media sidecar into {@code arena}. */
@@ -1102,17 +1099,12 @@ public final class Gemma4
                             + "; use the projector for the same Gemma 4 size");
     }
 
-    public static Gemma4 loadModel(FileChannel channel, GGUF gguf, Arena arena) throws IOException {
-        return loadModel(channel, gguf, arena, null);
-    }
-
-    public static Gemma4 loadModel(FileChannel channel, GGUF gguf, Arena arena, Tokenizer tokenizer)
+    public static Gemma4 loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
             throws IOException {
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         Configuration c = loadConfiguration(gguf, tokenizer);
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         return new Gemma4(c, tokenizer, loadWeights(tensors, c));
     }
 

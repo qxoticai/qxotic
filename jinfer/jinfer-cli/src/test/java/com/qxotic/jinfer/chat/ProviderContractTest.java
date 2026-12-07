@@ -75,17 +75,11 @@ class ProviderContractTest {
             List<Runnable> unimplemented = new ArrayList<>();
             if (!implemented.contains("loadLanguage"))
                 unimplemented.add(
-                        () ->
-                                call(
-                                        () ->
-                                                provider.loadLanguage(
-                                                        null, gguf, none, null, Map.of(), null)));
+                        () -> call(() -> provider.loadLanguage(gguf, none, null, Map.of(), null)));
             if (!implemented.contains("loadEmbedder"))
-                unimplemented.add(
-                        () -> call(() -> provider.loadEmbedder(null, gguf, none, null, null)));
+                unimplemented.add(() -> call(() -> provider.loadEmbedder(gguf, none, null, null)));
             if (!implemented.contains("loadReranker"))
-                unimplemented.add(
-                        () -> call(() -> provider.loadReranker(null, gguf, none, null, null)));
+                unimplemented.add(() -> call(() -> provider.loadReranker(gguf, none, null, null)));
             if (!implemented.contains("loadSpeech"))
                 unimplemented.add(
                         () -> call(() -> provider.loadSpeech(null, gguf, none, null, Map.of())));

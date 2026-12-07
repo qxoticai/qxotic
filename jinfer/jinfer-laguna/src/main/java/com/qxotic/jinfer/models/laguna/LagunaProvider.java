@@ -8,7 +8,6 @@ import com.qxotic.jinfer.llm.SpecialTokens;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.LinkedHashSet;
 import java.util.Map;
@@ -24,14 +23,9 @@ public final class LagunaProvider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
-        Laguna model = Laguna.loadModel(channel, gguf, arena, tokenizer);
+        Laguna model = Laguna.loadModel(path, gguf, arena, tokenizer);
         int bos = gguf.getValue(int.class, "tokenizer.ggml.bos_token_id");
         int eos = gguf.getValueOrDefault(int.class, "tokenizer.ggml.eos_token_id", -1);
         int eot = gguf.getValueOrDefault(int.class, "tokenizer.ggml.eot_token_id", -1);
@@ -46,7 +40,7 @@ public final class LagunaProvider implements ModelProvider {
                 model.tokenizer(),
                 gguf.getStringOrDefault("tokenizer.chat_template", ""),
                 stops,
-                Models.modelSeed(channel),
+                Models.modelSeed(path),
                 Optional.of(new LagunaChatTemplate(model.tokenizer(), bos)),
                 new LoadedModel.SamplingDefaults(
                         gguf.getValueOrDefault(float.class, "general.sampling.temp", 1f),

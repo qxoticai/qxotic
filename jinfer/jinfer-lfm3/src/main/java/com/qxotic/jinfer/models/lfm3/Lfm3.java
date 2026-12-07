@@ -1018,9 +1018,7 @@ public final class Lfm3
     // === Loading ===
 
     public static Lfm3 loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            return loadModel(channel, ModelLoader.readGguf(channel, path.toString()), arena, null);
-        }
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
     /** The backbone and its LFM3-VL / LFM3-Omni mmproj (vision, audio or both). */
@@ -1032,13 +1030,12 @@ public final class Lfm3
      * As {@link #loadModel(Path, Arena)} over a parsed header; a null {@code tokenizer} builds the
      * GGUF's own.
      */
-    public static Lfm3 loadModel(FileChannel channel, GGUF gguf, Arena arena, Tokenizer tokenizer)
+    public static Lfm3 loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
             throws IOException {
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         Configuration config = readConfiguration(gguf, tokenizer.vocabulary().size());
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         return new Lfm3(
                 config,
                 tokenizer,

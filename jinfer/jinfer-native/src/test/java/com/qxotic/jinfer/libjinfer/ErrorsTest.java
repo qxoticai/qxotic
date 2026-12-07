@@ -3,12 +3,15 @@ package com.qxotic.jinfer.libjinfer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.qxotic.format.gguf.Builder;
+import com.qxotic.format.gguf.GGUF;
 import com.qxotic.jinfer.hub.ModelNotFoundException;
 import com.qxotic.jinfer.hub.ModelStore;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -54,5 +57,22 @@ class ErrorsTest {
                 assertThrows(
                         ModelNotFoundException.class, () -> ModelStore.of(root).resolve(absent));
         assertEquals(Errors.ENOTFOUND, Errors.code(missing));
+    }
+
+    @Test
+    void splitHeaderReadsPartOneMetadata(@TempDir Path dir) throws IOException {
+        Path part1 = dir.resolve("m-00001-of-00002.gguf");
+        Path part2 = dir.resolve("m-00002-of-00002.gguf");
+        GGUF.write(
+                Builder.newBuilder()
+                        .putString("general.architecture", "qwen35")
+                        .putString("general.name", "DemoSplit")
+                        .build(),
+                part1);
+        GGUF.write(Builder.newBuilder().build(), part2);
+
+        Map<String, Object> info = Model.header(part2);
+        assertEquals("qwen35", info.get("architecture"));
+        assertEquals("DemoSplit", info.get("name"));
     }
 }

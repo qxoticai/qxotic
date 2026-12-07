@@ -10,7 +10,6 @@ import com.qxotic.toknroll.IntSequence;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Map;
@@ -62,12 +61,7 @@ public final class Qwen3Provider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel fileChannel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer) {
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer) {
         throw new IncompatibleModelException(
                 "'qwen3' runs here only as the Qwen3 retrieval family: load Qwen3-Embedding as an"
                         + " embedder and Qwen3-Reranker as a reranker; Qwen3 chat models are not"
@@ -75,10 +69,9 @@ public final class Qwen3Provider implements ModelProvider {
     }
 
     @Override
-    public LoadedEmbedder<?> loadEmbedder(
-            FileChannel fileChannel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
+    public LoadedEmbedder<?> loadEmbedder(GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
             throws IOException {
-        Qwen3 model = Qwen3.loadModel(fileChannel, gguf, arena, tokenizer);
+        Qwen3 model = Qwen3.loadModel(path, gguf, arena, tokenizer);
         // last-token pooling wants a trailing EOS on every sequence (the llama.cpp convention)
         int eos =
                 SpecialTokens.find(model.tokenizer(), "<|endoftext|>")
@@ -103,10 +96,9 @@ public final class Qwen3Provider implements ModelProvider {
     }
 
     @Override
-    public LoadedReranker<?> loadReranker(
-            FileChannel fileChannel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
+    public LoadedReranker<?> loadReranker(GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
             throws IOException {
-        Qwen3 model = Qwen3.loadModel(fileChannel, gguf, arena, tokenizer);
+        Qwen3 model = Qwen3.loadModel(path, gguf, arena, tokenizer);
         return new LoadedReranker<>(model, new Qwen3Reranker(model), path.getFileName().toString());
     }
 }

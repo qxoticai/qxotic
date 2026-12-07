@@ -70,17 +70,11 @@ public final class CliModelProvider implements ModelProvider {
     }
 
     public LoadedModel<?> loadLanguage(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
         languageLoads++;
         if (!gguf.getString("general.architecture").equals("cli_test_language"))
-            return ModelProvider.super.loadLanguage(
-                    channel, gguf, path, arena, companions, tokenizer);
+            return ModelProvider.super.loadLanguage(gguf, path, arena, companions, tokenizer);
         record(gguf, arena, companions);
         template = new CliFixtures.Template();
         if (gguf.getStringOrDefault("test.failure", "").equals("bug")) {
@@ -122,30 +116,27 @@ public final class CliModelProvider implements ModelProvider {
     }
 
     /** The retrieval fixtures are claimed, never built: the server's own tests fake the models. */
-    public LoadedEmbedder<?> loadEmbedder(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
+    public LoadedEmbedder<?> loadEmbedder(GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
             throws IOException {
         embedderLoads++;
         if (!gguf.getString("general.architecture").equals("cli_test_embedding"))
-            return ModelProvider.super.loadEmbedder(channel, gguf, path, arena, tokenizer);
+            return ModelProvider.super.loadEmbedder(gguf, path, arena, tokenizer);
         throw new IOException("the fixture embeds nothing");
     }
 
-    public LoadedReranker<?> loadReranker(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
+    public LoadedReranker<?> loadReranker(GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
             throws IOException {
         rerankerLoads++;
         if (!gguf.getString("general.architecture").equals("cli_test_reranker"))
-            return ModelProvider.super.loadReranker(channel, gguf, path, arena, tokenizer);
+            return ModelProvider.super.loadReranker(gguf, path, arena, tokenizer);
         throw new IOException("the fixture ranks nothing");
     }
 
     public TranscriptionModel<?, ?, ?> loadTranscription(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Map<String, Path> companions)
-            throws IOException {
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions) throws IOException {
         transcriptionLoads++;
         if (!gguf.getString("general.architecture").equals("cli_test_transcription"))
-            return ModelProvider.super.loadTranscription(channel, gguf, path, arena, companions);
+            return ModelProvider.super.loadTranscription(gguf, path, arena, companions);
         record(gguf, arena, companions);
         transcription = new TranscribeTest.Transcriber();
         return transcription;
@@ -154,17 +145,11 @@ public final class CliModelProvider implements ModelProvider {
     /** The decision fixture records its companions; {@code test.failure=load} fails the load. */
     @Override
     public DecisionModel loadDecisionModel(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
         decisionLoads++;
         if (!gguf.getString("general.architecture").equals("cli_test_decision"))
-            return ModelProvider.super.loadDecisionModel(
-                    channel, gguf, path, arena, companions, tokenizer);
+            return ModelProvider.super.loadDecisionModel(gguf, path, arena, companions, tokenizer);
         record(gguf, arena, companions);
         return new DecisionModel() { // never served: a test that serves fails the load instead
             @Override

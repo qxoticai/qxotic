@@ -14,10 +14,8 @@ import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.testkit.TestModels;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -127,14 +125,13 @@ final class ClipstralExamplesTest {
     @Test
     void aGgufWithoutItsTokenizerFileIsRefusedByName(@TempDir Path directory) throws IOException {
         Path model = TestModels.require(ClipstralParityTest.MODEL_REF);
-        try (Arena arena = Arena.ofShared();
-                FileChannel channel = FileChannel.open(model, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(channel, model.toString());
+        try (Arena arena = Arena.ofShared()) {
+            GGUF gguf = ModelLoader.readModelHeader(model);
             Path alone = directory.resolve("model.gguf");
             IllegalArgumentException refusal =
                     assertThrows(
                             IllegalArgumentException.class,
-                            () -> Clipstral.loadModel(channel, gguf, alone, arena, null));
+                            () -> Clipstral.loadModel(alone, gguf, arena, null));
             assertTrue(refusal.getMessage().contains("tokenizer.json"), refusal.getMessage());
         }
     }

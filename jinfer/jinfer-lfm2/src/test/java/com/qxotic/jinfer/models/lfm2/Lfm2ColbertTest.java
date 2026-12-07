@@ -13,7 +13,6 @@ import com.qxotic.jinfer.testkit.TestModels;
 import com.qxotic.toknroll.Tokenizer;
 import com.qxotic.toknroll.gguf.GGUFTokenizerLoader;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -62,11 +61,9 @@ class Lfm2ColbertTest {
     @Test
     void matchesLlamaCppMaxSimScores() throws Exception {
         Path path = model();
-        Tokenizer tokenizer;
-        try (FileChannel channel = FileChannel.open(path)) {
-            GGUF gguf = ModelLoader.readGguf(channel, "lfm2.5-colbert");
-            tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
-        }
+        GGUF gguf = ModelLoader.readModelHeader(path);
+        Tokenizer tokenizer =
+                GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         var loaded = Models.loadReranker(path, Arena.ofAuto(), tokenizer);
         assertSame(tokenizer, ((Lfm2) loaded.model()).tokenizer());
         try (var state = loaded.model().newState(2048, 512)) {
@@ -87,26 +84,21 @@ class Lfm2ColbertTest {
 
     @Test
     void anInstructionIsRefusedByName() throws Exception {
-        try (FileChannel channel = FileChannel.open(model())) {
-            GGUF gguf = ModelLoader.readGguf(channel, "lfm2.5-colbert");
-            Tokenizer tokenizer =
-                    GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
-            var xm = Lfm2.loadModel(channel, gguf, Arena.ofAuto(), tokenizer);
-            Reranker<Lfm2.State> reranker = Lfm2Colbert.fromGguf(xm, gguf);
-            try (var state = xm.newState(2048, 512)) {
-                // MaxSim has no instruction slot; silently ignoring one would misreport what ran
-                UnsupportedOperationException e =
-                        assertThrows(
-                                UnsupportedOperationException.class,
-                                () ->
-                                        reranker.scoreAll(
-                                                state,
-                                                "Judge relevance.",
-                                                QUERY,
-                                                DOCUMENTS,
-                                                s -> {}));
-                assertTrue(e.getMessage().contains("instruction"), e.getMessage());
-            }
+        Path path = model();
+        GGUF gguf = ModelLoader.readModelHeader(path);
+        Tokenizer tokenizer =
+                GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
+        var xm = Lfm2.loadModel(path, gguf, Arena.ofAuto(), tokenizer);
+        Reranker<Lfm2.State> reranker = Lfm2Colbert.fromGguf(xm, gguf);
+        try (var state = xm.newState(2048, 512)) {
+            // MaxSim has no instruction slot; silently ignoring one would misreport what ran
+            UnsupportedOperationException e =
+                    assertThrows(
+                            UnsupportedOperationException.class,
+                            () ->
+                                    reranker.scoreAll(
+                                            state, "Judge relevance.", QUERY, DOCUMENTS, s -> {}));
+            assertTrue(e.getMessage().contains("instruction"), e.getMessage());
         }
     }
 

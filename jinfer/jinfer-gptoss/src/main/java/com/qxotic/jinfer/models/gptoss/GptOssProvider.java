@@ -8,7 +8,6 @@ import com.qxotic.jinfer.llm.SpecialTokens;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
@@ -24,21 +23,16 @@ public final class GptOssProvider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel fileChannel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
-        GptOss model = GptOss.loadModel(fileChannel, gguf, arena, tokenizer);
+        GptOss model = GptOss.loadModel(path, gguf, arena, tokenizer);
         Tokenizer tok = model.tokenizer();
         return new LoadedModel<>(
                 model,
                 tok,
                 gguf.getStringOrDefault("tokenizer.chat_template", ""),
                 SpecialTokens.stops(tok, -1, "<|return|>", "<|call|>", "<|endoftext|>"),
-                Models.modelSeed(fileChannel),
+                Models.modelSeed(path),
                 // the GGUF template frames; the attached Harmony codec keeps the reply grammar
                 // (call parsing, constrained decoding, forced calls) on the whole-render path
                 Optional.of(new GptOssChatTemplate(tok)),

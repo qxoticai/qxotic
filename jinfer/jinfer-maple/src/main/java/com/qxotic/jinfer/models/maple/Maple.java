@@ -27,9 +27,7 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.Map;
 import java.util.Optional;
 
@@ -480,23 +478,15 @@ public final class Maple implements LanguageModel<Maple.Configuration, Maple.Wei
     }
 
     public static Maple loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(channel, path.toString());
-            return loadModel(channel, gguf, arena);
-        }
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
-    public static Maple loadModel(FileChannel channel, GGUF gguf, Arena arena) throws IOException {
-        return loadModel(channel, gguf, arena, null);
-    }
-
-    public static Maple loadModel(FileChannel channel, GGUF gguf, Arena arena, Tokenizer tokenizer)
+    public static Maple loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
             throws IOException {
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         Configuration configuration = loadConfiguration(gguf, tokenizer);
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         return new Maple(configuration, tokenizer, loadWeights(tensors, configuration));
     }
 

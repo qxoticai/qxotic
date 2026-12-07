@@ -37,9 +37,7 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
@@ -842,27 +840,18 @@ public final class BailingMoe3
     }
 
     public static BailingMoe3 loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(channel, path.toString());
-            return loadModel(channel, gguf, arena);
-        }
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
-    public static BailingMoe3 loadModel(FileChannel channel, GGUF gguf, Arena arena)
+    public static BailingMoe3 loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
             throws IOException {
-        return loadModel(channel, gguf, arena, null);
-    }
-
-    public static BailingMoe3 loadModel(
-            FileChannel channel, GGUF gguf, Arena arena, Tokenizer tokenizer) throws IOException {
         String arch = gguf.getString("general.architecture");
         if (!"bailingmoe3".equals(arch))
             throw new IllegalArgumentException("unsupported architecture: " + arch);
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         Configuration c = loadConfiguration(gguf, tokenizer, arch);
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         return new BailingMoe3(
                 c, tokenizer, loadWeights(tensors, c, buildRope(gguf, arch, c, tensors)));
     }

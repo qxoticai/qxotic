@@ -28,9 +28,7 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.Map;
 import java.util.Optional;
 
@@ -529,24 +527,17 @@ public final class NemotronH
     }
 
     public static NemotronH loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(channel, path.toString());
-            return loadModel(channel, gguf, arena);
-        }
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
-    public static NemotronH loadModel(FileChannel channel, GGUF gguf, Arena arena)
+    public static NemotronH loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
             throws IOException {
-        return loadModel(channel, gguf, arena, null);
-    }
-
-    public static NemotronH loadModel(
-            FileChannel channel, GGUF gguf, Arena arena, Tokenizer tokenizer) throws IOException {
         String arch = gguf.getString("general.architecture");
         if (!arch.equals("nemotron_h") && !arch.equals("nemotron_h_moe"))
             throw new IllegalArgumentException("unsupported Nemotron-H architecture: " + arch);
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         int context = gguf.getValue(int.class, arch + ".context_length");
         int dim = gguf.getValue(int.class, arch + ".embedding_length");
         // block_count includes the MTP (nextn) block when the GGUF was converted with it; the
@@ -635,8 +626,6 @@ public final class NemotronH
                         shared,
                         normalize,
                         scale);
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
         return new NemotronH(config, tokenizer, loadWeights(tensors, config));
     }
 

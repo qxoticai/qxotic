@@ -68,7 +68,6 @@ class ModelsDispatchTest {
         assertSame(tokenizer, call.tokenizer());
         assertEquals("fake", call.gguf().getString("general.architecture"));
         assertEquals("T", loaded.chatTemplateSource());
-        assertFalse(call.channel().isOpen(), "the channel is closed after the load");
     }
 
     @Test
@@ -303,19 +302,22 @@ class ModelsDispatchTest {
     }
 
     @Test
-    void splitGgufsAreRefusedUpFront() throws IOException {
-        Path part =
+    void anyPartOfASplitLoadsTheModelFromItsFirstPart() throws IOException {
+        Path first =
                 write(
-                        fake().putLong("split.count", 3).putLong("split.no", 1),
+                        fake().putLong("split.count", 3).putLong("split.no", 0),
+                        "m-00001-of-00003.gguf");
+        Path second =
+                write(
+                        Builder.newBuilder().putLong("split.count", 3).putLong("split.no", 1),
                         "m-00002-of-00003.gguf");
+        write(
+                Builder.newBuilder().putLong("split.count", 3).putLong("split.no", 2),
+                "m-00003-of-00003.gguf");
 
-        UnsupportedOperationException refused =
-                assertThrows(
-                        UnsupportedOperationException.class,
-                        () -> Models.load(part, Arena.ofAuto()));
+        Models.load(second, Arena.ofAuto());
 
-        assertTrue(refused.getMessage().contains("part 2 of a 3-file split"), refused.getMessage());
-        assertNull(RecordingProvider.last());
+        assertEquals(first, RecordingProvider.last().path());
     }
 
     @Test

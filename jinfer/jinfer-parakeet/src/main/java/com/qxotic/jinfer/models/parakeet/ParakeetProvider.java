@@ -5,7 +5,6 @@ import com.qxotic.jinfer.TranscriptionModel;
 import com.qxotic.jinfer.chat.ModelProvider;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Set;
@@ -20,8 +19,7 @@ public final class ParakeetProvider implements ModelProvider {
 
     @Override
     public TranscriptionModel<?, ?, ?> loadTranscription(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Map<String, Path> companions)
-            throws IOException {
-        return Parakeet.load(channel, gguf, arena);
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions) throws IOException {
+        return Parakeet.load(path, gguf, arena);
     }
 }

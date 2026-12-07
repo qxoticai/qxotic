@@ -964,26 +964,22 @@ public final class Inkling2
      * @throws IllegalArgumentException if the file is not an {@code inkling2_loop} model
      */
     public static Inkling2 loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(channel, path.toString());
-            return loadModel(channel, gguf, arena, null);
-        }
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
     /**
      * As {@link #loadModel(Path, Arena)} over an already-parsed GGUF header and with a
      * caller-supplied {@code tokenizer}; {@code null} builds one from the GGUF metadata.
      */
-    public static Inkling2 loadModel(
-            FileChannel channel, GGUF gguf, Arena arena, Tokenizer tokenizer) throws IOException {
+    public static Inkling2 loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
+            throws IOException {
         String arch = gguf.getString("general.architecture");
         if (!ARCHITECTURE.equals(arch))
             throw new IllegalArgumentException("unsupported architecture: " + arch);
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         Configuration c = loadConfiguration(gguf, tokenizer.vocabulary().size());
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         Weights weights = loadWeights(tensors, c, MemoryAllocators.ofArena(arena));
         return new Inkling2(c, tokenizer, weights, null);
     }

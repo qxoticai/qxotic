@@ -1137,23 +1137,15 @@ public final class Qwen35
     }
 
     public static Qwen35 loadModel(Path path, Arena arena) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            GGUF gguf = ModelLoader.readGguf(channel, path.toString());
-            return loadModel(channel, gguf, arena);
-        }
+        return loadModel(path, ModelLoader.readModelHeader(path), arena, null);
     }
 
-    public static Qwen35 loadModel(FileChannel channel, GGUF gguf, Arena arena) throws IOException {
-        return loadModel(channel, gguf, arena, null);
-    }
-
-    public static Qwen35 loadModel(FileChannel channel, GGUF gguf, Arena arena, Tokenizer tokenizer)
+    public static Qwen35 loadModel(Path path, GGUF gguf, Arena arena, Tokenizer tokenizer)
             throws IOException {
         if (tokenizer == null)
             tokenizer = GGUFTokenizerLoader.createBuilderWithBuiltins().build().fromGGUF(gguf);
         Configuration config = readConfiguration(gguf, tokenizer.vocabulary().size());
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         Hadamard hadamard = Hadamard.read(gguf, config, tensors.keySet());
         return new Qwen35(config, tokenizer, loadWeights(tensors, config), null, hadamard);
     }

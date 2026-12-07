@@ -7,7 +7,6 @@ import com.qxotic.toknroll.IntSequence;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
@@ -33,10 +32,9 @@ public final class GemmaEmbedding2Provider implements ModelProvider {
     }
 
     @Override
-    public LoadedEmbedder<?> loadEmbedder(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
+    public LoadedEmbedder<?> loadEmbedder(GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
             throws IOException {
-        return loadEmbedder(channel, gguf, path, arena, Map.of(), tokenizer);
+        return loadEmbedder(gguf, path, arena, Map.of(), tokenizer);
     }
 
     /**
@@ -46,14 +44,9 @@ public final class GemmaEmbedding2Provider implements ModelProvider {
      */
     @Override
     public LoadedEmbedder<?> loadEmbedder(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
-        GemmaEmbedding2 model = GemmaEmbedding2.loadModel(channel, gguf, arena, tokenizer);
+        GemmaEmbedding2 model = GemmaEmbedding2.loadModel(path, gguf, arena, tokenizer);
         Path mmproj = companions.get("media");
         if (mmproj != null) model = model.withMedia(mmproj, arena);
         return new LoadedEmbedder<>(

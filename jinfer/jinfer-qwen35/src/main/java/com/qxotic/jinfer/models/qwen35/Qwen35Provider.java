@@ -9,7 +9,6 @@ import com.qxotic.jinfer.llm.SpecialTokens;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
@@ -32,12 +31,7 @@ public final class Qwen35Provider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel fileChannel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
         String arch = gguf.getString("general.architecture");
         String decision = gguf.getStringOrDefault(arch + ".decision.type", "");
@@ -50,7 +44,7 @@ public final class Qwen35Provider implements ModelProvider {
                             + (decision.isEmpty() ? "" : " (" + decision + ")")
                             + ": it answers typed questions and generates no text, so it is not"
                             + " a language model to chat with");
-        Qwen35 model = Qwen35.loadModel(fileChannel, gguf, arena, tokenizer);
+        Qwen35 model = Qwen35.loadModel(path, gguf, arena, tokenizer);
         Path media = companions.get("media");
         if (media != null) model = model.withMedia(media, arena);
         Tokenizer tok = model.tokenizer();
@@ -60,7 +54,7 @@ public final class Qwen35Provider implements ModelProvider {
                 tok,
                 gguf.getStringOrDefault("tokenizer.chat_template", ""),
                 SpecialTokens.stops(tok, eos, "<|im_end|>", "<|endoftext|>"),
-                Models.modelSeed(fileChannel),
+                Models.modelSeed(path),
                 // the GGUF template frames; the attached codec keeps the family's reply grammar
                 // (call parsing, constrained decoding, forced calls) on the whole-render path
                 Optional.of(new Qwen35ChatTemplate(model)),
@@ -69,12 +63,7 @@ public final class Qwen35Provider implements ModelProvider {
 
     @Override
     public DecisionModel loadDecisionModel(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
         String arch = gguf.getString("general.architecture");
         if (gguf.getStringOrDefault(arch + ".decision.type", "").isEmpty())
@@ -83,7 +72,7 @@ public final class Qwen35Provider implements ModelProvider {
                             + path.getFileName()
                             + "' is a Qwen3.5 language model, not a decision model: it was not"
                             + " trained to answer typed questions (vLLM's d3 checkpoints are)");
-        Qwen35 model = Qwen35.loadModel(channel, gguf, arena, tokenizer);
+        Qwen35 model = Qwen35.loadModel(path, gguf, arena, tokenizer);
         Path media = companions.get("media");
         if (media != null) model = model.withMedia(media, arena);
         return new Qwen35Decision(model, gguf);
