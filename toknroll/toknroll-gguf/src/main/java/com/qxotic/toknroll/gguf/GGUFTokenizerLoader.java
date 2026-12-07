@@ -359,7 +359,7 @@ public final class GGUFTokenizerLoader {
      */
     public Tokenizer fromLocal(Path ggufFile) {
         Objects.requireNonNull(ggufFile, "ggufFile");
-        Path file = ggufFile.toAbsolutePath().normalize();
+        Path file = GGUF.splitPaths(ggufFile.toAbsolutePath().normalize()).get(0);
         if (!Files.exists(file)) {
             throw new IllegalArgumentException("Path does not exist: " + file);
         }
@@ -468,13 +468,14 @@ public final class GGUFTokenizerLoader {
         GGUFMetadataCache cache =
                 GGUFMetadataCache.create(useCacheOnly ? Transport.offline() : Transport.system());
         try {
+            String firstPath = ggufPath == null ? null : GGUF.splitNames(ggufPath).get(0);
             Path metadataPath;
             if (SOURCE_HUGGING_FACE.equals(source)) {
                 metadataPath =
-                        cache.fetchHuggingFace(user, repository, revision, ggufPath, forceRefresh);
+                        cache.fetchHuggingFace(user, repository, revision, firstPath, forceRefresh);
             } else if (SOURCE_MODELSCOPE.equals(source)) {
                 metadataPath =
-                        cache.fetchModelScope(user, repository, revision, ggufPath, forceRefresh);
+                        cache.fetchModelScope(user, repository, revision, firstPath, forceRefresh);
             } else {
                 throw new IllegalArgumentException("Unsupported source: " + source);
             }

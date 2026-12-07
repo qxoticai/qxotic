@@ -162,6 +162,17 @@ class GGUFTokenizerLoaderApiTest {
         assertNotNull(loader.fromGGUF(byteLevel("", "")));
     }
 
+    @Test
+    void fromLocalLoadsSplitFromAnyPart(@TempDir Path dir) throws Exception {
+        Path part1 = dir.resolve("m-00001-of-00002.gguf");
+        Path part2 = dir.resolve("m-00002-of-00002.gguf");
+        GGUF.write(byteLevel("hi"), part1);
+        GGUF.write(Builder.newBuilder().build(), part2);
+
+        GGUFTokenizerLoader loader = GGUFTokenizerLoader.createBuilderWithBuiltins().build();
+        assertEquals(257, loader.fromLocal(part2).vocabulary().size());
+    }
+
     /** GPT-2's 256 byte tokens, id = byte, then {@code extra}. */
     private static GGUF byteLevel(String... extra) {
         String[] tokens = new String[256 + extra.length];
