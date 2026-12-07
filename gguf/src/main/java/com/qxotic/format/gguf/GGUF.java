@@ -10,6 +10,7 @@ import java.nio.channels.WritableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -224,6 +225,23 @@ public interface GGUF {
         try (InputStream file = Files.newInputStream(modelPath)) { // closed even if wrapping fails
             return read(Channels.newChannel(new BufferedInputStream(file)));
         }
+    }
+
+    /**
+     * All filenames in the llama.cpp split {@code fileName} belongs to, in order {@code 1..N}, or
+     * {@code List.of(fileName)} when it is not a valid numbered split name (pure naming rule, no
+     * I/O). Preserves any leading folder prefix and extension case.
+     */
+    static List<String> splitNames(String fileName) {
+        return ImplAccessor.splitNames(fileName);
+    }
+
+    /**
+     * All sibling paths in the llama.cpp split {@code path} belongs to, in order {@code 1..N}, or
+     * {@code List.of(path)} when it is not a valid numbered split name (pure path rule, no I/O).
+     */
+    static List<Path> splitPaths(Path path) {
+        return ImplAccessor.splitPaths(path);
     }
 
     /**
