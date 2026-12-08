@@ -15,14 +15,11 @@ def resolve_under_test_artifacts(*parts: str, override: str | None = None) -> Pa
 
 
 def corpus_dir(override: str | None = None) -> Path:
-    """Downloaded corpora: <cache root>/corpus, falling back to the legacy
-    ~/.cache/qxotic/tokenizers/corpus location when that is where corpora already live.
+    """Downloaded corpora: <cache root>/corpus.
     override replaces the cache root (mirrors -Dtoknroll.cache.root / TOKNROLL_CACHE_ROOT)."""
     if (override or "").strip():
         return Path(override.strip()).expanduser().resolve() / "corpus"
-    legacy = Path.home() / ".cache" / "qxotic" / "tokenizers" / "corpus"
-    root = _resolve_cache_root() / "corpus"
-    return legacy if legacy.exists() and not root.exists() else root
+    return _resolve_cache_root() / "corpus"
 
 
 def _resolve_test_artifacts_root(override: str | None = None) -> Path:
