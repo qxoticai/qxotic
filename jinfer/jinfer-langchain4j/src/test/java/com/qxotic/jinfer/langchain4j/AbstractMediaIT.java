@@ -156,7 +156,9 @@ abstract class AbstractMediaIT {
         assertTrue(
                 first.aiMessage().text().toLowerCase().contains("blue"), first.aiMessage().text());
         // second request through the view: the image's prefill positions restore from blocks
-        ChatResponse second = scene.chat(UserMessage.from("Is the scene dark or bright?"));
+        // a question with an obvious answer: "dark or bright?" about pure blue kept thinking models
+        // deliberating to the reasoning cap, and a span cut off there sometimes left no answer
+        ChatResponse second = scene.chat(UserMessage.from("What color was it again? One word."));
         assertTrue(!second.aiMessage().text().isBlank());
         String stats = model.engine.promptStats();
         assertTrue(stats.contains("hits=") && !stats.contains("hits=0 "), stats);
