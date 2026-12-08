@@ -4,8 +4,11 @@
  * missing fixture does. Included by toknroll_test.c after PROGRAM and QWEN are defined. */
 #ifdef TEST_LIBJINFER
 #  define PROGRESS_VAR "JINFER_PROGRESS"
+/* libjinfer's store follows -Djinfer.models, libtoknroll's -Dtoknroll.cache.root */
+#  define CACHE_ROOT_OPTION "jinfer.models"
 #else
 #  define PROGRESS_VAR "TOKNROLL_PROGRESS"
+#  define CACHE_ROOT_OPTION "toknroll.cache.root"
 #endif
 
 #ifdef _WIN32
@@ -39,7 +42,7 @@ static void progress_download(const char* option) {
     static char dir[512], root[600], hf[600];
     snprintf(dir, sizeof dir, TMP("progress-%ld"), (long) getpid());
     progress_remove(dir);
-    snprintf(root, sizeof root, "-D" PROGRAM ".cache.root=%s/store", dir);
+    snprintf(root, sizeof root, "-D" CACHE_ROOT_OPTION "=%s/store", dir);
     snprintf(hf, sizeof hf, "%s/hf", dir);
     env_set("HF_HOME", hf);   /* the hub's write-through goes there, not to this machine's cache */
     const char* options[] = {root, option};
