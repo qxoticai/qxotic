@@ -288,15 +288,19 @@ final class Mappings {
 
     /**
      * One line telling the model the shape a JSON response format enforces: {@code Reply with JSON
-     * of this shape: {"name": string (full name), "tags": [string], "genre": "a"|"b"}}. The grammar
-     * guarantees the shape; without this line the model never sees the fields and settles on the
-     * shortest valid object (a lone {@code "name"}, or the words of the chat reply it was
-     * composing). About ten tokens per field, appended to the last user message.
+     * of this shape (Person): {"name": string (full name), "tags": [string], "genre": "a"|"b"}}.
+     * The schema's name says what the object is: without it a field like {@code "name"} beside a
+     * nested object with its own leaves the model guessing whose it is. The grammar guarantees the
+     * shape; without this line the model never sees the fields and settles on the shortest valid
+     * object (a lone {@code "name"}, or the words of the chat reply it was composing). About ten
+     * tokens per field, appended to the last user message.
      */
-    static String describeSchema(Map<String, Object> schema) {
+    static String describeSchema(String name, Map<String, Object> schema) {
         // per-field optional marks made models drop fields the text DID give (3/12 seeds on the
         // 8B); one trailing sentence keeps "fill what is there, omit what is not" without that
-        return "Reply with JSON of this shape: "
+        return "Reply with JSON of this shape"
+                + (name == null || name.isBlank() ? "" : " (" + name + ")")
+                + ": "
                 + sketch(schema, schema)
                 + (hasOptionalProperty(schema) ? " Leave out a field the text does not give." : "");
     }

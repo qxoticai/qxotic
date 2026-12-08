@@ -450,12 +450,13 @@ class MappingsTest {
                         .required("name", "year")
                         .build();
         assertEquals(
-                "Reply with JSON of this shape: {\"name\": string (full name), \"year\": integer,"
+                "Reply with JSON of this shape (Order): {\"name\": string (full name), \"year\":"
+                        + " integer,"
                         + " \"genre\": \"comedy\"|\"drama\", \"address\": {\"city\": string},"
                         + " \"items\": [{\"sku\": string, \"qty\": integer}], \"nickname\":"
                         + " string|null, \"ref\": {\"sku\": string, \"qty\": integer}} Leave out a"
                         + " field the text does not give.",
-                Mappings.describeSchema(Mappings.toSchemaMap(root)));
+                Mappings.describeSchema("Order", Mappings.toSchemaMap(root)));
     }
 
     @Test
@@ -469,6 +470,7 @@ class MappingsTest {
                                 Message.user("Extract the person from: Ada, 1815.")));
         JinferChatModel.describeSchemaOnTheLastUserMessage(
                 messages,
+                null,
                 Mappings.toSchemaMap(
                         JsonObjectSchema.builder()
                                 .addStringProperty("name")

@@ -370,7 +370,8 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
         if (schema != null && describeSchema && (tools.isEmpty() || afterAToolRound(messages))) {
             // with tools offered the line waits for the tool round: read on round one it made
             // models answer from memory instead of calling the tool they were told to use
-            describeSchemaOnTheLastUserMessage(messages, schema);
+            describeSchemaOnTheLastUserMessage(
+                    messages, p.responseFormat().jsonSchema().name(), schema);
         }
         JinferChatRequestParameters j = p instanceof JinferChatRequestParameters jp ? jp : null;
         boolean think = j != null && j.thinking() != null ? j.thinking() : thinking;
@@ -425,12 +426,12 @@ public final class JinferChatModel implements ChatModel, AutoCloseable {
      * {@link Builder#describeSchema describeSchema(false)} leaves the prompt untouched.
      */
     static void describeSchemaOnTheLastUserMessage(
-            List<Message> messages, Map<String, Object> schema) {
+            List<Message> messages, String name, Map<String, Object> schema) {
         for (int i = messages.size() - 1; i >= 0; i--) {
             Message m = messages.get(i);
             if (m.role() != Role.USER) continue;
             List<Content> content = new ArrayList<>(m.content());
-            content.add(new Content.Text("\n\n" + Mappings.describeSchema(schema)));
+            content.add(new Content.Text("\n\n" + Mappings.describeSchema(name, schema)));
             messages.set(i, new Message(Role.USER, content));
             return;
         }
