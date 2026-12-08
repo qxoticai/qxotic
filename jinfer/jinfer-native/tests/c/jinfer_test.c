@@ -273,8 +273,8 @@ static void log_debug_to_stderr(void) {   /* JINFER_LOG=debug, no callback */
         unprefixed += strncmp(line, "jinfer: ", 8) != 0;
     CHECK_EQ(unprefixed, 0);         /* every line its own, prefixed */
     CHECK_HAS(err, " | at ");
-    CHECK_HAS(err, "jinfer: debug: jinfer.native: loaded language LFM2.5-350M-Q8_0.gguf" NL);
-    CHECK_HAS(err, "jinfer: debug: jinfer.native: freed LFM2.5-350M-Q8_0.gguf" NL);
+    CHECK_HAS(err, "jinfer: debug: jinfer.native: loaded language LFM2.5-350M-Q8_0" NL);
+    CHECK_HAS(err, "jinfer: debug: jinfer.native: freed LFM2.5-350M-Q8_0" NL);
     free(err);
 }
 

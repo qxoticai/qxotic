@@ -92,9 +92,9 @@ final class JinferDecisionModelIT {
         observations.clear();
         model.call("I was charged twice.", questions("refund", REFUND));
         TestObservationRegistryAssert.assertThat(observations)
-                .hasAnObservationWithAKeyValue("gen_ai.request.model", "d1-2B-Q8_0.gguf");
+                .hasAnObservationWithAKeyValue("gen_ai.request.model", "d1-2B-Q8_0");
         TestObservationRegistryAssert.assertThat(observations)
-                .hasAnObservationWithAKeyValue("gen_ai.response.model", "d1-2B-Q8_0.gguf");
+                .hasAnObservationWithAKeyValue("gen_ai.response.model", "d1-2B-Q8_0");
     }
 
     /** A map is put to the model as JSON, a member a line: llama.cpp's reading of the same map. */

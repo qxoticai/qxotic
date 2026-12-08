@@ -114,7 +114,7 @@ Split GGUFs (`<name>-00001-of-0000N.gguf` and subsequent parts) load as one mode
 | chat / instruct | `jinfer-<model>` | per-architecture port |
 | embeddings | `jinfer-lfm2`, `jinfer-qwen3`, `jinfer-gemma-embedding2`, `jinfer-clipstral` | `EmbeddingModel`; server `/v1/embeddings` |
 | reranking | `jinfer-lfm2` (ColBERT), `jinfer-qwen3` | `Reranker`; server `/v1/rerank` |
-| vision | `jinfer-gemma4`, `jinfer-lfm2`, `jinfer-lfm3`, `jinfer-qwen35`, `jinfer-qwen4exp` | `--with media=<clip.gguf>` |
+| vision | `jinfer-gemma4`, `jinfer-inkling2`, `jinfer-lfm2`, `jinfer-lfm3`, `jinfer-qwen35`, `jinfer-qwen4exp` | `--with media=<clip.gguf>` |
 | audio input | `jinfer-gemma4`, `jinfer-lfm3` | E2B conformer; LFM3-Omni, 16 kHz |
 | speech synthesis | `jinfer-inflect2`, `jinfer-kokoro` | CLI `speak`; Kokoro needs a voice GGUF and eSpeak on `PATH` |
 | spoken replies | `jinfer-lfm3` | LFM3-Omni, 24 kHz; `Modality.AUDIO` on a chat request, server `modalities: ["text", "audio"]` |

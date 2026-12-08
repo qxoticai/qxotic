@@ -91,8 +91,8 @@ final class JinferDecisionModelIT {
                                 .question("urgency", URGENCY)
                                 .build());
         assertEquals(0.98477, response.yesNo("refund").probability(), TOLERANCE);
-        assertEquals("d1-2B-Q8_0.gguf", response.modelName());
-        assertEquals("d1-2B-Q8_0.gguf", model.modelName());
+        assertEquals("d1-2B-Q8_0", response.modelName());
+        assertEquals("d1-2B-Q8_0", model.modelName());
         assertEquals(0.99808, response.yesNo("vip").probability(), TOLERANCE);
         ChoiceAnswer team = response.choice("team");
         assertEquals("billing", team.value());
