@@ -201,6 +201,44 @@ final class Inkling2Test {
     }
 
     /**
+     * A prompt of one batch, asked again after its reply: the state rewinds to the prompt's last
+     * token, the reply gone from the rows and from the convolution state.
+     */
+    @Test
+    void aRepeatedSingleBatchPromptIsRestored() {
+        int length = 29;
+        List<Batch> prompt = List.of(Batch.prefill(Arrays.copyOf(tokens, length)));
+        PromptCache.Options options =
+                PromptCache.Options.DEFAULTS
+                        .withRetainedSessions(1)
+                        .withContextCapacity(128)
+                        .withMaxCheckpointOverhead(
+                                0); // the mode the real checkpoint's size selects
+        try (PromptCache<Inkling2.State> cache = PromptCache.of(model, seed, options)) {
+            float[] first =
+                    cache.serve(
+                            prompt,
+                            (state, serving) -> {
+                                float[] asked = logits(state);
+                                for (int at = length; at < tokens.length; at++) {
+                                    model.ingest(state, Batch.step(tokens[at]));
+                                    serving.tail(tokens[at]);
+                                }
+                                return asked;
+                            });
+            float[] again =
+                    cache.serve(
+                            prompt,
+                            (state, serving) -> {
+                                assertEquals(PromptCache.Tier.SESSION, serving.tier());
+                                assertEquals(length - 1, serving.restored());
+                                return logits(state);
+                            });
+            assertArrayEquals(first, again, REPLAY_DRIFT);
+        }
+    }
+
+    /**
      * llama.cpp cbb1c1c50 on the same mmproj, {@code llama-mtmd-debug -p encode --image rainbow -n
      * 24}: a 6 x 6 patch grid over the 4 x 4 position table, the pixels given as they are. ggml
      * reads the patches and the attention's K and V in FP16.

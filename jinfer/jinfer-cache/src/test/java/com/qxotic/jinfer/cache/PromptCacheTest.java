@@ -577,6 +577,19 @@ public final class PromptCacheTest {
     }
 
     @Test
+    void aRepeatedSingleBatchPromptRewindsToItsLastToken() {
+        // one batch has no seam before a generation prompt: the snapshot sits one token short
+        try (var cache = defineOnlyCache(2, 1 << 20)) {
+            generate(cache, prompt(1, 2, 3, 4, 5), 7, 8);
+            Served again = generate(cache, prompt(1, 2, 3, 4, 5));
+            assertEquals(PromptCache.Tier.SESSION, again.tier());
+            assertEquals(4, again.restored(), "all but the trailing position");
+            Served longer = generate(cache, prompt(1, 2, 3, 4, 6, 9));
+            assertEquals(4, longer.restored(), "a prompt that shares the prefix rewinds too");
+        }
+    }
+
+    @Test
     void aForkBeforeTheSnapshotStillRePrefills() {
         // the snapshot is the TAIL rewind point only: recurrent state cannot rewind further
         try (var cache = defineOnlyCache(2, 1 << 20)) {

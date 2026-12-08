@@ -438,9 +438,10 @@ public final class PromptCache<S extends ContextState> implements AutoCloseable 
         List<List<Batch>> groups = new ArrayList<>(prompt.size());
         for (Batch b : prompt) groups.add(List.of(b));
         // A whole final prefill ends beyond the one-short resume cap and can never serve an
-        // identical prompt. Residue-free codecs can split it at no state-byte cost.
+        // identical prompt. Residue-free codecs can split it at no state-byte cost. Define-only
+        // mode splits a lone batch, the one prompt with no batch seam for its tail snapshot.
         Batch last = prompt.get(prompt.size() - 1);
-        if (tailPerToken
+        if ((tailPerToken || (defineOnlyBlocks && prompt.size() == 1))
                 && last.outputs() == Batch.Outputs.LAST
                 && last.input() instanceof Batch.Input.Tokens t
                 && t.ids().length > 1) {
@@ -459,6 +460,7 @@ public final class PromptCache<S extends ContextState> implements AutoCloseable 
                 // turn shares everything before that seam and nothing after it (the echo renders
                 // the reply's turn with history framing, the generation prompt with live framing:
                 // <think>\n vs the truncated pair), so a later snapshot can never match.
+                // A lone batch was split above, and its snapshot sits one token short.
                 complete =
                         session.ingestGroups(
                                 groups.subList(0, groups.size() - 1),

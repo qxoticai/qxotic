@@ -57,6 +57,7 @@ jota adds `DataType.IQ4_NL`.
 - **Attention past 2^31 elements.** KV-cache offsets are computed in 64 bits.
 - **`PTQ1_0`** rows whose width is not a multiple of the block no longer read past the row.
 - **Cached scoring.** A `Batch.score` batch partly served from the cache lost its per-position outputs, and causal and bidirectional embedding batches over the same rows could take each other's cached state.
+- **Inkling 2 restores a first message asked again.** A prompt of one batch, as a first message with no system prompt is, left nothing for the prompt cache to rewind to on a model whose checkpoint is large; it is now restored up to its last token, and the second turn of such a chat restores the first.
 
 ### Formats and tokenizers
 
