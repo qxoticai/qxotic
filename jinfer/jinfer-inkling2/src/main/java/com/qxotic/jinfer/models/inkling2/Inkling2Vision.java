@@ -20,7 +20,6 @@ import com.qxotic.jinfer.kernels.RoPE;
 import com.qxotic.jinfer.kernels.Trace;
 import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.media.MediaProjector;
-import com.qxotic.jota.DataType;
 import com.qxotic.jota.memory.MemoryArena;
 import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
@@ -102,14 +101,8 @@ final class Inkling2Vision implements MediaProjector<Media.Image> {
                 "projector biases are not supported");
 
         int patchVector = Math.multiplyExact(3, Math.multiplyExact(patch, patch));
-        // a matmul weight like the layers' own: an f16 projector stores it as FP16
+        // a matmul weight like the layers' own: FP16 in an f16 projector
         patchKernel = ModelLoader.require(tensors, "v.patch_embd.weight");
-        DataType patchType = patchKernel.dataType();
-        require(
-                patchType == DataType.FP32
-                        || patchType == DataType.FP16
-                        || patchType == DataType.BF16,
-                "v.patch_embd.weight: expected fp32, fp16 or bf16 but was " + patchType);
         require(
                 patchKernel.shape().size() == (long) dim * patchVector,
                 "v.patch_embd.weight expected " + (long) dim * patchVector + " elements");
