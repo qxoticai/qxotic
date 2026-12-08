@@ -87,21 +87,26 @@ class OpenAiChatTest {
                 new Message(
                         Role.USER, List.of(new Content.Text("Question"), new Content.Text("?")));
         List<Message> messages = new ArrayList<>(List.of(system, user));
-        OpenAiChat.describeSchema(messages, schema);
+        OpenAiChat.describeSchema(messages, "Answer", schema);
         assertEquals("Be concise.", system.text(), "the caller's message is immutable");
         assertEquals(user, messages.getLast());
         assertEquals(
-                "Be concise.\n\nYour final answer must be JSON matching this schema: "
+                "Be concise.\n\nYour final answer must be JSON matching this schema (Answer): "
                         + JsonCodec.stringify(schema),
                 messages.getFirst().text());
         List<Message> next =
                 new ArrayList<>(
                         List.of(system, user, Message.assistant("yes"), Message.user("Next?")));
-        OpenAiChat.describeSchema(next, schema);
+        OpenAiChat.describeSchema(next, "Answer", schema);
         assertEquals(messages.getFirst(), next.getFirst());
 
         List<Message> noSystem = new ArrayList<>(List.of(user));
-        OpenAiChat.describeSchema(noSystem, schema);
+        OpenAiChat.describeSchema(noSystem, null, schema);
+        assertEquals(
+                "Your final answer must be JSON matching this schema: "
+                        + JsonCodec.stringify(schema),
+                noSystem.getFirst().text(),
+                "a schema without a name keeps the plain line");
         assertEquals(Role.SYSTEM, noSystem.getFirst().role());
         assertEquals(user, noSystem.getLast());
     }

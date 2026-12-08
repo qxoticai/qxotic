@@ -73,7 +73,7 @@ public final class OpenAiChat {
         // reply - the model speaks in its own voice, and only text to speech picks one
         boolean speaks = Validation.audioFormat(request) != null;
         Map<String, Object> schema = schema(request);
-        if (schema != null) describeSchema(prompt, schema);
+        if (schema != null) describeSchema(prompt, schemaName(request), schema);
         ChatEngine.Request lowered =
                 new ChatEngine.Request(
                         prompt,
@@ -423,10 +423,26 @@ public final class OpenAiChat {
         return Values.asObject(wrapper.get("schema"), "response_format.json_schema.schema");
     }
 
-    /** The grammar enforces syntax; the prompt tells the model what to produce. */
-    static void describeSchema(List<Message> messages, Map<String, Object> schema) {
+    /** {@code response_format.json_schema.name}, or null: what the object is. */
+    private static String schemaName(Map<String, Object> request) {
+        return request.get("response_format") instanceof Map<?, ?> format
+                        && format.get("json_schema") instanceof Map<?, ?> wrapper
+                        && wrapper.get("name") instanceof String name
+                        && !name.isBlank()
+                ? name
+                : null;
+    }
+
+    /**
+     * The grammar enforces syntax; the prompt tells the model what to produce. The schema's name
+     * says what the object is: without it a field like {@code "name"} beside a nested object with
+     * its own leaves the model guessing whose it is.
+     */
+    static void describeSchema(List<Message> messages, String name, Map<String, Object> schema) {
         String instruction =
-                "Your final answer must be JSON matching this schema: "
+                "Your final answer must be JSON matching this schema"
+                        + (name == null ? "" : " (" + name + ")")
+                        + ": "
                         + JsonCodec.stringify(schema);
         for (int i = 0; i < messages.size(); i++) {
             Message message = messages.get(i);
