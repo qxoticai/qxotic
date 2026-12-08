@@ -111,7 +111,7 @@ public final class ToolCallSyntax {
      */
     public static List<Content.ToolCall> parseBlock(String content) {
         String c = content.strip();
-        if (c.isEmpty() || !(c.startsWith("{") || c.startsWith("[{") || c.startsWith("[ {"))) {
+        if (c.isEmpty() || !(c.startsWith("{") || c.startsWith("["))) {
             return List.of();
         }
         try {
@@ -186,20 +186,25 @@ public final class ToolCallSyntax {
         String name = block.substring(fn + "<function=".length(), nameEnd).strip();
         if (name.isEmpty()) return List.of();
 
-        int fnClose = block.indexOf("</function>", nameEnd);
-        String body = block.substring(nameEnd + 1, fnClose < 0 ? block.length() : fnClose);
-
         Map<String, Object> arguments = new LinkedHashMap<>();
-        for (int p = body.indexOf("<parameter="); p >= 0; ) {
-            int keyEnd = body.indexOf('>', p);
+        for (int at = nameEnd + 1; ; ) {
+            int fnClose = block.indexOf("</function>", at);
+            int p = block.indexOf("<parameter=", at);
+            if (p < 0 || (fnClose >= 0 && fnClose < p)) break;
+            int keyEnd = block.indexOf('>', p);
             if (keyEnd < 0) break;
-            String key = body.substring(p + "<parameter=".length(), keyEnd).strip();
-            int close = body.indexOf("</parameter>", keyEnd);
+            String key = block.substring(p + "<parameter=".length(), keyEnd).strip();
+            int close = block.indexOf("</parameter>", keyEnd);
             if (close < 0) break;
-            if (!key.isEmpty()) arguments.put(key, typedValue(unframed(body, keyEnd + 1, close)));
-            p = body.indexOf("<parameter=", close);
+            if (!key.isEmpty()) arguments.put(key, typedValue(unframed(block, keyEnd + 1, close)));
+            at = close + "</parameter>".length();
         }
         return List.of(new Content.ToolCall("", name, arguments));
+    }
+
+    /** One XML parameter value, unframed and typed as {@link #parseFunctionXml} types it. */
+    public static Object parseFunctionXmlValue(String raw) {
+        return typedValue(unframed(raw, 0, raw.length()));
     }
 
     /**
@@ -425,10 +430,20 @@ public final class ToolCallSyntax {
             Map<?, ?> declared = declaredProperties(tools, call.name());
             Map<String, Object> arguments = new LinkedHashMap<>(call.arguments());
             arguments.replaceAll(
-                    (key, value) ->
-                            value instanceof String text && !declaresString(declared.get(key))
-                                    ? literal(text)
-                                    : value);
+                    (key, value) -> {
+                        Object schema = declared.get(key);
+                        if (value instanceof String text && !declaresString(schema)) {
+                            return literal(text);
+                        }
+                        // shortcut: non-streaming XML JSON-object-as-string compacts whitespace,
+                        // upgrade by deferring typing until schema is known
+                        if (value != null
+                                && !(value instanceof String)
+                                && declaresOnlyString(schema)) {
+                            return JsonCodec.stringify(value);
+                        }
+                        return value;
+                    });
             content.add(new Content.ToolCall(call.id(), call.name(), arguments));
         }
         return new Message(reply.role(), content, reply.verbatim());
@@ -444,6 +459,11 @@ public final class ToolCallSyntax {
                 return properties;
         }
         return Map.of();
+    }
+
+    /** Whether the schema declares strictly {@code "string"} (not a union or untyped). */
+    private static boolean declaresOnlyString(Object schema) {
+        return schema instanceof Map<?, ?> map && "string".equals(map.get("type"));
     }
 
     /**
@@ -617,7 +637,11 @@ public final class ToolCallSyntax {
                 }
             }
             String value = text.substring(from, at);
-            if (decimal) return Double.parseDouble(value);
+            if (decimal) {
+                double parsed = Double.parseDouble(value);
+                if (!Double.isFinite(parsed)) throw error("finite number");
+                return parsed;
+            }
             // Python ints are unbounded: beyond long range, a BigInteger as JsonCodec yields
             BigInteger integer = new BigInteger(value);
             return integer.bitLength() < Long.SIZE ? (Number) integer.longValue() : integer;

@@ -186,9 +186,8 @@ public final class OpenAiChat {
      * set fails clients that read it as an enum. The Responses API names the deadline itself.
      */
     static String finishReason(Generator.FinishReason reason, boolean hasCalls, boolean stopped) {
-        if (hasCalls) return "tool_calls";
-        if (stopped || reason == Generator.FinishReason.STOP) return "stop";
-        return "length";
+        if (!stopped && reason != Generator.FinishReason.STOP) return "length";
+        return hasCalls ? "tool_calls" : "stop";
     }
 
     private static void collect(
@@ -273,7 +272,7 @@ public final class OpenAiChat {
         return out;
     }
 
-    private static List<Content> toolCalls(Object value) {
+    static List<Content> toolCalls(Object value) {
         if (value == null) return List.of();
         List<Content> out = new ArrayList<>();
         for (Object raw : Values.asArray(value, "tool_calls")) {

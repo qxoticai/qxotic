@@ -1,6 +1,7 @@
 package com.qxotic.jinfer.server;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -62,6 +63,34 @@ class SseTest {
                                             new Metrics(),
                                             () -> stream.emit(Map.of("x", 1))));
             assertEquals("client gone", failure.getMessage());
+        }
+    }
+
+    @Test
+    void aSilentStreamWritesAKeepAliveAndSeesItsClientLeave() throws Exception {
+        TestExchange recent = new TestExchange(new byte[0]);
+        try (Sse.Stream stream = Sse.begin(recent, Duration.ofSeconds(1), Duration.ofHours(1))) {
+            assertFalse(stream.gone());
+        }
+        assertEquals(0, recent.responseBytes().length, "nothing is written inside the interval");
+
+        TestExchange silent = new TestExchange(new byte[0]);
+        try (Sse.Stream stream = Sse.begin(silent, Duration.ofSeconds(1), Duration.ZERO)) {
+            assertFalse(stream.gone());
+        }
+        assertEquals(
+                ": keep-alive\n\n", new String(silent.responseBytes(), StandardCharsets.UTF_8));
+
+        OutputStream disconnected =
+                new OutputStream() {
+                    @Override
+                    public void write(int value) throws IOException {
+                        throw new IOException("client gone");
+                    }
+                };
+        TestExchange gone = new TestExchange(new ByteArrayInputStream(new byte[0]), disconnected);
+        try (Sse.Stream stream = Sse.begin(gone, Duration.ofSeconds(1), Duration.ZERO)) {
+            assertTrue(stream.gone());
         }
     }
 

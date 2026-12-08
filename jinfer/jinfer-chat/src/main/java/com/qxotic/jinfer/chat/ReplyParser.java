@@ -44,6 +44,11 @@ public interface ReplyParser {
 
     Set<Channel> outputChannels();
 
+    /** Zero-based index of the current or most recently opened tool-call span, or -1 if none. */
+    default int callIndex() {
+        return -1;
+    }
+
     default boolean ended() {
         return false;
     }
@@ -133,6 +138,10 @@ public interface ReplyParser {
                 return inner.outputChannels();
             }
 
+            public int callIndex() {
+                return inner.callIndex();
+            }
+
             public boolean ended() {
                 return inner.ended();
             }
@@ -174,6 +183,10 @@ public interface ReplyParser {
 
             public Set<Channel> outputChannels() {
                 return inner.outputChannels();
+            }
+
+            public int callIndex() {
+                return inner.callIndex();
             }
 
             public boolean ended() {

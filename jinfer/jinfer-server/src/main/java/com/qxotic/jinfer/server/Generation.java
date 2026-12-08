@@ -22,6 +22,7 @@ final class Generation {
     private final Metrics metrics;
     private final Sampling defaults;
     private final SpokenTurns turns = new SpokenTurns();
+    private volatile boolean stopping;
 
     Generation(ChatEngine engine, ServerConfig config, Metrics metrics) {
         this.engine = engine;
@@ -31,6 +32,11 @@ final class Generation {
                 config.defaults().sampling() != null
                         ? config.defaults().sampling()
                         : engine.loaded().samplingDefaults().resolve(null, null, null, null, null);
+    }
+
+    /** Ends the pass in flight at its next token, and every later one at its first. */
+    void stop() {
+        stopping = true;
     }
 
     PromptCache.Sample cacheSample() {
@@ -121,7 +127,7 @@ final class Generation {
         return reply;
     }
 
-    private static final class WireSink implements ChatEngine.ReplySink {
+    private final class WireSink implements ChatEngine.ReplySink {
         private final Sinks sinks;
         private final boolean inline;
         private boolean reasoning;
@@ -152,6 +158,16 @@ final class Generation {
                 }
                 sinks.onText().accept(delta.text());
             }
+        }
+
+        @Override
+        public void onToolCallText(int index, String text) {
+            sinks.onToolCallText().accept(text, index);
+        }
+
+        @Override
+        public boolean cancelled() {
+            return stopping || sinks.cancelled().getAsBoolean();
         }
 
         @Override

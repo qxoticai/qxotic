@@ -38,15 +38,21 @@ public record ServerConfig(
         return new ServerConfig(bind, defaults, limits, access);
     }
 
-    /** Request values clients may override. Null sampling means the model's own defaults. */
+    /**
+     * Request values clients may override. Null sampling means the model's own defaults. {@code
+     * streamToolCalls} sends a streamed reply's tool calls as they are written; false sends each
+     * whole, once the reply is complete.
+     */
     public record Defaults(
             Sampling sampling,
             int maxOutputTokens,
             boolean think,
             boolean rawPrompt,
             Integer maxReasoningTokens,
-            String reasoningCutoffMessage) {
-        public static final Defaults DEFAULTS = new Defaults(null, -1, true, false, null, null);
+            String reasoningCutoffMessage,
+            boolean streamToolCalls) {
+        public static final Defaults DEFAULTS =
+                new Defaults(null, -1, true, false, null, null, true);
 
         public Defaults {
             if (maxOutputTokens < -1)

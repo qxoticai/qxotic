@@ -870,6 +870,7 @@ public final class ReplyLanguage {
         // The document candidate consumes framing without closing the alternative mark branches.
         private Grammar.Cursor entryCursor;
         private boolean toolCallsEnabled = true;
+        private int callSpans;
         private int endTurnId = -1; // parse-only walks never bind one
         private Message finished;
 
@@ -1148,6 +1149,7 @@ public final class ReplyLanguage {
             regionReturn = ret;
             seg = 0;
             cursor = null;
+            if (r.kind() == Kind.CALL && toolCallsEnabled) callSpans++;
             payload.reset();
             payloadIds = IntSequence.newBuilder();
             callWireIds =
@@ -1474,6 +1476,11 @@ public final class ReplyLanguage {
         @Override
         public Set<Channel> outputChannels() {
             return Set.of(Channel.CONTENT);
+        }
+
+        @Override
+        public int callIndex() {
+            return toolCallsEnabled ? callSpans - 1 : -1;
         }
 
         @Override

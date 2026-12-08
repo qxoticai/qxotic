@@ -217,4 +217,16 @@ class FunctionXmlSyntaxTest {
             }
         }
     }
+
+    @Test
+    void closingFunctionTagInsideParameterValueDoesNotTruncateCall() {
+        Map<String, Object> args =
+                args(
+                        "<function=write>"
+                                + "<parameter=content>\nhello\n</function>\nworld\n</parameter>"
+                                + "<parameter=after>\nok\n</parameter>"
+                                + "</function>");
+        assertEquals("hello\n</function>\nworld", args.get("content"));
+        assertEquals("ok", args.get("after"));
+    }
 }

@@ -120,6 +120,11 @@ final class SpansReplyParser implements ReplyParser {
     }
 
     @Override
+    public int callIndex() {
+        return toolCallsEnabled && toolCalls != null ? toolCalls.started() - 1 : -1;
+    }
+
+    @Override
     public Message finish() {
         if (result == null) {
             flushPending();

@@ -440,4 +440,24 @@ public final class ReplyParserTest {
         Assertions.assertTrue(
                 p.finish().content().stream().noneMatch(Content.ToolCall.class::isInstance));
     }
+
+    @Test
+    void tracksCallIndexAcrossReopenedSpans() {
+        ReplyParser p =
+                ReplyParser.dropping(
+                        ReplyParser.spans(
+                                TOK, "<|call|>", "<|/call|>", ReplyParserTest::parseCalls),
+                        4);
+        Assertions.assertEquals(-1, p.callIndex());
+        p.feed(2); // <|call|>
+        Assertions.assertEquals(0, p.callIndex());
+        p.feed(7);
+        p.feed(3); // <|/call|>
+
+        p.feed(2); // next <|call|>
+        Assertions.assertEquals(1, p.callIndex());
+        p.feed(7);
+        p.feed(2); // back-to-back <|call|> without <|/call|>
+        Assertions.assertEquals(2, p.callIndex());
+    }
 }

@@ -194,6 +194,7 @@ final class OpenAiSchema {
      * a client does not know.
      */
     private static String incompleteReason(Reply result) {
+        if ("cancelled".equals(result.finishReason())) return "cancelled";
         if (!"length".equals(result.finishReason())) return null;
         return switch (result.result().finishReason()) {
             case TIMEOUT -> "timeout";

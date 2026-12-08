@@ -46,7 +46,7 @@ class ServerConfigTest {
     void aServerDefaultReasoningBudgetBelowMinusOneIsRefused() {
         assertThrows(
                 IllegalArgumentException.class,
-                () -> new ServerConfig.Defaults(null, -1, true, false, -2, null));
+                () -> new ServerConfig.Defaults(null, -1, true, false, -2, null, true));
     }
 
     @Test

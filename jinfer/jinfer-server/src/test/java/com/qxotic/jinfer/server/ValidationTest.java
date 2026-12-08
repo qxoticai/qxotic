@@ -484,4 +484,43 @@ class ValidationTest {
                 IllegalArgumentException.class,
                 () -> Validation.validateGenerationParams(request, "model", config));
     }
+
+    @Test
+    void rejectsMalformedHistoryToolCallsAndForcedToolWithGrammar() {
+        Map<String, Object> badHistory =
+                Map.of(
+                        "messages",
+                        List.of(
+                                Map.of(
+                                        "role",
+                                        "assistant",
+                                        "content",
+                                        "",
+                                        "tool_calls",
+                                        List.of(
+                                                Map.of(
+                                                        "id",
+                                                        "call_1",
+                                                        "type",
+                                                        "function",
+                                                        "function",
+                                                        Map.of(
+                                                                "name",
+                                                                "write",
+                                                                "arguments",
+                                                                "{bad"))))));
+        assertThrows(
+                IllegalArgumentException.class, () -> Validation.validateChatRequest(badHistory));
+
+        ServerConfig config = ServerConfig.local(0);
+        Map<String, Object> forcedWithFormat = new HashMap<>();
+        forcedWithFormat.put("messages", List.of(Map.of("role", "user", "content", "json please")));
+        forcedWithFormat.put("response_format", Map.of("type", "json_object"));
+        forcedWithFormat.put(
+                "tools", List.of(Map.of("type", "function", "function", Map.of("name", "write"))));
+        forcedWithFormat.put("tool_choice", "required");
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> Validation.validateGenerationParams(forcedWithFormat, "model", config));
+    }
 }

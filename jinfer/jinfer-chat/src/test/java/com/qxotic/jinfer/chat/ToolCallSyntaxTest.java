@@ -281,4 +281,71 @@ final class ToolCallSyntaxTest {
         assertEquals("4", typed.get("undeclared"));
         assertEquals(reply, ToolCallSyntax.typedArguments(reply, List.of()));
     }
+
+    @Test
+    void parseBlockAcceptsPrettyPrintedJsonArrays() {
+        List<Content.ToolCall> calls =
+                ToolCallSyntax.parseBlock("[\n  {\"name\":\"f\",\"arguments\":{\"x\":1}}\n]");
+        assertEquals(1, calls.size());
+        assertEquals("f", calls.get(0).name());
+        assertEquals(Map.of("x", 1L), calls.get(0).arguments());
+    }
+
+    @Test
+    void typedArgumentsRestoresDeclaredStringsWithoutCoercingNullOrUnions() {
+        Tool tool =
+                new Tool(
+                        "write",
+                        Map.of(
+                                "type",
+                                "function",
+                                "function",
+                                Map.of(
+                                        "name",
+                                        "write",
+                                        "parameters",
+                                        Map.of(
+                                                "type",
+                                                "object",
+                                                "properties",
+                                                Map.of(
+                                                        "content", Map.of("type", "string"),
+                                                        "flag", Map.of("type", "string"),
+                                                        "nullable",
+                                                                Map.of(
+                                                                        "type",
+                                                                        List.of("string", "null")),
+                                                        "extra", Map.of())))));
+        List<Content.ToolCall> parsed =
+                ToolCallSyntax.parseFunctionXml(
+                        "<function=write>"
+                                + "<parameter=content>\n{\"name\":\"app\"}\n</parameter>"
+                                + "<parameter=flag>\n42\n</parameter>"
+                                + "<parameter=nullable>\nNone\n</parameter>"
+                                + "<parameter=extra>\ntrue\n</parameter>"
+                                + "</function>");
+        Message reply =
+                new Message(
+                        Role.ASSISTANT,
+                        List.of(
+                                new Content.ToolCall(
+                                        "",
+                                        "write",
+                                        new java.util.LinkedHashMap<>(parsed.get(0).arguments()))));
+        Map<String, Object> typed =
+                ((Content.ToolCall)
+                                ToolCallSyntax.typedArguments(reply, List.of(tool))
+                                        .content()
+                                        .get(0))
+                        .arguments();
+        assertEquals("{\"name\":\"app\"}", typed.get("content"));
+        assertEquals("42", typed.get("flag"));
+        assertTrue(typed.containsKey("nullable") && typed.get("nullable") == null);
+        assertEquals(true, typed.get("extra"));
+    }
+
+    @Test
+    void pythonCallsRejectNonFiniteDoubles() {
+        assertEquals(List.of(), ToolCallSyntax.parsePythonCalls("[f(x=1e999)]"));
+    }
 }

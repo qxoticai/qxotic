@@ -192,6 +192,7 @@ class ArgumentMatrixTest {
                 new String[][] {
                     {"speak", "-m", "m", "hello", "--stream=false"},
                     {"server", "-m", "m", "--no-grammar=false"},
+                    {"server", "-m", "m", "--no-stream-tool-calls=false"},
                     {"transcribe", "-m", "m", "-", "--raw-pcm=false"},
                     {"instruct", "-m", "m", "hi", "--no-stream=true"},
                     {"instruct", "-m", "m", "hi", "--stream=off"},

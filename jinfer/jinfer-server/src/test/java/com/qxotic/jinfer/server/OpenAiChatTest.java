@@ -236,5 +236,8 @@ class OpenAiChatTest {
         assertEquals(
                 "length", OpenAiChat.finishReason(Generator.FinishReason.TIMEOUT, false, false));
         assertEquals("length", OpenAiChat.finishReason(Generator.FinishReason.ABORT, false, false));
+        assertEquals("length", OpenAiChat.finishReason(Generator.FinishReason.LENGTH, true, false));
+        assertEquals(
+                "length", OpenAiChat.finishReason(Generator.FinishReason.TIMEOUT, true, false));
     }
 }

@@ -69,9 +69,16 @@ class ServerTest {
                         "https://a.example",
                         "--cors-origin",
                         "https://b.example",
+                        "--no-stream-tool-calls",
                         "-n",
                         "32");
         var c = Server.config(o, null);
+        assertFalse(c.defaults().streamToolCalls());
+        assertTrue(
+                Server.config(Options.parse("server", "-m", "m"), null)
+                        .defaults()
+                        .streamToolCalls(),
+                "tool calls stream unless switched off");
         assertEquals(8, o.threads);
         assertEquals(0, c.bind().getPort());
         assertEquals(7, c.limits().threads());
@@ -343,6 +350,7 @@ class ServerTest {
                 new String[][] {
                     {"--cache", "c.jkv"},
                     {"--no-grammar"},
+                    {"--no-stream-tool-calls"},
                     {"--raw-prompt"},
                     {"--temp", "0"},
                     {"--think", "on"},

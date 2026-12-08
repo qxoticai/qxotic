@@ -30,11 +30,17 @@ final class Sse {
      * the body so each write is timed.
      */
     static Stream begin(HttpExchange exchange, Duration writeTimeout) throws IOException {
+        return begin(exchange, writeTimeout, Duration.ofSeconds(5));
+    }
+
+    /** As above, with the silence after which {@link Stream#gone} writes a keep-alive. */
+    static Stream begin(HttpExchange exchange, Duration writeTimeout, Duration heartbeat)
+            throws IOException {
         Headers headers = exchange.getResponseHeaders();
         headers.set("Content-Type", "text/event-stream; charset=utf-8");
         headers.set("Cache-Control", "no-cache");
         exchange.sendResponseHeaders(200, 0);
-        Stream stream = new Stream(exchange, writeTimeout.toNanos());
+        Stream stream = new Stream(exchange, writeTimeout.toNanos(), heartbeat.toNanos());
         ACTIVE.add(stream);
         return stream;
     }
@@ -134,11 +140,15 @@ final class Sse {
         private final OutputStream out;
         private final long writeStallNanos;
         private volatile long writeStartNanos; // 0 = no write in flight
+        private final long heartbeatNanos;
+        private long lastWriteNanos = System.nanoTime();
+        private boolean gone;
         private int sequence;
 
-        private Stream(HttpExchange exchange, long writeStallNanos) {
+        private Stream(HttpExchange exchange, long writeStallNanos, long heartbeatNanos) {
             this.exchange = exchange;
             this.writeStallNanos = writeStallNanos;
+            this.heartbeatNanos = heartbeatNanos;
             this.out = exchange.getResponseBody();
         }
 
@@ -162,8 +172,23 @@ final class Sse {
             frame("data: [DONE]\n\n");
         }
 
+        /**
+         * True once the client has left. A server that writes nothing cannot see that, so a stream
+         * silent for the heartbeat interval writes an SSE comment, which clients skip.
+         */
+        boolean gone() {
+            if (!gone && System.nanoTime() - lastWriteNanos >= heartbeatNanos) {
+                try {
+                    frame(": keep-alive\n\n");
+                } catch (UncheckedIOException e) {
+                    gone = true;
+                }
+            }
+            return gone;
+        }
+
         private void frame(String text) {
-            writeStartNanos = System.nanoTime();
+            lastWriteNanos = writeStartNanos = System.nanoTime();
             try {
                 out.write(text.getBytes(StandardCharsets.UTF_8));
                 out.flush();

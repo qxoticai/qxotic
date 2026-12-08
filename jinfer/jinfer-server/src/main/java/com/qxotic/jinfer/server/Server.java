@@ -62,14 +62,21 @@ public final class Server {
         private final Worker worker;
         private final Thread reaper; // this server's stalled-write reaper, stopped with it
         private final int stopDelaySeconds;
+        private final Runnable stopGeneration;
         private final CountDownLatch stopped = new CountDownLatch(1);
         private volatile boolean closed;
 
-        private Running(HttpServer http, Worker worker, Thread reaper, int stopDelaySeconds) {
+        private Running(
+                HttpServer http,
+                Worker worker,
+                Thread reaper,
+                int stopDelaySeconds,
+                Runnable stopGeneration) {
             this.http = http;
             this.worker = worker;
             this.reaper = reaper;
             this.stopDelaySeconds = stopDelaySeconds;
+            this.stopGeneration = stopGeneration;
         }
 
         /** The bound address; port 0 in the options binds an ephemeral port readable here. */
@@ -83,8 +90,8 @@ public final class Server {
         }
 
         /**
-         * Stops admission, answers queued callers, lets the reply in flight finish within the
-         * shutdown timeout, and terminates handler threads. Idempotent.
+         * Stops admission, answers queued callers, ends the reply in flight at its next token and
+         * delivers what it has, and terminates handler threads. Idempotent.
          */
         @Override
         public synchronized void close() {
@@ -94,8 +101,9 @@ public final class Server {
             // it. Stopping HTTP first parked them for the whole stop delay and then cut the
             // connections, so the "shutting down" answer went to a closed socket.
             worker.stopAdmission();
-            // the reply in flight finishes and is delivered: stop() waits for running exchanges
-            // up to the shutdown timeout. Interrupting first cut it, so the wait had nothing left.
+            stopGeneration.run();
+            // the reply in flight is cut and delivered: stop() waits for running exchanges up to
+            // the shutdown timeout. Interrupting first cut it, so the wait had nothing left.
             http.stop(stopDelaySeconds);
             worker.close(); // still running past the timeout: interrupted
             reaper.interrupt();
@@ -330,7 +338,12 @@ public final class Server {
         // pins the engine for the life of the JVM. The CLI, which never closes the handle,
         // registers its own; every other caller closes the handle it was given.
         long stopDelay = Math.ceilDiv(config.limits().shutdownTimeout().toNanos(), 1_000_000_000L);
-        return new Running(server, worker, reaper, (int) Math.min(Integer.MAX_VALUE, stopDelay));
+        return new Running(
+                server,
+                worker,
+                reaper,
+                (int) Math.min(Integer.MAX_VALUE, stopDelay),
+                generation::stop);
     }
 
     /**
@@ -669,7 +682,20 @@ public final class Server {
                                                                             "reasoning_content",
                                                                             t))));
                         }
-                        Reply result = generation.chat(request, messages, sinks, audioId);
+                        ToolCallStream calls =
+                                new ToolCallStream(
+                                        request,
+                                        call ->
+                                                sse.emit(
+                                                        chunk.apply(
+                                                                JsonCodec.object(
+                                                                        "tool_calls",
+                                                                        List.of(call)))));
+                        if (config.defaults().streamToolCalls() && sinks != Sinks.NONE)
+                            sinks = sinks.toolCalls(calls::accept);
+                        Reply result =
+                                generation.chat(request, messages, sinks.until(sse::gone), audioId);
+                        calls.finish(calls.streamed() <= result.toolCalls().size());
                         if (spoken != null) spoken.finish();
                         if (result.audio() != null)
                             sse.emit(
@@ -678,17 +704,12 @@ public final class Server {
                                                     audioId,
                                                     "expires_at",
                                                     result.audio().expiresAt())));
-                        if (!result.toolCalls().isEmpty()) {
-                            sse.emit(
-                                    OpenAiSchema.chatCompletionChunk(
-                                            id,
-                                            modelId,
-                                            created,
-                                            JsonCodec.object(
-                                                    "tool_calls",
-                                                    ToolCalls.toolCallDeltas(
-                                                            ToolCalls.toWire(result.toolCalls()))),
-                                            null));
+                        // the calls not streamed above arrive whole
+                        List<Map<String, Object>> owed =
+                                ToolCalls.toolCallDeltas(
+                                        ToolCalls.toWire(result.toolCalls()), calls.streamed());
+                        if (!owed.isEmpty()) {
+                            sse.emit(chunk.apply(JsonCodec.object("tool_calls", owed)));
                         }
                         endStream(
                                 sse,
@@ -763,7 +784,9 @@ public final class Server {
                                         t ->
                                                 OpenAiSchema.completionChunk(
                                                         id, modelId, created, t, null));
-                        Reply result = generation.completion(request, prompt, Sinks.text(sink));
+                        Reply result =
+                                generation.completion(
+                                        request, prompt, Sinks.text(sink).until(sse::gone));
                         endStream(
                                 sse,
                                 request,
@@ -815,7 +838,8 @@ public final class Server {
                                 generation.chat(
                                         request,
                                         messages,
-                                        sink == null ? Sinks.NONE : Sinks.text(sink));
+                                        (sink == null ? Sinks.NONE : Sinks.text(sink))
+                                                .until(sse::gone));
                         List<Map<String, Object>> items =
                                 emitResponseItems(sse, id, mayCallTools, result);
                         // Use the SAME items just emitted; rebuilding can mint new tool-call ids.

@@ -21,6 +21,7 @@ final class SpanToolCallDetector {
     private IntSequence.Builder payloadIds = IntSequence.newBuilder();
     private IntSequence.Builder wireIds = IntSequence.newBuilder();
     private boolean inSpan;
+    private int started;
 
     record Span(String text, IntSequence wireIds, List<Content.ToolCall> calls) {}
 
@@ -39,6 +40,7 @@ final class SpanToolCallDetector {
         if (token == start) {
             bytes.reset();
             inSpan = true;
+            started++;
             payloadIds = IntSequence.newBuilder();
             wireIds = IntSequence.newBuilder();
             wireIds.add(start);
@@ -77,6 +79,10 @@ final class SpanToolCallDetector {
 
     public boolean inSpan() {
         return inSpan;
+    }
+
+    int started() {
+        return started;
     }
 
     public List<Span> spans() {

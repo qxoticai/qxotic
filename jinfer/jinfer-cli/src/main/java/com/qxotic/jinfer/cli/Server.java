@@ -43,6 +43,7 @@ final class Server {
         Duration writeTimeout = ServerConfig.Limits.DEFAULTS.writeTimeout();
         Duration requestTimeout = ServerConfig.Limits.DEFAULTS.requestTimeout();
         boolean noGrammar;
+        boolean noStreamToolCalls;
 
         ServerConfig.Limits limits() {
             return new ServerConfig.Limits(
@@ -67,6 +68,7 @@ final class Server {
             case "--write-timeout" -> s.writeTimeout = seconds(a);
             case "--request-timeout" -> s.requestTimeout = seconds(a);
             case "--no-grammar" -> s.noGrammar = a.flag();
+            case "--no-stream-tool-calls" -> s.noStreamToolCalls = a.flag();
             default -> {
                 return false;
             }
@@ -104,6 +106,8 @@ final class Server {
         o.rejectLanguageOptions(server, kept);
         Options.require(!o.rawPrompt, "--raw-prompt does not apply to %s", server);
         Options.require(!o.server.noGrammar, "--no-grammar does not apply to %s", server);
+        Options.require(
+                !o.server.noStreamToolCalls, "--no-stream-tool-calls does not apply to %s", server);
         Options.require(o.promptCache == null, "--cache/--cache-ro do not apply to %s", server);
     }
 
@@ -201,7 +205,8 @@ final class Server {
                 o.think,
                 o.rawPrompt,
                 o.maxReasoningTokens,
-                o.reasoningCutoffMessage);
+                o.reasoningCutoffMessage,
+                !o.server.noStreamToolCalls);
     }
 
     static int run(Options options, Main.IO io, ModelStore store) throws IOException {
@@ -417,6 +422,7 @@ final class Server {
                   --write-timeout <seconds>  body-read/SSE-write timeout; default 30
                   --request-timeout <seconds>  generation deadline; default 300; 0 disables
                   --no-grammar               disable constrained decoding (language models)
+                  --no-stream-tool-calls     send each tool call whole, once it is complete
                   --cache / --cache-ro <file>  persistent prompt cache (language models)
                   --raw-prompt               default to raw language prompts
 

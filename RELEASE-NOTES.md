@@ -85,6 +85,13 @@ jota adds `DataType.IQ4_NL`.
 
 ### Downloads, media and the server
 
+- **The server streams tool calls as they are written.** A streamed chat completion sends a call's name as soon as the model has written it, then its arguments in fragments, where the whole call arrived in one event after minutes of silence for a large one.
+  It reads the `<function=...>` syntax of Qwen 3.5, Qwen 4, LFM3 and Nemotron; other families, forced calls and the Responses API send each call whole as before.
+  Parameters the tool declares as `string`, `array` or `object` stream as they are written, scalars and undeclared parameters arrive when their value is complete; a call cut short by the token budget keeps its arguments unclosed and ends with `finish_reason` `length`, so no client runs half a call.
+  `--no-stream-tool-calls`, or `ServerConfig.Defaults.streamToolCalls` false, restores whole calls.
+  `ChatEngine.ReplySink` gains `onToolCallText(int index, String text)`, and `ServerConfig.Defaults` the `streamToolCalls` component.
+- **The server stops generating for a client that left, and on Ctrl+C.** A stream silent for five seconds, as during prefill or while a tool call is written, carries a `: keep-alive` comment, so a closed connection is noticed and its reply ends within about ten seconds; it ran to the end before, and every retry waited behind it.
+  Stopping the server cuts the reply in flight at its next token and delivers what it has, where it waited up to 30 s for the reply to finish.
 - **A model is named without `.gguf`.** The server's model id, the name LangChain4j, Spring AI and libjinfer report, and the one a request may give are the file name without its extension: `LFM2.5-350M-Q8_0`, where it was `LFM2.5-350M-Q8_0.gguf`.
   A split model drops its part too, so every shard of Qwen 4 is `Qwen4-35B-A3B-Q4_K_M`.
   A request that still names the file is refused as an unknown model.

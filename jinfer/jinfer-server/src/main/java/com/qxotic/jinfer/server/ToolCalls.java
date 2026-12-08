@@ -26,9 +26,10 @@ final class ToolCalls {
         return out;
     }
 
-    static List<Map<String, Object>> toolCallDeltas(List<Map<String, Object>> calls) {
-        List<Map<String, Object>> out = new ArrayList<>(calls.size());
-        for (int i = 0; i < calls.size(); i++) {
+    /** The calls from {@code from} on as stream deltas, each at its index in the reply. */
+    static List<Map<String, Object>> toolCallDeltas(List<Map<String, Object>> calls, int from) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (int i = from; i < calls.size(); i++) {
             Map<String, Object> delta = new LinkedHashMap<>(calls.get(i));
             delta.put("index", i);
             out.add(delta);

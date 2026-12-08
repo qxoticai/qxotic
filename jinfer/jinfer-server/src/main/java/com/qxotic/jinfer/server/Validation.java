@@ -53,7 +53,7 @@ final class Validation {
                 for (Object part : parts) validateContentPart(part);
             }
             if (m.get("tool_calls") != null) {
-                Values.asArray(m.get("tool_calls"), "tool_calls");
+                OpenAiChat.toolCalls(m.get("tool_calls"));
             }
             substance |=
                     !Values.messageContent(content).isBlank()
@@ -307,6 +307,9 @@ final class Validation {
         require(
                 !usesGrammar || config.limits().grammar(),
                 "grammar constraints are disabled on this server");
+        require(
+                !(usesGrammar && ToolUse.forced(request) != null),
+                "grammar/response_format cannot be combined with a forced tool_choice");
         if (present(request, "reasoning_effort")) {
             String effort = Values.stringValue(request.get("reasoning_effort"), "");
             require(

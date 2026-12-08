@@ -161,4 +161,19 @@ class OpenAiSchemaTest {
         assertNull(bare.get("content"), "a call-only reply keeps the null content");
         assertEquals(1, OpenAiSchema.responseOutputItems("id", callOnly).size());
     }
+
+    @Test
+    void cancelledResponsesReplyReportsIncompleteCancelled() {
+        var result =
+                new Generator.GenerationResult(
+                        new int[0],
+                        OptionalInt.empty(),
+                        Generator.FinishReason.ABORT,
+                        Duration.ZERO,
+                        Duration.ZERO);
+        Reply cancelled = new Reply(result, 3, 0, "", null, List.of(), "cancelled", null);
+        Map<String, Object> response = OpenAiSchema.responseResponse("id", "m", cancelled);
+        assertEquals("incomplete", response.get("status"));
+        assertEquals(Map.of("reason", "cancelled"), response.get("incomplete_details"));
+    }
 }

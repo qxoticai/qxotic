@@ -950,6 +950,10 @@ public final class ChatEngine implements AutoCloseable {
                         request.reasoningCutoffMessage(),
                         encoded.replyPrefix(),
                         speaks);
+        if (request.grammar() != null && request.forcedTool() != ForcedTool.NONE) {
+            throw new IllegalArgumentException(
+                    "grammar cannot be combined with a forced tool call");
+        }
         if (request.grammar() != null) {
             sampler =
                     constrained(
@@ -1355,6 +1359,13 @@ public final class ChatEngine implements AutoCloseable {
         default void on(Delta delta) {}
 
         /**
+         * Tool call {@code index} as the model writes it: raw text in the family's own call syntax,
+         * without its opening and closing markers, and without what the prompt wrote of a forced
+         * call. The parsed call arrives with the finished reply.
+         */
+        default void onToolCallText(int index, String text) {}
+
+        /**
          * The reply's next part in a media {@link Modality}, as soon as it is decoded: a spoken
          * reply's next stretch of speech is a {@link Media.Audio}.
          */
@@ -1480,6 +1491,8 @@ public final class ChatEngine implements AutoCloseable {
         Generator.GenerationListener listener =
                 new Generator.GenerationListener() {
                     private boolean first = true;
+                    private int call = -1; // the tool call being written, counted per reply
+                    private PendingUtf8 callText;
 
                     @Override
                     public boolean onToken(int token) {
@@ -1500,7 +1513,30 @@ public final class ChatEngine implements AutoCloseable {
                                 watch.accept(fragment.text());
                             }
                         } else {
+                            boolean inCall = parser.channel() == Channel.TOOL_CALL;
+                            int prevCall = parser.callIndex();
                             ReplyParser.Fragment fragment = parser.feed(token);
+                            if (parser.channel() == Channel.TOOL_CALL) {
+                                boolean reopened = parser.callIndex() != prevCall;
+                                // opened by this token, re-opened, or seeded by the prompt
+                                if (!inCall || reopened || callText == null) {
+                                    flushCallText(out, call, callText);
+                                    call++;
+                                    callText = new PendingUtf8();
+                                }
+                                if (inCall && !reopened) {
+                                    PendingUtf8.Fragment written =
+                                            callText.add(
+                                                    loaded.tokenizer()
+                                                            .decodeBytes(new int[] {token}),
+                                                    token);
+                                    if (written != null && !written.text().isEmpty())
+                                        out.onToolCallText(call, written.text());
+                                }
+                            } else if (inCall && callText != null) {
+                                flushCallText(out, call, callText);
+                                callText = null;
+                            }
                             if (!fragment.text().isEmpty()) {
                                 // the fragment's own lane, not the parser's post-feed channel:
                                 // a marker flushes the pending bytes of the lane it CLOSES
@@ -1595,6 +1631,12 @@ public final class ChatEngine implements AutoCloseable {
             }
         }
         return new Verbatim(loaded.seed(), positions.build(), codes.build());
+    }
+
+    private static void flushCallText(ReplySink out, int call, PendingUtf8 callText) {
+        if (callText == null) return;
+        PendingUtf8.Fragment tail = callText.flush();
+        if (tail != null && !tail.text().isEmpty()) out.onToolCallText(call, tail.text());
     }
 
     /** The finished reply, from the same parse that streamed - or the raw lane's plain text. */

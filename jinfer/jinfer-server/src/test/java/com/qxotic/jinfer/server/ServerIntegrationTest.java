@@ -631,6 +631,39 @@ class ServerIntegrationTest {
         }
     }
 
+    @Test
+    void closingTheServerCutsTheReplyInFlight() throws Exception {
+        Path path = TestModels.require(MODEL);
+        try (ChatEngine engine =
+                        new ChatEngine(
+                                path,
+                                Map.of(),
+                                PromptCache.Options.DEFAULTS.withContextCapacity(2048));
+                Server.Running server = Server.start(engine, ServerConfig.local(0));
+                HttpClient client = HttpClient.newHttpClient()) {
+            HttpResponse<java.util.stream.Stream<String>> response =
+                    client.send(
+                            HttpRequest.newBuilder(
+                                            URI.create(base(server) + "/v1/chat/completions"))
+                                    .header("Content-Type", "application/json")
+                                    .POST(
+                                            HttpRequest.BodyPublishers.ofString(
+                                                    """
+                                                    {"stream": true, "max_tokens": 1500, "messages": [
+                                                      {"role": "user", "content": "Write a very long story."}]}
+                                                    """))
+                                    .build(),
+                            BodyHandlers.ofLines());
+            var lines = response.body().iterator();
+            lines.next(); // the reply is in flight
+            server.close();
+            StringBuilder rest = new StringBuilder();
+            lines.forEachRemaining(line -> rest.append(line).append('\n'));
+            assertTrue(
+                    rest.toString().contains("\"finish_reason\":\"cancelled\""), rest.toString());
+        }
+    }
+
     private static ChatEngine engine(Path path, PromptCache.Options options) {
         return new ChatEngine(path, Map.of(), options.withContextCapacity(256));
     }
