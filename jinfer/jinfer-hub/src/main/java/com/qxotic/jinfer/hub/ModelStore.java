@@ -1512,9 +1512,13 @@ public final class ModelStore {
     private static boolean isQuant(String name, String quant, String model) {
         String stem = stemOf(name);
         int cut = stem.length() - quant.length() - 1;
-        if (cut <= 0
-                || "-.".indexOf(stem.charAt(cut)) < 0
-                || !stem.regionMatches(true, cut + 1, quant, 0, quant.length())) {
+        if (cut <= 0 || !stem.regionMatches(true, cut + 1, quant, 0, quant.length())) {
+            return false;
+        }
+        // an underscore joins a quant's own parts too (Q4_K_XL), so it ends the name only before
+        // a whole tag: inflect_nano_v2_q8_0 is Q8_0, and Q4_K_XL is never K_XL
+        char join = stem.charAt(cut);
+        if ("-.".indexOf(join) < 0 && !(join == '_' && quant.matches("(?i)[a-z]+\\d.*"))) {
             return false;
         }
         String own = stem.substring(0, cut);
