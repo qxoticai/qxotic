@@ -9,11 +9,12 @@ A skipped test is not a pass.
 
 ```sh
 make ci
-make ci-test ci-corpus MAVEN_FLAGS=-DargLine=-XX:-UseJVMCICompiler
+JAVA_TOOL_OPTIONS=-XX:-UseJVMCICompiler make ci-test ci-corpus
 ```
 
 `make ci` downloads the tokenizer fixtures, checks formatting, runs model-free and corpus tests, and verifies unsigned release packaging.
-The second command reruns the tests on C2: `argLine` reaches the test JVMs alone, where `JAVA_TOOL_OPTIONS` would reach every JVM and announce itself in the output of the ones the tests start.
+The second command reruns the tests on C2, the way CI does: `JAVA_TOOL_OPTIONS` reaches every forked test JVM.
+A `-DargLine` on the command line does not, because the modules that set their own `argLine` (jinfer, jam, jota) never see it, and the run would repeat the first JIT while reporting green.
 Formatting and model-free tests include the opt-in Maple and jinfer examples.
 The release-packaging step starts with `clean`, so preserve test reports before it if needed.
 It skips tests, signatures and native-library verification: a green result does not mean the artifacts are ready to publish.
