@@ -36,6 +36,7 @@ jota adds `DataType.IQ4_NL`.
 
 - **Tool arguments take their declared types.** A string argument whose schema type is not `string` becomes the JSON or Python literal it spells, `3`, `True` or `[{'name': 'Ada'}]`, for every caller of the chat engine; LangChain4j alone had unwrapped stringified arrays and objects.
   Declared strings, undeclared arguments and text that does not parse stay as written.
+- **Structured output names its schema.** The line the LangChain4j adapter and the server add to the prompt for a JSON schema now carries the schema's name, `Reply with JSON of this shape (Owner): ...`, so a field like `name` beside a nested object with its own is no longer ambiguous; a schema without a name gets the line as before.
 - **A constrained reply ends where its grammar does.** When a grammar segment may stop, only what can follow it is allowed: an unbounded grammar no longer runs to the token limit, and a stray call opener no longer surfaces as text.
 - **A repetition after a literal repeats the literal.** In GBNF, `"ab"+` accepts `abab` and refuses `abb`, as in llama.cpp; it had bound to the last byte.
   A `{min,max}` above 4096 and a grammar that compiles past 262144 slots are refused.
