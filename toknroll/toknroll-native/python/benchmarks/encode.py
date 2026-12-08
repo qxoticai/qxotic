@@ -62,7 +62,7 @@ def main() -> None:
     parser.add_argument("engine", choices=["toknroll", "tokenizers", "tiktoken"])
     parser.add_argument("model", help="the Hugging Face repository whose tokenizer is measured")
     parser.add_argument("--encoding", help="tiktoken's encoding for the model, such as o200k_harmony")
-    parser.add_argument("--corpus", type=Path, default=Path.home() / ".cache/qxotic/toknroll/corpus/enwik8")
+    parser.add_argument("--corpus", type=Path, default=Path.home() / ".cache/toknroll/corpus/enwik8")
     parser.add_argument("--megabytes", type=float, default=8, help="how much text is measured")
     args = parser.parse_args()
 

@@ -2,7 +2,7 @@
 """Download the enwik8 corpus into the toknroll corpus cache, where the tests look for it.
 
 The location mirrors TestCachePaths.corpusDir(): TOKNROLL_CACHE_ROOT if set, else the OS cache
-directory under qxotic/toknroll, plus "corpus". A present, complete corpus is left alone.
+directory under toknroll, plus "corpus". A present, complete corpus is left alone.
 """
 import argparse
 import os
@@ -52,7 +52,7 @@ def default_corpus_dir() -> pathlib.Path:
         base = home / "Library" / "Caches"
     else:
         base = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache")
-    return base / "qxotic" / "toknroll" / "corpus"
+    return base / "toknroll" / "corpus"
 
 
 def main() -> None:

@@ -72,6 +72,7 @@ jota adds `DataType.IQ4_NL`.
   A revision is checked like every other path segment of the cache.
   Concurrent `fork()`s no longer clear each other's guard in libtoknroll, and Python's `Tokenizer.close()` is safe from two threads.
   Qwen 4 from its repository matches tiktoken, and Inkling 2's GGUF matches llama.cpp.
+  The header and tokenizer cache of toknroll-gguf and toknroll-hf defaults to `~/.cache/toknroll` (`~/Library/Caches/toknroll`, `%LOCALAPPDATA%\toknroll`), where it was `qxotic/toknroll/cache` under the same directory; what the old one holds is fetched again, or moved by hand.
 
 ### jam
 

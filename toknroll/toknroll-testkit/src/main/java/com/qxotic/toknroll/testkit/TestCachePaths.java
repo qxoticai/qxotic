@@ -15,7 +15,6 @@ public final class TestCachePaths {
 
     public static final String ROOT_ENV = "TOKNROLL_CACHE_ROOT";
 
-    private static final String ORG_DIR = "qxotic";
     private static final String APP_DIR = "toknroll";
     private static final String TEST_ARTIFACTS_DIR = "test-artifacts";
 
@@ -32,7 +31,7 @@ public final class TestCachePaths {
         if (override != null && !override.isBlank()) {
             return Paths.get(override);
         }
-        return osCacheDir().resolve(ORG_DIR).resolve(APP_DIR);
+        return osCacheDir().resolve(APP_DIR);
     }
 
     private static Path testArtifactsRoot() {

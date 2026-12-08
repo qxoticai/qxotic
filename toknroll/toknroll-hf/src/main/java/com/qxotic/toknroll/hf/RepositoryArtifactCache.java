@@ -29,7 +29,6 @@ final class RepositoryArtifactCache {
     private static final String HF_TOKEN_ENV = "HF_TOKEN";
     private static final String MODELSCOPE_TOKEN_PROPERTY = "toknroll.modelscope.token";
     private static final String MODELSCOPE_TOKEN_ENV = "MODELSCOPE_TOKEN";
-    private static final String DEFAULT_CACHE_DIR = "cache";
     private static final String HUGGINGFACE_ENDPOINT = "https://huggingface.co";
     private static final Pattern COMMIT_SHA = Pattern.compile("[0-9a-f]{40}");
 
@@ -278,18 +277,18 @@ final class RepositoryArtifactCache {
         if (os.contains("win")) {
             String localAppData = System.getenv("LOCALAPPDATA");
             if (localAppData != null && !localAppData.isBlank()) {
-                return Path.of(localAppData, "qxotic", "toknroll", DEFAULT_CACHE_DIR);
+                return Path.of(localAppData, "toknroll");
             }
-            return Path.of(home, "AppData", "Local", "qxotic", "toknroll", DEFAULT_CACHE_DIR);
+            return Path.of(home, "AppData", "Local", "toknroll");
         }
         if (os.contains("mac")) {
-            return Path.of(home, "Library", "Caches", "qxotic", "toknroll", DEFAULT_CACHE_DIR);
+            return Path.of(home, "Library", "Caches", "toknroll");
         }
         String xdg = System.getenv("XDG_CACHE_HOME");
         if (xdg != null && !xdg.isBlank()) {
-            return Path.of(xdg, "qxotic", "toknroll", DEFAULT_CACHE_DIR);
+            return Path.of(xdg, "toknroll");
         }
-        return Path.of(home, ".cache", "qxotic", "toknroll", DEFAULT_CACHE_DIR);
+        return Path.of(home, ".cache", "toknroll");
     }
 
     private static boolean isImmutable(String revision) {

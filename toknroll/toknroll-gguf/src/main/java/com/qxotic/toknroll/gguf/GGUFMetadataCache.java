@@ -22,7 +22,6 @@ import java.util.concurrent.atomic.AtomicLong;
 final class GGUFMetadataCache {
     private static final String ROOT_PROPERTY = "toknroll.cache.root";
     private static final String ROOT_ENV = "TOKNROLL_CACHE_ROOT";
-    private static final String DEFAULT_CACHE_DIR = "cache";
 
     private static final String HF_TOKEN_PROPERTY = "toknroll.huggingface.token";
     private static final String HF_TOKEN_ENV = "HF_TOKEN";
@@ -276,18 +275,18 @@ final class GGUFMetadataCache {
         if (os.contains("win")) {
             String localAppData = System.getenv("LOCALAPPDATA");
             if (localAppData != null && !localAppData.isBlank()) {
-                return Path.of(localAppData, "qxotic", "toknroll", DEFAULT_CACHE_DIR);
+                return Path.of(localAppData, "toknroll");
             }
-            return Path.of(home, "AppData", "Local", "qxotic", "toknroll", DEFAULT_CACHE_DIR);
+            return Path.of(home, "AppData", "Local", "toknroll");
         }
         if (os.contains("mac")) {
-            return Path.of(home, "Library", "Caches", "qxotic", "toknroll", DEFAULT_CACHE_DIR);
+            return Path.of(home, "Library", "Caches", "toknroll");
         }
         String xdg = System.getenv("XDG_CACHE_HOME");
         if (xdg != null && !xdg.isBlank()) {
-            return Path.of(xdg, "qxotic", "toknroll", DEFAULT_CACHE_DIR);
+            return Path.of(xdg, "toknroll");
         }
-        return Path.of(home, ".cache", "qxotic", "toknroll", DEFAULT_CACHE_DIR);
+        return Path.of(home, ".cache", "toknroll");
     }
 
     private static String firstNonBlank(String... values) {

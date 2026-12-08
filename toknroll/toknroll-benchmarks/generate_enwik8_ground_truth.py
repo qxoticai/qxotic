@@ -508,7 +508,7 @@ def main():
     parser.add_argument(
         "--cache-root",
         default=os.environ.get("TOKNROLL_TEST_CACHE_ROOT", ""),
-        help="Cache root override (defaults to the OS-specific qxotic/toknroll cache; enwik8 lands in its corpus/ subdirectory)",
+        help="Cache root override (defaults to the OS-specific toknroll cache; enwik8 lands in its corpus/ subdirectory)",
     )
 
     args = parser.parse_args()

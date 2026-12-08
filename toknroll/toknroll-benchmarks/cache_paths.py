@@ -36,7 +36,7 @@ def _resolve_cache_root() -> Path:
     configured = os.environ.get("TOKNROLL_CACHE_ROOT", "").strip()
     if configured:
         return Path(configured).expanduser().resolve()
-    return _os_cache_dir() / "qxotic" / "toknroll"
+    return _os_cache_dir() / "toknroll"
 
 
 def _os_cache_dir() -> Path:
