@@ -277,7 +277,7 @@ curl -sS http://127.0.0.1:8080/v1/systemone \
 The answers come back under the questions' names (the numbers here are an example):
 
 ```json
-{"model": "d1-2B-Q8_0.gguf",
+{"model": "d1-2B-Q8_0",
  "answers": {
    "refund":  {"type": "noul", "noul": 0.97},
    "team":    {"type": "choice", "choice": "billing",

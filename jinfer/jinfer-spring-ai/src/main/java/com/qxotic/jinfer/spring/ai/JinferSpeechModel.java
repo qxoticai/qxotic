@@ -73,7 +73,7 @@ public final class JinferSpeechModel implements TextToSpeechModel, AutoCloseable
     private JinferSpeechModel(Builder b) {
         this.defaultOptions = TextToSpeechOptions.builder().speed(b.speed).build();
         this.maxInputChars = b.maxInputChars;
-        this.modelName = b.modelPath == null ? null : b.modelPath.getFileName().toString();
+        this.modelName = b.modelPath == null ? null : Models.name(b.modelPath);
         this.observationRegistry = b.observationRegistry;
         this.observationConvention = b.observationConvention;
         // an arena this instance creates is this instance's to free on EVERY path out of here,

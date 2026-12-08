@@ -123,7 +123,7 @@ public final class Lfm2Provider implements ModelProvider {
                 IntSequence.empty(),
                 model.configuration().embeddingLength(),
                 model.configuration().embeddingLength(), // fixed 1024-dim vector; no MRL claim
-                path.getFileName().toString(),
+                Models.name(path),
                 // the card's retrieval framing: LFM2.5-Embedding is trained on this exact pair
                 "query: ",
                 "document: ");
@@ -147,7 +147,6 @@ public final class Lfm2Provider implements ModelProvider {
                             + " checkpoint embeds via Models.loadEmbedder");
         int bos = gguf.getValue(int.class, "tokenizer.ggml.bos_token_id");
         int pad = gguf.getValue(int.class, "tokenizer.ggml.padding_token_id");
-        return new LoadedReranker<>(
-                model, new Lfm2Colbert(model, bos, pad), path.getFileName().toString());
+        return new LoadedReranker<>(model, new Lfm2Colbert(model, bos, pad), Models.name(path));
     }
 }

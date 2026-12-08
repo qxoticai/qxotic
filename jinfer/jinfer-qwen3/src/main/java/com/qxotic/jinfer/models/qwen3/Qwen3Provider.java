@@ -5,6 +5,7 @@ import com.qxotic.jinfer.chat.LoadedEmbedder;
 import com.qxotic.jinfer.chat.LoadedModel;
 import com.qxotic.jinfer.chat.LoadedReranker;
 import com.qxotic.jinfer.chat.ModelProvider;
+import com.qxotic.jinfer.chat.Models;
 import com.qxotic.jinfer.llm.SpecialTokens;
 import com.qxotic.toknroll.IntSequence;
 import com.qxotic.toknroll.Tokenizer;
@@ -86,7 +87,7 @@ public final class Qwen3Provider implements ModelProvider {
                 IntSequence.of(eos),
                 model.configuration().embeddingLength(),
                 32, // model card: Matryoshka output supports every width from 32 to native
-                path.getFileName().toString(),
+                Models.name(path),
                 // the card's instructed-query framing, default retrieval task, verbatim
                 // (get_detailed_instruct: 'Instruct: {task}\nQuery:{query}' - no space after
                 // Query:); documents are embedded bare per the same card
@@ -99,6 +100,6 @@ public final class Qwen3Provider implements ModelProvider {
     public LoadedReranker<?> loadReranker(GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
             throws IOException {
         Qwen3 model = Qwen3.loadModel(path, gguf, arena, tokenizer);
-        return new LoadedReranker<>(model, new Qwen3Reranker(model), path.getFileName().toString());
+        return new LoadedReranker<>(model, new Qwen3Reranker(model), Models.name(path));
     }
 }

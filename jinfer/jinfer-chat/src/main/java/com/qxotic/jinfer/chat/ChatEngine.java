@@ -203,7 +203,7 @@ public final class ChatEngine implements AutoCloseable {
                 // null = none, as everywhere else companions are accepted: "no companions" and
                 // "an empty map" must not be two states, and this threw NullPointerException
                 load(modelPath, companions == null ? Map.of() : Map.copyOf(companions)),
-                modelPath.getFileName().toString(),
+                Models.name(modelPath),
                 cacheOptions);
     }
 

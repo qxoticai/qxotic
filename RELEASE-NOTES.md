@@ -85,6 +85,9 @@ jota adds `DataType.IQ4_NL`.
 
 ### Downloads, media and the server
 
+- **A model is named without `.gguf`.** The server's model id, the name LangChain4j, Spring AI and libjinfer report, and the one a request may give are the file name without its extension: `LFM2.5-350M-Q8_0`, where it was `LFM2.5-350M-Q8_0.gguf`.
+  A split model drops its part too, so every shard of Qwen 4 is `Qwen4-35B-A3B-Q4_K_M`.
+  A request that still names the file is refused as an unknown model.
 - **Tokens stay home.** The hub never sends a token to an `http://` endpoint, and the `hf auth login` token file only to Hugging Face itself.
   A redirect to another origin drops `Cookie` and `Proxy-Authorization` with `Authorization`, and a refused header no longer prints its value.
 - **Proxies.** A proxy variable's default port is 80 for `http` and 443 for `https`, where it was 8080, and its host is not resolved when the variable is read.

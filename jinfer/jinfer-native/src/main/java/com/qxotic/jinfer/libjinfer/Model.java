@@ -102,7 +102,7 @@ final class Model {
             int contextCapacity) {
         this.kind = kind;
         this.path = path;
-        this.name = path.getFileName().toString();
+        this.name = Models.name(path);
         this.companions = companions;
         this.arena = arena;
         this.header = header;

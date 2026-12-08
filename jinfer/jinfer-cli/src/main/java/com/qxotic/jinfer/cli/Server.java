@@ -130,7 +130,7 @@ final class Server {
             LoadSpinner spinner,
             Main.IO io)
             throws IOException {
-        String name = files.model().getFileName().toString();
+        String name = Models.name(files.model());
         boolean embedding = kind == ModelProvider.Retrieval.EMBEDDING;
         RetrievalServer.Running running;
         int capacity;
@@ -296,7 +296,7 @@ final class Server {
             ServerConfig config,
             Main.IO io)
             throws IOException {
-        String name = files.model().getFileName().toString();
+        String name = Models.name(files.model());
         int capacity = options.contextCapacity == null ? 0 : options.contextCapacity;
         DecisionServer.Running running;
         try {
@@ -316,13 +316,11 @@ final class Server {
             throws IOException {
         TranscriptionServer.Running running;
         try {
-            running =
-                    TranscriptionServer.start(
-                            model, files.model().getFileName().toString(), config);
+            running = TranscriptionServer.start(model, Models.name(files.model()), config);
         } catch (BindException e) {
             throw bindFailure(config, e);
         }
-        io.err().printf("model       %s%n", files.model().getFileName().toString());
+        io.err().printf("model       %s%n", Models.name(files.model()));
         listening(
                 io.err(),
                 config.bind(),

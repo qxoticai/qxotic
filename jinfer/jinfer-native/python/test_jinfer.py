@@ -118,7 +118,7 @@ ok(N.lib.jinfer_log_set(toknroll._native.log_callback("jinfer"), None) == N.EINV
 ok(N.lib.toknroll_log_set(toknroll._native.log_callback("jinfer"), None) == N.EINVAL and b"toknroll_log_set must come once" in N.lib.toknroll_last_error(None), "toknroll_log_set is the same one")
 ok(isinstance(m, jinfer.LanguageModel) and not hasattr(m, "embed") and not hasattr(m, "kind"), f"{m!r}")
 ok("kernels=native" in repr(m) and "threads=" in repr(m), f"repr says what runs: {m!r}")
-ok(m.context_capacity == min(4096, m.max_context_length) and m.max_context_length >= m.context_capacity and m.name.endswith(".gguf"), f"properties: capacity {m.context_capacity} of {m.max_context_length}")
+ok(m.context_capacity == min(4096, m.max_context_length) and m.max_context_length >= m.context_capacity and m.name == "LFM2.5-350M-Q8_0", f"properties: name {m.name}, capacity {m.context_capacity} of {m.max_context_length}")
 with jinfer.load(LM, context_capacity=1024) as small:
     ok(small.context_capacity == 1024 and small.max_context_length == m.max_context_length, "context_capacity=1024 is the state in use, the maximum unchanged")
     try:

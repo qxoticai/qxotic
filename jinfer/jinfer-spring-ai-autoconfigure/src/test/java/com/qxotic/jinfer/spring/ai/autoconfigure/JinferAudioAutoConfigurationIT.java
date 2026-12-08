@@ -2,6 +2,7 @@ package com.qxotic.jinfer.spring.ai.autoconfigure;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.qxotic.jinfer.chat.Models;
 import com.qxotic.jinfer.spring.ai.JinferSpeechModel;
 import com.qxotic.jinfer.spring.ai.JinferTranscriptionModel;
 import com.qxotic.jinfer.testkit.TestModels;
@@ -56,10 +57,9 @@ class JinferAudioAutoConfigurationIT {
                                     .hasAnObservationWithAKeyValue("gen_ai.system", "jinfer")
                                     // each names the GGUF that answered it
                                     .hasAnObservationWithAKeyValue(
-                                            "gen_ai.request.model", speech.getFileName().toString())
+                                            "gen_ai.request.model", Models.name(speech))
                                     .hasAnObservationWithAKeyValue(
-                                            "gen_ai.request.model",
-                                            transcription.getFileName().toString());
+                                            "gen_ai.request.model", Models.name(transcription));
                         });
     }
 }

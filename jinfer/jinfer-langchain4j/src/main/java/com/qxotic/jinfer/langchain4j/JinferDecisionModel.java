@@ -100,7 +100,7 @@ public final class JinferDecisionModel implements DecisionModel, AutoCloseable {
                 throw new UncheckedIOException("failed to load model: " + e.getMessage(), e);
             }
             this.state = model.newState(b.contextCapacity);
-            this.modelName = b.modelPath == null ? null : b.modelPath.getFileName().toString();
+            this.modelName = b.modelPath == null ? null : Models.name(b.modelPath);
             this.independent = b.independent;
             this.videoSampler = b.videoSampler;
             this.listeners = b.listeners;

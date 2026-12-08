@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.qxotic.jinfer.chat.Models;
 import com.qxotic.jinfer.testkit.TestModels;
 import io.micrometer.observation.tck.TestObservationRegistry;
 import io.micrometer.observation.tck.TestObservationRegistryAssert;
@@ -424,8 +425,7 @@ class JinferChatModelIT {
         TestObservationRegistryAssert.assertThat(observations)
                 .hasAnObservationWithAKeyValue("gen_ai.system", "jinfer");
         TestObservationRegistryAssert.assertThat(observations)
-                .hasAnObservationWithAKeyValue(
-                        "gen_ai.request.model", MODEL.getFileName().toString());
+                .hasAnObservationWithAKeyValue("gen_ai.request.model", Models.name(MODEL));
         // (the convention emits gen_ai.request.stream only on streaming spans)
         // the convention read the response: usage and finish reason made it onto the span
         TestObservationRegistryAssert.assertThat(observations)

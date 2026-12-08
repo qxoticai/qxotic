@@ -62,6 +62,14 @@ class ModelsTest {
     }
 
     @Test
+    void aModelIsNamedWithoutItsExtensionOrItsSplitPart() {
+        assertEquals("LFM2.5-350M-Q8_0", Models.name(Path.of("/models/LFM2.5-350M-Q8_0.gguf")));
+        assertEquals("Qwen4-Q4_K_M", Models.name(Path.of("Qwen4-Q4_K_M-00002-of-00003.gguf")));
+        assertEquals("tdt-0.6b-v3-q8_0", Models.name(Path.of("tdt-0.6b-v3-q8_0.GGUF")));
+        assertEquals("weights.bin", Models.name(Path.of("weights.bin")));
+    }
+
+    @Test
     void theLongestArtifactPrefixWins() {
         assertEquals("com.qxotic:jinfer-qwen35", Models.artifactFor("qwen35moe"));
         assertEquals("com.qxotic:jinfer-qwen35", Models.artifactFor("qwen35"));

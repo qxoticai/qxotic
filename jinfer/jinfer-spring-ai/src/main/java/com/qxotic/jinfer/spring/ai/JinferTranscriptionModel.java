@@ -52,7 +52,7 @@ public final class JinferTranscriptionModel
     private volatile boolean closed;
 
     private JinferTranscriptionModel(Builder b) {
-        this.modelName = b.modelPath == null ? null : b.modelPath.getFileName().toString();
+        this.modelName = b.modelPath == null ? null : Models.name(b.modelPath);
         this.observationRegistry = b.observationRegistry;
         this.observationConvention = b.observationConvention;
         Arena created = b.model == null ? Arenas.newCrossThread() : null;

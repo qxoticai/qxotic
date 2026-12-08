@@ -3,6 +3,7 @@ package com.qxotic.jinfer.models.gemmaembedding2;
 import com.qxotic.format.gguf.GGUF;
 import com.qxotic.jinfer.chat.LoadedEmbedder;
 import com.qxotic.jinfer.chat.ModelProvider;
+import com.qxotic.jinfer.chat.Models;
 import com.qxotic.toknroll.IntSequence;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
@@ -56,7 +57,7 @@ public final class GemmaEmbedding2Provider implements ModelProvider {
                 IntSequence.of(model.eos),
                 model.configuration().embeddingLengthOut(),
                 128,
-                path.getFileName().toString(),
+                Models.name(path),
                 GemmaEmbedding2.SEARCH_QUERY,
                 GemmaEmbedding2.DOCUMENT,
                 model.template::encodeText);

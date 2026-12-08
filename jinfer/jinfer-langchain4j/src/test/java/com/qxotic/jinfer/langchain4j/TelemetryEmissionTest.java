@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.qxotic.jinfer.chat.Models;
 import com.qxotic.jinfer.testkit.TestModels;
 import dev.langchain4j.data.segment.TextSegment;
 import java.nio.file.Files;
@@ -55,7 +56,7 @@ class TelemetryEmissionTest {
         assertEquals("text", event.getString("outputType"));
         assertEquals("", event.getString("errorType"), "a successful call reports no error");
         assertNotNull(event.getString("finishReason"));
-        assertTrue(event.getString("model").endsWith(".gguf"), event.getString("model"));
+        assertEquals("Llama-3.2-1B-Instruct-Q8_0", event.getString("model"));
 
         assertTrue(event.getInt("inputTokens") > 0, "the prompt had tokens");
         assertTrue(event.getInt("outputTokens") > 0, "the reply had tokens");
@@ -123,10 +124,10 @@ class TelemetryEmissionTest {
         assertEquals(1, events.size(), "one embedAll call, one event");
         RecordedEvent event = events.get(0);
         assertEquals("embeddings", event.getString("operation"));
-        assertTrue(
-                event.getString("model").endsWith(".gguf"),
-                "identity now comes from LoadedEmbedder, not the adapter: "
-                        + event.getString("model"));
+        assertEquals(
+                "Qwen3-Embedding-0.6B-Q8_0",
+                event.getString("model"),
+                "identity now comes from LoadedEmbedder, not the adapter");
         assertEquals("", event.getString("errorType"));
         assertTrue(event.getInt("inputTokens") > 0, "the batch had tokens");
         assertEquals(0, event.getInt("outputTokens"), "an encode generates nothing");
@@ -184,7 +185,7 @@ class TelemetryEmissionTest {
         Path gguf =
                 TestModels.require(
                         "hf.co/unsloth/Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q8_0.gguf");
-        String modelName = gguf.getFileName().toString();
+        String modelName = Models.name(gguf);
         CompletableFuture<RecordedEvent> published = new CompletableFuture<>();
 
         try (var model = JinferChatModel.builder().modelPath(gguf).maxOutputTokens(8).build()) {

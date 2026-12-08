@@ -435,7 +435,7 @@ final class JinferDecisionModelComprehensiveIT {
     void theModelNameIsTheCheckpointAndCannotBeSwitched() {
         try (JinferDecisionModel named =
                 JinferDecisionModel.builder().modelPath(TestModels.require(D1)).build()) {
-            assertEquals("d1-2B-Q8_0.gguf", named.modelName());
+            assertEquals("d1-2B-Q8_0", named.modelName());
             DecisionRequest same =
                     DecisionRequest.builder()
                             .input("I was charged twice and I want my money back today.")
@@ -444,11 +444,11 @@ final class JinferDecisionModelComprehensiveIT {
                                     YesNoQuestion.from("Is the customer asking for a refund?"))
                             .parameters(
                                     DecisionRequestParameters.builder()
-                                            .modelName("d1-2B-Q8_0.gguf")
+                                            .modelName("d1-2B-Q8_0")
                                             .build())
                             .build();
             DecisionResponse response = named.decide(same);
-            assertEquals("d1-2B-Q8_0.gguf", response.modelName());
+            assertEquals("d1-2B-Q8_0", response.modelName());
             assertTrue(response.yesNo("refund").isYes(0.5));
 
             DecisionRequest other =

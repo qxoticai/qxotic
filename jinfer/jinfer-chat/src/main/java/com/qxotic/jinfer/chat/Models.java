@@ -196,6 +196,14 @@ public final class Models {
     }
 
     /**
+     * The name a model goes by: its file name without {@code .gguf} and without a split's {@code
+     * -00001-of-00003}.
+     */
+    public static String name(Path path) {
+        return path.getFileName().toString().replaceFirst("(?i)(-\\d{5}-of-\\d{5})?\\.gguf$", "");
+    }
+
+    /**
      * Loads {@code path}. Weights map into {@code arena}: who provides the arena owns the weights'
      * lifetime ({@code ofAuto} = GC-managed, {@code global} = process, {@code ofShared} =
      * deterministic - it must outlive every model sharing the weights).

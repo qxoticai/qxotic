@@ -3,6 +3,7 @@ package com.qxotic.jinfer.models.clipstral;
 import com.qxotic.format.gguf.GGUF;
 import com.qxotic.jinfer.chat.LoadedEmbedder;
 import com.qxotic.jinfer.chat.ModelProvider;
+import com.qxotic.jinfer.chat.Models;
 import com.qxotic.toknroll.IntSequence;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
@@ -59,7 +60,7 @@ public final class ClipstralProvider implements ModelProvider {
                 IntSequence.of(model.eos),
                 dimension,
                 dimension,
-                path.getFileName().toString(),
+                Models.name(path),
                 "",
                 "");
     }

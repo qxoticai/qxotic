@@ -210,10 +210,7 @@ public final class Main {
         ChatEngine engine;
         try {
             engine =
-                    new ChatEngine(
-                                    model,
-                                    files.model().getFileName().toString(),
-                                    options.cacheOptions())
+                    new ChatEngine(model, Models.name(files.model()), options.cacheOptions())
                             .speculationDepth(options.speculationDepth);
         } catch (IllegalArgumentException refused) {
             throw Options.asFlag(refused); // the cache's refusal of a capacity, as the flag's

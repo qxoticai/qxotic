@@ -341,7 +341,7 @@ final class JinferDecisionModelComprehensiveIT {
                                             YesNoQuestion.of(
                                                     "Is the customer asking for a refund?"))
                                     .build());
-            assertEquals("d1-2B-Q8_0.gguf", response.getMetadata().getModel());
+            assertEquals("d1-2B-Q8_0", response.getMetadata().getModel());
             assertTrue(response.getYesNo("refund").isYes());
 
             // naming the loaded model is the same request; naming another is refused
@@ -349,7 +349,7 @@ final class JinferDecisionModelComprehensiveIT {
                     DecisionPrompt.builder()
                             .text("x")
                             .question("q", YesNoQuestion.of("?"))
-                            .options(DecisionOptions.builder().model("d1-2B-Q8_0.gguf").build())
+                            .options(DecisionOptions.builder().model("d1-2B-Q8_0").build())
                             .build());
             UnsupportedOperationException refused =
                     assertThrows(
