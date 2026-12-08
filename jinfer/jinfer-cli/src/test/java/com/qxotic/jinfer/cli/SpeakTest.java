@@ -124,10 +124,10 @@ final class SpeakTest {
         String capture =
                 """
                 #!/bin/sh
-                if [ "$#" -eq 2 ] && [ "$1" = "-q" ]; then shift; fi
-                if [ "$#" -eq 1 ]; then
-                    printf '%s\\n' "$1" >> "$PLAYBACK_CAPTURE/temporary-wavs.txt"
-                    /bin/cp "$1" "$PLAYBACK_CAPTURE/clip-$$.wav"
+                for file; do :; done  # the clip is the last argument, "-" a stream on stdin
+                if [ "$file" != "-" ]; then
+                    printf '%s\\n' "$file" >> "$PLAYBACK_CAPTURE/temporary-wavs.txt"
+                    /bin/cp "$file" "$PLAYBACK_CAPTURE/clip-$$.wav"
                 else
                     /bin/cat > "$PLAYBACK_CAPTURE/stream.pcm"
                 fi
@@ -173,9 +173,9 @@ final class SpeakTest {
                     players.resolve(player),
                     """
                     #!/bin/sh
-                    if [ "$#" -eq 2 ] && [ "$1" = "-q" ]; then shift; fi
-                    if [ "$#" -eq 1 ]; then
-                        printf '%s\\n' "$1" >> "$PLAYBACK_CAPTURE/temporary-wavs.txt"
+                    for file; do :; done  # the clip is the last argument, "-" a stream on stdin
+                    if [ "$file" != "-" ]; then
+                        printf '%s\\n' "$file" >> "$PLAYBACK_CAPTURE/temporary-wavs.txt"
                     fi
                     exit 7
                     """);
