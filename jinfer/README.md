@@ -406,6 +406,7 @@ Use `speak` with a speech model and `--output` to write a 16-bit PCM WAV:
 
 ```bash
 jbang jinfer@qxoticai -m remixerdec/Inflect-Nano-v2-GGUF:Q8_0 \
+  --with lexicon=remixerdec/Inflect-Nano-v2-GGUF/lexicon.bin \
   speak "Hello world." --output hello.wav --speed 1.2
 
 jbang jinfer@qxoticai -m simonfxr/kokoro.cpp-GGUF/kokoro-82m-q8_0.gguf \
@@ -414,7 +415,7 @@ jbang jinfer@qxoticai -m simonfxr/kokoro.cpp-GGUF/kokoro-82m-q8_0.gguf \
 ```
 
 Local model and companion paths work too.
-Kokoro requires a `voice` companion; Inflect2 optionally accepts a pronunciation lexicon via `--with lexicon=<path|ref>`.
+Kokoro requires a `voice` companion; Inflect2 takes its pronunciation lexicon via `--with lexicon=<path|ref>`, and without one it needs `espeak-ng` on the `PATH`.
 `--speed` selects a positive speaking-rate multiplier within the model's supported range; omitted, it uses the model's default.
 Without `--output`, speech is played after synthesis.
 

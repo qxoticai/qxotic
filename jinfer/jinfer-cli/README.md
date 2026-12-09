@@ -122,16 +122,17 @@ Speech plays after synthesis. `--stream` starts playback as audio becomes availa
 
 ```sh
 TTS=remixerdec/Inflect-Nano-v2-GGUF:Q8_0
-jinfer speak -m "$TTS" "Hello world."
-jinfer speak -m "$TTS" --stream "Play the first sentence. Then the second."
-jinfer speak -m "$TTS" --output speech.wav --speed 1.2 "Hello world."
+LEXICON=remixerdec/Inflect-Nano-v2-GGUF/lexicon.bin
+jinfer speak -m "$TTS" --with lexicon="$LEXICON" "Hello world."
+jinfer speak -m "$TTS" --with lexicon="$LEXICON" --stream "Play the first sentence. Then the second."
+jinfer speak -m "$TTS" --with lexicon="$LEXICON" --output speech.wav --speed 1.2 "Hello world."
 ```
 
 Read text from another command, or write WAV bytes to stdout with `--output -`:
 
 ```sh
-jinfer instruct -m "$LM" -n 64 "Write a short greeting." | jinfer speak -m "$TTS" -
-printf '%s\n' 'Hello world.' | jinfer speak -m "$TTS" - --output - > speech.wav
+jinfer instruct -m "$LM" -n 64 "Write a short greeting." | jinfer speak -m "$TTS" --with lexicon="$LEXICON" -
+printf '%s\n' 'Hello world.' | jinfer speak -m "$TTS" --with lexicon="$LEXICON" - --output - > speech.wav
 ```
 
 Kokoro requires eSpeak on `PATH` and a voice file supplied through `--with`:

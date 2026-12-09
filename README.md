@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://qxotic.ai">Website</a> ·
-  <a href="https://qxotic.ai/jinfer">Docs</a> ·
+  <a href="docs/jinfer/index.md">Docs</a> ·
   <a href="https://javadoc.io/doc/com.qxotic/jinfer-core">Javadoc</a> ·
   <a href="https://qxotic.ai/#benchmarks">Benchmarks</a> ·
   <a href="RELEASE-NOTES.md">Release Notes</a> ·
