@@ -387,6 +387,8 @@ checkout, in this mode and in the server, transcription and speech synthesis mod
 jbang jinfer@qxoticai chat --model LiquidAI/LFM2.5-350M-GGUF:Q8_0
 ```
 
+JBang keeps the version it resolved first; `jbang --fresh jinfer@qxoticai --version` moves it to the latest release.
+
 From a checkout, build it and run the jar:
 
 ```bash

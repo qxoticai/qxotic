@@ -75,6 +75,7 @@ try (var model = JinferChatModel.builder()
 
 Requires Java 25+ and [JBang](https://www.jbang.dev/).
 The first run downloads the CLI and the model.
+JBang keeps the version it resolved first; `jbang --fresh jinfer@qxoticai --version` moves it to the latest release.
 
 ```bash
 # Interactive chat
