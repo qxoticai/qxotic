@@ -86,6 +86,7 @@ static void check_all_ctxs(const void* W, int dtype, const char* name,
             }
             const char* prec_name = metal_mma && bdt == JAM_Q8_0 ? "Q8_0h"
                                   : metal_mma && bdt == JAM_Q4_0 ? "Q4_0h"
+                                  : metal_mma && bdt == JAM_MXFP4 ? "MXFP4h"
                                   : metal_mma && bdt == JAM_Q4_K ? "Q4_Kh"
                                   : metal_mma && bdt == JAM_Q5_K ? "Q5_Kh"
                                   : metal_mma && bdt == JAM_Q6_K ? "Q6_Kh"
@@ -1561,7 +1562,7 @@ int main(void) {
         {"F32",3e-3,2e-4}, {"Q8_0",5e-4,5e-5},
         /* Metal prefill: half operands + float accumulation, matching the fast llama.cpp numeric tier.
          * The ordinary per-element correctness gate above remains tighter than these drift sentinels. */
-        {"Q8_0h",2e-2,1e-2}, {"Q4_0h",2e-2,1e-2},
+        {"Q8_0h",2e-2,1e-2}, {"Q4_0h",2e-2,1e-2}, {"MXFP4h",2e-2,1e-2},
         /* K-quant Metal MMA: same half tier; the error is judged vs the half-staged reference
          * (g_metal_half_ref), so these bound only the accumulation-order noise on top of it. */
         {"Q4_Kh",2e-2,1e-2}, {"Q5_Kh",2e-2,1e-2}, {"Q6_Kh",2e-2,1e-2},

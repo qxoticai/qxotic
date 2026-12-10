@@ -1,12 +1,11 @@
 /* jam_metal.mm - Apple GPU backend (chosen by JAM_ISA_AUTO on Apple silicon). A different executor from the CPU
  * row-range kernels: jam_mm routes dense weights and n >= 16 quant prefill here before the pool
  * (small-n quant decode stays on the CPU GEMVs - see jam.c). Two kernel families:
- *  - block-quant weights (Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, the JAM_PACKED forms of all but Q8_0, and
- *    the low-bit Q2_0, PQ2_0, PTQ1_0):
+ *  - block-quant weights (Q8_0, Q4_0, MXFP4, Q4_K, Q5_K, Q6_K, the JAM_PACKED forms of all but
+ *    Q8_0, and the low-bit Q2_0, PQ2_0, PTQ1_0):
  *    one simdgroup-MMA template, llama.cpp's kernel_mul_mm structure (ggml-metal, MIT). A format
  *    only contributes a loader that decodes 16 weights to half; accumulation is float.
- *  - dense weights and MXFP4: a scalar tiled kernel on the exact F32 activations (each thread
- *    decodes a weight block once and reuses it across TN columns).
+ *  - dense weights: a scalar tiled kernel on the exact F32 activations.
  * MSL is compiled at runtime (no .metallib). Output is token-major C[j*ldc+i].
  *
  * Zero-copy over unified memory: W/A/C are viewed through page-rounded newBufferWithBytesNoCopy
@@ -35,7 +34,7 @@ constant float MXFP4_LUT[16] = { 0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12 };  /
 
 struct mm_params { int m, n, k, ldw, ldb, ldc; };
 
-/* ---- scalar tiled kernels: dense weights and MXFP4 ---------------------------------------- */
+/* ---- scalar tiled kernels: dense weights -------------------------------------------------- */
 
 /* thread (gid.x, gid.y) owns weight row i = gid.y and the TN columns [j0, j0+TN), j0 = gid.x*TN. */
 #define JAM_TILE_PROLOGUE \
@@ -45,29 +44,6 @@ struct mm_params { int m, n, k, ldw, ldb, ldc; };
     float acc[TN]; for (int c=0;c<TN;++c) acc[c]=0.0f;
 #define JAM_TILE_EPILOGUE \
     for (int c=0;c<TN;++c){ int j=j0+c; if (j<n) C[(size_t)j*ldc+i]=acc[c]; }
-
-/* MXFP4 block = { uchar e; uchar qs[16] } = 17 B. value = (0.5·2^(e-127))·LUT[nibble]; lo -> e, hi -> e+16. */
-kernel void mxfp4_mm(device const uchar* A [[buffer(0)]], device const float* B [[buffer(1)]],
-                     device float* C [[buffer(2)]], constant mm_params& p [[buffer(3)]],
-                     uint2 gid [[thread_position_in_grid]]) {
-    JAM_TILE_PROLOGUE
-    int nb=k/32;
-    device const uchar* wrow = A + (size_t)i*(ldw/32)*17;
-    for (int b=0;b<nb;++b){
-        device const uchar* blk = wrow + (size_t)b*17;
-        uint e = blk[0];
-        float dh = as_type<float>(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23));
-        device const uchar* qs = blk+1;
-        float wq[32]; for (int e=0;e<16;++e){ wq[e]=dh*MXFP4_LUT[qs[e]&0xF]; wq[e+16]=dh*MXFP4_LUT[qs[e]>>4]; }
-        for (int c=0;c<TN;++c){ int j=j0+c; if (j>=n) break;
-            device const float* bb = B + (size_t)j*ldb + b*32;
-            float s=0.0f; for (int e=0;e<32;++e) s += wq[e]*bb[e];
-            acc[c] += s;
-        }
-    }
-    JAM_TILE_EPILOGUE
-}
-
 
 /* Dense weights (F32/F16/BF16) @ F32. Same TN-column tiling for a uniform grid; the weight row is streamed
  * per column (too big to cache), so the win here is output grouping, not dequant amortization. */
@@ -163,6 +139,28 @@ struct q4_0_rows {
         device const uchar* blk=row+(size_t)b*18;
         half d=*(device const half*)blk;
         for (int t=0;t<4;++t) aq[t]=q4_0_vec4(blk+2,4*t,ah!=0,d);
+    }
+};
+
+/* MXFP4: 4 codes -> scale·LUT[code]. scale = 0.5·2^(e-127) from the block's E8M0 byte e, so every
+ * weight is a small integer times a power of two: exact as a half for e in 104..139. */
+static float mxfp4_scale(uint e) { return as_type<float>(e<2u ? (0x00200000u<<e) : ((e-1u)<<23)); }
+static half4 mxfp4_vec4(uchar4 c, float s) {
+    return half4(s*float4(MXFP4_LUT[c.x],MXFP4_LUT[c.y],MXFP4_LUT[c.z],MXFP4_LUT[c.w]));
+}
+
+/* MXFP4 block = { uchar e; uchar qs[16] } = 17 B; lo nibble -> element i, hi -> i+16. */
+struct mxfp4_rows {
+    device const uchar* row;
+    mxfp4_rows(device const uchar* A, constant mm_params& p, int r) : row(A+(size_t)r*(p.ldw/32)*17) {}
+    void load(int b, int ah, thread half4* aq) const {
+        device const uchar* blk=row+(size_t)b*17;
+        float s=mxfp4_scale(blk[0]);
+        device const packed_uchar4* q=(device const packed_uchar4*)(blk+1);
+        for (int t=0;t<4;++t) {
+            uchar4 raw=uchar4(q[t]);
+            aq[t]=mxfp4_vec4(ah ? raw>>4 : raw&0xF, s);
+        }
     }
 };
 
@@ -282,6 +280,22 @@ struct q4_0_packed {
     }
 };
 
+/* MXFP4 group = [nb] blocks of { uchar e[4 rows]; 4 k-chunks of [4 rows][4 B nibbles] } = 68 B. */
+struct mxfp4_packed {
+    device const uchar* g; int lane;
+    mxfp4_packed(device const uchar* A, constant mm_params& p, int r)
+        : g(A+(size_t)(r>>2)*((size_t)(p.k/32)*68)), lane(r&3) {}
+    void load(int b, int ah, thread half4* aq) const {
+        device const uchar* blk=g+(size_t)b*68;
+        float s=mxfp4_scale(blk[lane]);
+        device const packed_uchar4* q=(device const packed_uchar4*)(blk+4+lane*4);
+        for (int t=0;t<4;++t) {
+            uchar4 raw=uchar4(q[4*t]);
+            aq[t]=mxfp4_vec4(ah ? raw>>4 : raw&0xF, s);
+        }
+    }
+};
+
 /* Q4_K group = [nb][4][16 B nibbles], [nb][8] u8 (scale, min) per lane, then per super-block 8
  * f32 (4 scale multipliers, 4 min multipliers). */
 struct q4_k_packed {
@@ -394,10 +408,12 @@ kernel void mma(device const uchar* A [[buffer(0)]], device const float* B [[buf
 typedef decltype(mma<q8_0_rows>) mma_t;
 template [[host_name("q8_0_mma")]]  kernel mma_t mma<q8_0_rows>;
 template [[host_name("q4_0_mma")]]  kernel mma_t mma<q4_0_rows>;
+template [[host_name("mxfp4_mma")]] kernel mma_t mma<mxfp4_rows>;
 template [[host_name("q4k_mma")]]   kernel mma_t mma<q4_k_rows>;
 template [[host_name("q5k_mma")]]   kernel mma_t mma<q5_k_rows>;
 template [[host_name("q6k_mma")]]   kernel mma_t mma<q6_k_rows>;
 template [[host_name("q4_0p_mma")]] kernel mma_t mma<q4_0_packed>;
+template [[host_name("mxfp4p_mma")]] kernel mma_t mma<mxfp4_packed>;
 template [[host_name("q4kp_mma")]]  kernel mma_t mma<q4_k_packed>;
 template [[host_name("q5kp_mma")]]  kernel mma_t mma<q5_k_packed>;
 template [[host_name("q6kp_mma")]]  kernel mma_t mma<q6_k_packed>;
@@ -406,7 +422,7 @@ template [[host_name("pq2_0_mma")]] kernel mma_t mma<q2_rows<128>>;
 template [[host_name("ptq1_0_mma")]] kernel mma_t mma<ptq1_0_rows>;
 )MSL";
 
-/* Per weight dtype: its tiled kernel (dense, MXFP4), MMA kernel (block quants), packed-layout MMA
+/* Per weight dtype: its tiled kernel (dense), MMA kernel (block quants), packed-layout MMA
  * kernel, the block geometry, and the alignment its canonical weight loads need (the widest scalar
  * the MSL reads: f32, else the half/ushort of a dense row or a block's d; MXFP4 reads bytes only). */
 typedef struct {
@@ -421,7 +437,7 @@ static const jam_metal_kind JAM_METAL_KINDS[] = {
     {JAM_F32,   "f32_mm",   NULL,       NULL,        1,   4,   4},
     {JAM_F16,   "f16_mm",   NULL,       NULL,        1,   2,   2},
     {JAM_BF16,  "bf16_mm",  NULL,       NULL,        1,   2,   2},
-    {JAM_MXFP4, "mxfp4_mm", NULL,       NULL,        32,  17,  1},
+    {JAM_MXFP4, NULL,       "mxfp4_mma", "mxfp4p_mma", 32, 17,  1},
     {JAM_Q8_0,  NULL,       "q8_0_mma", NULL,        32,  34,  2},
     {JAM_Q4_0,  NULL,       "q4_0_mma", "q4_0p_mma", 32,  18,  2},
     {JAM_Q4_K,  NULL,       "q4k_mma",  "q4kp_mma",  256, 144, 2},
@@ -774,7 +790,7 @@ static jam_status jam_metal_prepare_mm(jam_metal* m, jam_metal_resources* resour
         walign = (uintptr_t)kind->walign;
         wbytes = (size_t)(M-1)*(lda/kind->blk)*kind->bpb + (size_t)(K/kind->blk)*kind->bpb;
     }
-    /* no kernel for the layout (packed MXFP4), or this GPU cannot run it: the CPU kernels */
+    /* no kernel for the layout, or this GPU cannot run it: the CPU kernels */
     if (!plan->pipeline) return JAM_EUNSUPPORTED;
     /* A misaligned device load is undefined in MSL, and the CPU takes any alignment. Both families
      * read activations as floats (the MMA kernel as packed_float4, so any ldb) and store floats.
