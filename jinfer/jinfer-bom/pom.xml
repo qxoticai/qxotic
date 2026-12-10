@@ -187,6 +187,11 @@
       </dependency>
       <dependency>
         <groupId>com.qxotic</groupId>
+        <artifactId>jinfer-nanbeige</artifactId>
+        <version>0.4.1</version>
+      </dependency>
+      <dependency>
+        <groupId>com.qxotic</groupId>
         <artifactId>jinfer-inflect2</artifactId>
         <version>0.4.1</version>
       </dependency>

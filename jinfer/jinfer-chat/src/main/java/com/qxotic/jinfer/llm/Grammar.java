@@ -189,7 +189,7 @@ public final class Grammar {
             if (SpecialTokens.isSpecial(t, id)
                     && !t.vocabulary().isTokenOfType(id, StandardTokenType.USER_DEFINED))
                 return NO_BYTES;
-            return t.decodeBytes(new int[] {id});
+            return SpecialTokens.pieceBytes(t, id);
         }
     }
 

@@ -10,6 +10,8 @@ final class GGUFMetadataKeys {
     static final String MERGES = "tokenizer.ggml.merges";
     static final String SCORES = "tokenizer.ggml.scores";
     static final String TOKEN_TYPE = "tokenizer.ggml.token_type";
+    static final String ADD_SPACE_PREFIX = "tokenizer.ggml.add_space_prefix";
+    static final String METASPACE_PREPEND_SCHEME = "tokenizer.ggml.metaspace.prepend_scheme";
 
     private GGUFMetadataKeys() {}
 

@@ -87,7 +87,7 @@ final class SpansReplyParser implements ReplyParser {
         }
         if (SpecialTokens.isSpecial(tokenizer, token)) return Fragment.EMPTY;
         PendingUtf8.Fragment fragment =
-                pending.add(tokenizer.decodeBytes(new int[] {token}), token);
+                pending.add(SpecialTokens.pieceBytes(tokenizer, token), token);
         return fragment == null ? Fragment.EMPTY : emit(fragment.text(), fragment.ids());
     }
 

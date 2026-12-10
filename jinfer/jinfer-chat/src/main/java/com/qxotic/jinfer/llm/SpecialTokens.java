@@ -5,6 +5,7 @@ import com.qxotic.toknroll.Specials;
 import com.qxotic.toknroll.StandardTokenType;
 import com.qxotic.toknroll.Tokenizer;
 import com.qxotic.toknroll.Vocabulary;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.OptionalInt;
@@ -92,10 +93,12 @@ public final class SpecialTokens {
 
     public static boolean isSpecial(Tokenizer tokenizer, int token) {
         Vocabulary vocab = tokenizer.vocabulary();
-        return vocab.contains(token) && !vocab.isTokenOfType(token, StandardTokenType.NORMAL);
+        return vocab.contains(token)
+                && !vocab.isTokenOfType(token, StandardTokenType.NORMAL)
+                && !vocab.isTokenOfType(token, StandardTokenType.BYTE);
     }
 
-    /** Every spelling the vocabulary marks as non-normal. */
+    /** Every special-token spelling in the vocabulary. */
     public static Set<String> spellings(Tokenizer tokenizer) {
         Vocabulary vocab = tokenizer.vocabulary();
         Set<String> names = new HashSet<>();
@@ -111,6 +114,25 @@ public final class SpecialTokens {
      */
     public static Specials encoder(Tokenizer tokenizer) {
         return Specials.of(tokenizer);
+    }
+
+    /**
+     * One token's decoded bytes without start-of-sequence trimming (e.g. SentencePiece's {@code ▁}
+     * leading space stripped by {@code decodeBytes(new int[] {token})}).
+     */
+    public static byte[] pieceBytes(Tokenizer tokenizer, int token) {
+        byte[] single = tokenizer.decodeBytes(new int[] {token});
+        Vocabulary vocab = tokenizer.vocabulary();
+        if (vocab.contains(token)) {
+            String spelling = vocab.token(token);
+            if (single.length == 0 || spelling.startsWith("\u2581") || spelling.startsWith(" ")) {
+                byte[] twice = tokenizer.decodeBytes(new int[] {token, token});
+                if (twice.length > single.length) {
+                    return Arrays.copyOfRange(twice, single.length, twice.length);
+                }
+            }
+        }
+        return single;
     }
 
     /** One-shot {@link #encoder} encode; prefer holding the encoder on hot paths. */

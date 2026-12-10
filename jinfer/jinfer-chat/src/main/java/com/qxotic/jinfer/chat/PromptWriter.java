@@ -23,6 +23,7 @@ public final class PromptWriter {
     private final Set<String> specialSpellings;
     private final StringBuilder text = new StringBuilder();
     private IntSequence.Builder tokens = IntSequence.newBuilder();
+    private boolean atStart = true;
     private boolean finished;
 
     public PromptWriter(Tokenizer tokenizer, int batchCapacity, Consumer<Batch> sink) {
@@ -48,6 +49,7 @@ public final class PromptWriter {
         checkOpen();
         flushText();
         tokens.add(token);
+        atStart = false;
         return this;
     }
 
@@ -88,7 +90,11 @@ public final class PromptWriter {
     public PromptWriter ids(IntSequence value) {
         checkOpen();
         flushText();
-        tokens.addAll(Objects.requireNonNull(value, "value"));
+        Objects.requireNonNull(value, "value");
+        if (!value.isEmpty()) {
+            tokens.addAll(value);
+            atStart = false;
+        }
         return this;
     }
 
@@ -114,6 +120,7 @@ public final class PromptWriter {
             throw new UnsupportedConversation("a spoken turn replays through its voice");
         checkOpen();
         flushText();
+        atStart = false;
         IntSequence positions = record.positions(), codes = record.codes();
         int codebooks = record.codebooks(), next = 0;
         for (int i = 0; i < positions.length(); i++) {
@@ -139,6 +146,7 @@ public final class PromptWriter {
             throw new IllegalArgumentException(
                     "batch " + batch.count() + " exceeds batchCapacity " + batchCapacity);
         sink.accept(batch);
+        atStart = false;
         return this;
     }
 
@@ -153,6 +161,7 @@ public final class PromptWriter {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(projector, "projector");
         flushTokens();
+        atStart = false;
         int expected = projector.positions(source);
         Batch.Positions positions = projector.decoderPositions(source);
         int[] projected = {0};
@@ -195,6 +204,7 @@ public final class PromptWriter {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(encode, "encode");
         flushTokens();
+        atStart = false;
         if (mediaCache == null) {
             projectMedia(source, encode, sink);
             return;
@@ -225,7 +235,14 @@ public final class PromptWriter {
 
     private void flushText() {
         if (text.isEmpty()) return;
-        tokens.addAll(tokenizer.encode(text.toString()));
+        if (atStart) {
+            tokenizer.encodeInto(text, 0, text.length(), tokens);
+            atStart = false;
+        } else {
+            // Non-zero start tells MetaspaceTokenizer("first") this text follows an earlier span.
+            String shifted = "\0" + text;
+            tokenizer.encodeInto(shifted, 1, shifted.length(), tokens);
+        }
         text.setLength(0);
     }
 

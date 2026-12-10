@@ -77,6 +77,7 @@ class ModelsTest {
         assertEquals("com.qxotic:jinfer-lfm3", Models.artifactFor("lfm3"));
         assertEquals("com.qxotic:jinfer-lfm2", Models.artifactFor("lfm2"));
         assertEquals("com.qxotic:jinfer-qwen3", Models.artifactFor("qwen3moe"));
+        assertEquals("com.qxotic:jinfer-nanbeige", Models.artifactFor("nanbeige"));
         assertNull(Models.artifactFor("unknownarch"));
     }
 

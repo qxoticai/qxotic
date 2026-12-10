@@ -11,15 +11,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.qxotic.jinfer.Batch;
 import com.qxotic.jinfer.ContentKey;
 import com.qxotic.jinfer.Views;
+import com.qxotic.jinfer.llm.SpecialTokens;
 import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.media.MediaProjector;
 import com.qxotic.jota.memory.MemoryAllocators;
 import com.qxotic.jota.memory.MemoryView;
 import com.qxotic.toknroll.IntSequence;
+import com.qxotic.toknroll.Normalizer;
 import com.qxotic.toknroll.StandardTokenType;
 import com.qxotic.toknroll.TokenType;
 import com.qxotic.toknroll.Tokenizer;
+import com.qxotic.toknroll.Toknroll;
 import com.qxotic.toknroll.Vocabulary;
+import com.qxotic.toknroll.impl.ImplAccessor;
 import java.lang.foreign.Arena;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -81,6 +85,64 @@ final class ChatApiTest {
 
         assertArrayEquals(
                 new int[] {ByteTokenizer.X, ByteTokenizer.X_LONG}, Batch.tokenIds(batches));
+    }
+
+    @Test
+    void promptWriterTracksStartForMetaspaceFirstScheme() {
+        int size = 264;
+        String[] tokens = new String[size];
+        int[] types = new int[size];
+        float[] scores = new float[size];
+        for (int b = 0; b < 256; b++) {
+            tokens[b] = String.format("<0x%02X>", b);
+            types[b] = StandardTokenType.BYTE.getId();
+        }
+        tokens[256] = "<|im_start|>";
+        types[256] = StandardTokenType.CONTROL.getId();
+        scores[256] = -1000f;
+        tokens[257] = "<|im_end|>";
+        types[257] = StandardTokenType.CONTROL.getId();
+        scores[257] = -1000f;
+        tokens[258] = "▁";
+        types[258] = StandardTokenType.NORMAL.getId();
+        scores[258] = -1f;
+        tokens[259] = "a";
+        types[259] = StandardTokenType.NORMAL.getId();
+        scores[259] = 1f;
+        tokens[260] = "b";
+        types[260] = StandardTokenType.NORMAL.getId();
+        scores[260] = 1f;
+        tokens[261] = "▁a";
+        types[261] = StandardTokenType.NORMAL.getId();
+        scores[261] = 5f;
+        tokens[262] = "ab";
+        types[262] = StandardTokenType.NORMAL.getId();
+        scores[262] = 10f;
+        tokens[263] = "▁ab";
+        types[263] = StandardTokenType.NORMAL.getId();
+        scores[263] = 15f;
+        Vocabulary vocab = ImplAccessor.createVocabulary(tokens, types);
+        Tokenizer base =
+                Toknroll.pipeline(
+                        Normalizer.identity(), Toknroll.sentencePieceBpeModel(vocab, scores));
+        Tokenizer spmFirst =
+                ImplAccessor.metaspaceTokenizer(
+                        base, text -> text.toString().replace(' ', '▁'), "first", true);
+
+        List<Batch> batches = new ArrayList<>();
+        new PromptWriter(spmFirst, 32, batches::add)
+                .id(256)
+                .text("a\nab")
+                .id(257)
+                .text("\n")
+                .finish();
+        assertArrayEquals(
+                SpecialTokens.encode(spmFirst, "<|im_start|>a\nab<|im_end|>\n").toArray(),
+                Batch.tokenIds(batches));
+
+        List<Batch> plainStart = new ArrayList<>();
+        new PromptWriter(spmFirst, 32, plainStart::add).text("ab").finish();
+        assertArrayEquals(new int[] {263}, Batch.tokenIds(plainStart));
     }
 
     @Test

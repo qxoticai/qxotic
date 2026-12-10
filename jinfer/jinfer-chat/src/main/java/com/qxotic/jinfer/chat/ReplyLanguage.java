@@ -410,7 +410,7 @@ public final class ReplyLanguage {
 
         /** Whether {@code token} decodes to whitespace only (and to at least one byte). */
         boolean isWhitespace(int token) {
-            byte[] bytes = tokenizer.decodeBytes(new int[] {token});
+            byte[] bytes = SpecialTokens.pieceBytes(tokenizer, token);
             if (bytes.length == 0) return false;
             for (byte b : bytes) {
                 if (b != ' ' && b != '\n' && b != '\r' && b != '\t') return false;
@@ -430,7 +430,7 @@ public final class ReplyLanguage {
                     for (int t = 0; t < n; t++) {
                         if (SpecialTokens.isSpecial(tokenizer, t)
                                 || controlIds.contains(t)
-                                || tokenizer.decodeBytes(new int[] {t}).length == 0) {
+                                || SpecialTokens.pieceBytes(tokenizer, t).length == 0) {
                             m[t >> 6] |= 1L << (t & 63);
                         }
                     }
@@ -1140,7 +1140,7 @@ public final class ReplyLanguage {
         private boolean control(int token) {
             return SpecialTokens.isSpecial(tokenizer, token)
                     || sel.controlIds.contains(token)
-                    || tokenizer.decodeBytes(new int[] {token}).length == 0;
+                    || SpecialTokens.pieceBytes(tokenizer, token).length == 0;
         }
 
         private void enter(CRegion r, int ret) {
@@ -1256,7 +1256,7 @@ public final class ReplyLanguage {
 
         private Fragment feedFree(Seg.Free f, int token) {
             if (!control(token)) {
-                byte[] bs = tokenizer.decodeBytes(new int[] {token});
+                byte[] bs = SpecialTokens.pieceBytes(tokenizer, token);
                 if (region.kind() == Kind.CALL) { // a call's free hole IS payload: atomic, silent
                     if (callWireIds != null) {
                         callWireIds.add(token);
@@ -1292,7 +1292,7 @@ public final class ReplyLanguage {
                 // <|"|> quote token are the payload syntax itself, and the payload parsers read
                 // exactly the decoded text the old span parsers fed them
                 if (callWireIds != null) callWireIds.add(token);
-                byte[] bs = tokenizer.decodeBytes(new int[] {token});
+                byte[] bs = SpecialTokens.pieceBytes(tokenizer, token);
                 if (visibleCall != null) visibleCall.writeBytes(bs);
                 payload.writeBytes(bs);
                 payloadIds.add(token);
@@ -1326,7 +1326,7 @@ public final class ReplyLanguage {
                 if (region.kind() == Kind.CALL && payload.size() > 0) payload.write(' ');
                 return Fragment.EMPTY;
             }
-            byte[] bs = tokenizer.decodeBytes(new int[] {token});
+            byte[] bs = SpecialTokens.pieceBytes(tokenizer, token);
             if (bs.length == 0) return Fragment.EMPTY;
             if (region.kind() == Kind.CALL) {
                 if (visibleCall != null) visibleCall.writeBytes(bs);

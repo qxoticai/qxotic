@@ -43,6 +43,7 @@
     <module>jinfer-nemotronh</module>
     <module>jinfer-parakeet</module>
     <module>jinfer-llama</module>
+    <module>jinfer-nanbeige</module>
     <module>jinfer-inflect2</module>
     <module>jinfer-kokoro</module>
     <module>jinfer-models-all</module>
@@ -238,6 +239,11 @@
       <dependency>
         <groupId>com.qxotic</groupId>
         <artifactId>jinfer-llama</artifactId>
+        <version>${jinfer.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.qxotic</groupId>
+        <artifactId>jinfer-nanbeige</artifactId>
         <version>${jinfer.version}</version>
       </dependency>
       <dependency>

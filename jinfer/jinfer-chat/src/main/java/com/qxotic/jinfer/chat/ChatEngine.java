@@ -1505,7 +1505,7 @@ public final class ChatEngine implements AutoCloseable {
                             if (loaded.stopTokens().contains(token)) return true;
                             PendingUtf8.Fragment fragment =
                                     pending.add(
-                                            loaded.tokenizer().decodeBytes(new int[] {token}),
+                                            SpecialTokens.pieceBytes(loaded.tokenizer(), token),
                                             token);
                             if (fragment != null && !fragment.text().isEmpty()) {
                                 rawText.append(fragment.text());
@@ -1527,8 +1527,8 @@ public final class ChatEngine implements AutoCloseable {
                                 if (inCall && !reopened) {
                                     PendingUtf8.Fragment written =
                                             callText.add(
-                                                    loaded.tokenizer()
-                                                            .decodeBytes(new int[] {token}),
+                                                    SpecialTokens.pieceBytes(
+                                                            loaded.tokenizer(), token),
                                                     token);
                                     if (written != null && !written.text().isEmpty())
                                         out.onToolCallText(call, written.text());

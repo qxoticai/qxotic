@@ -131,6 +131,10 @@ public final class Models {
                             "com.qxotic:jinfer-mellum",
                             List.of("mellum")),
                     new Port(
+                            "com.qxotic.jinfer.models.nanbeige.NanbeigeProvider",
+                            "com.qxotic:jinfer-nanbeige",
+                            List.of("nanbeige")),
+                    new Port(
                             "com.qxotic.jinfer.models.nemotronh.NemotronHProvider",
                             "com.qxotic:jinfer-nemotronh",
                             List.of("nemotron_h")),

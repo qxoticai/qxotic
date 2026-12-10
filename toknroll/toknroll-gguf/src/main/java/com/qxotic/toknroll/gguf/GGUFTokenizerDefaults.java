@@ -118,6 +118,8 @@ final class GGUFTokenizerDefaults {
     static final Normalizer METASPACE_NORMALIZER =
             text -> text.length() == 0 ? "" : '\u2581' + text.toString().replace(' ', '\u2581');
 
+    static final Normalizer SPACES_NORMALIZER = text -> text.toString().replace(' ', '\u2581');
+
     private static final Function<GGUF, Normalizer> METASPACE_NORMALIZER_FACTORY =
             gguf -> METASPACE_NORMALIZER;
 

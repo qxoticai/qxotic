@@ -566,6 +566,14 @@ public final class GGUFTokenizerLoader {
         }
         Normalizer normalizer = normalizerFactory.apply(gguf);
 
+        // SPM models with metaspace normalization honor add_space_prefix and
+        // metaspace.prepend_scheme (first/never vs always).
+        if (PRE_DEFAULT.equals(preKey)
+                && MODEL_LLAMA.equals(modelKey)
+                && normalizer == GGUFTokenizerDefaults.METASPACE_NORMALIZER) {
+            return buildSentencePieceMetaspaceTokenizer(gguf, splitter, model);
+        }
+
         Tokenizer tokenizer = Toknroll.pipeline(normalizer, splitter, model);
 
         // SPM models with metaspace normalization need decode wrapping.
@@ -693,6 +701,31 @@ public final class GGUFTokenizerLoader {
     // llama.cpp's SPM detokenizer does
     private static Tokenizer wrapSentencePieceDecode(Tokenizer base) {
         return ImplAccessor.metaspaceTokenizer(base, null, "never", true);
+    }
+
+    private static Tokenizer buildSentencePieceMetaspaceTokenizer(
+            GGUF gguf, Splitter splitter, TokenizationModel model) {
+        boolean addSpacePrefix =
+                gguf.getValueOrDefault(Boolean.class, GGUFMetadataKeys.ADD_SPACE_PREFIX, true);
+        String prependScheme =
+                GGUFMetadataKeys.key(gguf, GGUFMetadataKeys.METASPACE_PREPEND_SCHEME);
+        if (prependScheme != null
+                && !"always".equals(prependScheme)
+                && !"first".equals(prependScheme)
+                && !"never".equals(prependScheme)) {
+            throw new IllegalArgumentException(
+                    "Unsupported GGUF metaspace prepend scheme: " + prependScheme);
+        }
+        String scheme =
+                !addSpacePrefix ? "never" : (prependScheme == null ? "always" : prependScheme);
+        if ("always".equals(scheme)) {
+            // Legacy SPM path: METASPACE_NORMALIZER prepends U+2581 even before a leading space.
+            return wrapSentencePieceDecode(
+                    Toknroll.pipeline(GGUFTokenizerDefaults.METASPACE_NORMALIZER, splitter, model));
+        }
+        Tokenizer base = Toknroll.pipeline(Normalizer.identity(), splitter, model);
+        return ImplAccessor.metaspaceTokenizer(
+                base, GGUFTokenizerDefaults.SPACES_NORMALIZER, scheme, "first".equals(scheme));
     }
 
     private String resolvePreTokenizerKey(GGUF gguf, String modelKey) {

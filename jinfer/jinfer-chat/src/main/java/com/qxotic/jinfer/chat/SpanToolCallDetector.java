@@ -54,7 +54,7 @@ final class SpanToolCallDetector {
             return true;
         }
         if (!inSpan) return false;
-        bytes.writeBytes(tokenizer.decodeBytes(new int[] {token}));
+        bytes.writeBytes(SpecialTokens.pieceBytes(tokenizer, token));
         payloadIds.add(token);
         wireIds.add(token);
         return true;
