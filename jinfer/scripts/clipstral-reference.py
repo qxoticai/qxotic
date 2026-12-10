@@ -5,10 +5,10 @@ ClipstralParityTest holds the port to.
   gguf <official-dir> <out-dir> [F32|Q8_0|Q4_0]
         The official checkpoint (a snapshot of mistralai/Mistral-Multimodal-Embed-1B) in llama.cpp's
         two-file layout, as the converter of its clipstral branch writes it:
-          Mistral-Multimodal-Embed-1B-<type>.gguf          the text tower, architecture clipstral,
+          Clipstral-1B-<type>.gguf          the text tower, architecture clipstral,
               named as a text model (token_embd, blk.N.attn_q, ...), with tokenizer.json embedded
               as a Mistral Tekken vocabulary (tokenizer.ggml.pre = tekken)
-          mmproj-Mistral-Multimodal-Embed-1B-<type>.gguf   the vision towers, architecture clip,
+          mmproj-Clipstral-1B-<type>.gguf   the vision towers, architecture clip,
               clip.projector_type = clipstral, named as a clip encoder (v.blk.N, mm.patch_merger)
         Two things llama.cpp's converter leaves out, since llama.cpp computes neither: the
         temporal encoder for video (v.temporal.* in the mmproj) and the scale of the official
@@ -156,7 +156,7 @@ def convert(source, out, kind):
     with open(os.path.join(source, 'preprocessor_config.json'), encoding='utf-8') as f:
         size = json.load(f)['size']
     os.makedirs(out, exist_ok=True)
-    name = f'Mistral-Multimodal-Embed-1B-{kind}.gguf'
+    name = f'Clipstral-1B-{kind}.gguf'
 
     def writer(file, architecture):
         w = gguf.GGUFWriter(os.path.join(out, file), architecture)

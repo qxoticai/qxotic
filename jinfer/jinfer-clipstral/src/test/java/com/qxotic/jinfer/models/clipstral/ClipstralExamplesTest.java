@@ -19,13 +19,14 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** The README's examples, on the published Q8_0 GGUF and real media. */
+/** The README's examples, on the published Q8_0 GGUFs and real media. */
 @Tag("integration")
 final class ClipstralExamplesTest {
     private static Arena weights;
@@ -38,7 +39,8 @@ final class ClipstralExamplesTest {
     static void load() throws IOException {
         Path model = TestModels.require(ClipstralParityTest.MODEL_REF);
         weights = Arena.ofShared();
-        embedder = Models.loadEmbedder(model, weights);
+        Path mmproj = TestModels.require(ClipstralParityTest.MMPROJ_REF);
+        embedder = Models.loadEmbedder(model, weights, Map.of("media", mmproj), null);
         state = embedder.model().newState(4096);
         cat = ImageCodec.load(TestModels.fixture("lfm3/images/cat.png"));
         dice = ImageCodec.load(TestModels.fixture("lfm3/images/dice.png"));
@@ -121,10 +123,10 @@ final class ClipstralExamplesTest {
         assertEquals(1024, embedder.dimension());
     }
 
-    /** The GGUF carries no tokenizer: without the repository's file beside it, the load says so. */
+    /** A GGUF without a tokenizer (AtomicChat's): without its tokenizer.json beside it, refused. */
     @Test
     void aGgufWithoutItsTokenizerFileIsRefusedByName(@TempDir Path directory) throws IOException {
-        Path model = TestModels.require(ClipstralParityTest.MODEL_REF);
+        Path model = TestModels.require(ClipstralParityTest.ONE_FILE_REF);
         try (Arena arena = Arena.ofShared()) {
             GGUF gguf = ModelLoader.readModelHeader(model);
             Path alone = directory.resolve("model.gguf");

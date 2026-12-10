@@ -2,7 +2,7 @@
 
 [Mistral Multimodal Embed](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B) for the JVM: text, images and video in one 1024-dimensional space.
 Mistral's own name for the model is Clipstral, which this module and its GGUF architecture take.
-GGUF weights: [AtomicChat/Mistral-Multimodal-Embed-1B-GGUF](https://huggingface.co/AtomicChat/Mistral-Multimodal-Embed-1B-GGUF).
+GGUF weights: [QuixoticAI/Clipstral-1B-GGUF](https://huggingface.co/QuixoticAI/Clipstral-1B-GGUF), a non-official conversion of the official checkpoint.
 
 The model is two encoders trained against each other: a text tower, and a vision tower with a temporal encoder for video.
 A text lands next to the images and videos it describes, in more than one language.
@@ -10,13 +10,7 @@ An input is one text, one image or one video; there are no task prompts and no s
 
 ## GGUF files
 
-Two layouts load.
-
-**The published files** hold both towers in one GGUF, under the official checkpoint's parameter names, and nothing else.
-Keep the repository's `tokenizer.json` in the same directory as the GGUF: the model reads it from there when it loads, and a load without it is refused with the path it looked at.
-The model's shape comes from the published checkpoint's `config.json`, as constants.
-
-**llama.cpp's layout** is two files, as for every multimodal model there.
+The model is two files, as every multimodal model is in llama.cpp.
 The text tower is the model's GGUF (architecture `clipstral`, named as a text model, tokenizer embedded as Mistral's Tekken), and it embeds text alone.
 The vision towers are an mmproj (architecture `clip`, `clip.projector_type = clipstral`, named as a clip encoder), attached as the `media` companion:
 
@@ -30,7 +24,11 @@ Without the mmproj an image or a video is refused, naming the companion.
 `scripts/clipstral-reference.py gguf <official-dir> <out-dir> [F32|Q8_0|Q4_0]` writes both files from the official checkpoint.
 They are what the converter of llama.cpp's `clipstral` branch writes, plus two things llama.cpp computes neither of: the temporal encoder for video (`v.temporal.*` in the mmproj) and the trained logit scale (a key of the text file).
 An mmproj from llama.cpp's own converter embeds images and refuses video.
-Q8_0 and Q4_0 are plain rounding, without the calibration the published files had.
+The script's Q8_0 and Q4_0 are plain rounding, without calibration.
+
+**A single GGUF with both towers** under the official checkpoint's parameter names, as [AtomicChat/Mistral-Multimodal-Embed-1B-GGUF](https://huggingface.co/AtomicChat/Mistral-Multimodal-Embed-1B-GGUF) publishes, loads too, without a companion.
+Such a file carries no tokenizer: keep the repository's `tokenizer.json` in the same directory as the GGUF, and a load without it is refused with the path it looked at.
+Its shape comes from the official checkpoint's `config.json`, as constants.
 
 Every layout gives the token ids of Hugging Face `tokenizers`.
 
@@ -41,9 +39,9 @@ These are the bodies of `ClipstralExamplesTest`, which runs them against real im
 ```java
 ModelStore hub = ModelStore.standard();
 Arena weights = Arena.ofShared();
-hub.resolve("AtomicChat/Mistral-Multimodal-Embed-1B-GGUF/tokenizer.json");   // lands beside the GGUF
 LoadedEmbedder<?> embedder = Models.loadEmbedder(
-        hub.resolve("AtomicChat/Mistral-Multimodal-Embed-1B-GGUF:Q8_0"), weights);
+        hub.resolve("QuixoticAI/Clipstral-1B-GGUF:Q8_0"), weights,
+        Map.of("media", hub.resolve("QuixoticAI/Clipstral-1B-GGUF/mmproj-Clipstral-1B-Q8_0.gguf")), null);
 ContextState state = embedder.model().newState(4096);
 
 /** One vector for one input: a String, an image or a video. */

@@ -58,6 +58,8 @@ hf.co Qwen Qwen3-Embedding-0.6B-GGUF Qwen3-Embedding-0.6B-Q8_0.gguf
 hf.co mradermacher Qwen3-Reranker-0.6B-GGUF Qwen3-Reranker-0.6B.Q8_0.gguf
 hf.co unsloth embeddinggemma-2-GGUF embeddinggemma-2-Q8_0.gguf
 hf.co unsloth embeddinggemma-2-GGUF mmproj-BF16.gguf
+hf.co QuixoticAI Clipstral-1B-GGUF Clipstral-1B-Q8_0.gguf
+hf.co QuixoticAI Clipstral-1B-GGUF mmproj-Clipstral-1B-Q8_0.gguf
 hf.co AtomicChat Mistral-Multimodal-Embed-1B-GGUF Mistral-Multimodal-Embed-1B-Q8_0.gguf
 hf.co AtomicChat Mistral-Multimodal-Embed-1B-GGUF tokenizer.json
 hf.co remixerdec Inflect-Nano-v2-GGUF inflect_nano_v2_q8_0.gguf

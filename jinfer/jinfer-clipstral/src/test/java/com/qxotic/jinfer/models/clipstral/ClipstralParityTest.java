@@ -43,7 +43,7 @@ import org.junit.jupiter.api.Test;
  *
  * <p>The model is {@code -Djinfer.clipstral.model}, with {@code -Djinfer.clipstral.mmproj} for a
  * text GGUF whose vision towers are a file of their own (llama.cpp's layout); the default is the
- * published GGUF, which holds both.
+ * Q8_0 text GGUF of {@code QuixoticAI/Clipstral-1B-GGUF} with its mmproj.
  *
  * <p>The reference computes in float32, so the default gates are rounding's: the official code's
  * own float32 run sits up to 1.3e-4 from its float64 run (cat.png after vision layer 17, whose
@@ -56,7 +56,12 @@ import org.junit.jupiter.api.Test;
  */
 @Tag("integration")
 final class ClipstralParityTest {
-    static final String MODEL_REF =
+    static final String MODEL_REF = "hf.co/QuixoticAI/Clipstral-1B-GGUF/Clipstral-1B-Q8_0.gguf";
+    static final String MMPROJ_REF =
+            "hf.co/QuixoticAI/Clipstral-1B-GGUF/mmproj-Clipstral-1B-Q8_0.gguf";
+
+    /** AtomicChat's file: both towers in one GGUF, without a tokenizer. */
+    static final String ONE_FILE_REF =
             "hf.co/AtomicChat/Mistral-Multimodal-Embed-1B-GGUF/Mistral-Multimodal-Embed-1B-Q8_0.gguf";
 
     private record Case(String name, String kind, String payload) {}
@@ -75,13 +80,14 @@ final class ClipstralParityTest {
         String override = System.getProperty("jinfer.clipstral.model");
         Path path = override != null ? Path.of(override) : TestModels.require(MODEL_REF);
         arena = Arena.ofShared();
-        String mmproj = System.getProperty("jinfer.clipstral.mmproj");
+        String property = System.getProperty("jinfer.clipstral.mmproj");
+        Path mmproj =
+                property != null
+                        ? Path.of(property)
+                        : override == null ? TestModels.require(MMPROJ_REF) : null;
         loaded =
                 Models.loadEmbedder(
-                        path,
-                        arena,
-                        mmproj == null ? Map.of() : Map.of("media", Path.of(mmproj)),
-                        null);
+                        path, arena, mmproj == null ? Map.of() : Map.of("media", mmproj), null);
         model = assertInstanceOf(Clipstral.class, loaded.model());
         for (String line : Files.readAllLines(reference.resolve("cases.tsv"))) {
             String[] cell = line.split("\t", -1);

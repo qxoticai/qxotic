@@ -33,8 +33,9 @@ import org.junit.jupiter.api.Test;
 @Tag("integration")
 class ClipstralServerIT {
 
-    static final String REF =
-            "hf.co/AtomicChat/Mistral-Multimodal-Embed-1B-GGUF/Mistral-Multimodal-Embed-1B-Q8_0.gguf";
+    static final String REF = "hf.co/QuixoticAI/Clipstral-1B-GGUF/Clipstral-1B-Q8_0.gguf";
+    static final String MMPROJ =
+            "hf.co/QuixoticAI/Clipstral-1B-GGUF/mmproj-Clipstral-1B-Q8_0.gguf";
 
     @Test
     void embedsTextImageAndVideoOverHttp() throws Exception {
@@ -43,7 +44,11 @@ class ClipstralServerIT {
         try (Arena arena = Arena.ofShared();
                 RetrievalServer.Running server =
                         RetrievalServer.start(
-                                Models.loadEmbedder(weights, arena, Map.of(), null),
+                                Models.loadEmbedder(
+                                        weights,
+                                        arena,
+                                        Map.of("media", TestModels.require(MMPROJ)),
+                                        null),
                                 8192,
                                 weights.getFileName().toString(),
                                 ServerConfig.local(0))) {

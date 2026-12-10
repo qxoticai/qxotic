@@ -35,8 +35,9 @@ import org.junit.jupiter.api.TestInstance;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ClipstralEmbeddingIT {
 
-    static final String REF =
-            "hf.co/AtomicChat/Mistral-Multimodal-Embed-1B-GGUF/Mistral-Multimodal-Embed-1B-Q8_0.gguf";
+    static final String REF = "hf.co/QuixoticAI/Clipstral-1B-GGUF/Clipstral-1B-Q8_0.gguf";
+    static final String MMPROJ =
+            "hf.co/QuixoticAI/Clipstral-1B-GGUF/mmproj-Clipstral-1B-Q8_0.gguf";
 
     JinferEmbeddingModel model;
     URI cat, dice, clip;
@@ -55,6 +56,7 @@ class ClipstralEmbeddingIT {
         model =
                 JinferEmbeddingModel.builder()
                         .modelPath(weights)
+                        .companionPath("media", TestModels.require(MMPROJ))
                         .contextCapacity(-1) // the model's maximum: an 8192-token bound
                         .build();
         model.embed("warmup");
