@@ -50,8 +50,14 @@ final class WordCache {
 
     /** A cache that grows up to {@code maxSlots}, a power of two. */
     WordCache(int maxSlots) {
+        this(Math.min(FIRST_SLOTS, maxSlots), maxSlots);
+    }
+
+    /** A cache that starts at {@code initialSlots} and grows up to {@code maxSlots}. */
+    WordCache(int initialSlots, int maxSlots) {
         this.maxSlots = maxSlots;
-        this.table = new Table(Math.min(FIRST_SLOTS, maxSlots));
+        int start = Math.max(1, Math.min(initialSlots, maxSlots));
+        this.table = new Table(start);
     }
 
     private static final class Table {
@@ -81,6 +87,10 @@ final class WordCache {
         private long hi;
         private byte tag;
         private int slot; // the empty slot an insert tries, or -1 when the window is full
+
+        void clearTable() {
+            this.table = null;
+        }
     }
 
     /** A probe of the current table; {@link #refresh} it to follow a replacement. */
@@ -94,34 +104,20 @@ final class WordCache {
         p.table = table;
     }
 
-    /**
-     * The ids of {@code text[start, end)} written to {@code ids[at, at + count)}, which must have
-     * room for {@link #MAX_IDS}, and their count; 0 when the cache does not hold the word, and then
-     * {@link #insert} may follow for it with the same probe. The text must have {@link
-     * FastEncoder#PADDING} readable bytes past {@code end}.
-     */
-    private static int lookup(
-            byte[] text,
-            int start,
-            int end,
-            int[] ids,
-            int at,
-            int mask,
-            byte[] tags,
-            long[] s,
-            Probe p) {
-        int length = end - start;
-        long lo;
-        long hi;
-        if (length < 8) {
-            // one long: the bytes, the length in the top byte
-            lo = ((long) LONGS.get(text, start) & mask(length)) | ((long) length << 56);
-            hi = 0;
-        } else {
-            lo = (long) LONGS.get(text, start);
-            hi = ((long) LONGS.get(text, start + 8) & mask(length - 8)) | ((long) length << 56);
-        }
-        long hash = hash(lo, hi);
+    static int lookupShortKey(long lo, int[] ids, int at, Probe p) {
+        return lookupKey(lo, 0L, hashShort(lo), ids, at, p);
+    }
+
+    static int lookupLongKey(long lo, long hi, int[] ids, int at, Probe p) {
+        return lookupKey(lo, hi, hash(lo, hi), ids, at, p);
+    }
+
+    private static int lookupKey(
+            long lo, long hi, long hash, int[] ids, int at, Probe p) {
+        Table t = p.table;
+        int mask = t.mask;
+        byte[] tags = t.tags;
+        long[] s = t.slots;
         int home = (int) hash & mask;
         long tag = (hash >>> 56) | 1;
         long row = (long) LONGS.get(tags, home);
@@ -131,14 +127,11 @@ final class WordCache {
             int j = Long.numberOfTrailingZeros(same) >>> 3;
             int slot = 4 * (home + j) + 2;
             long counted = s[slot + 1];
-            // a byte above a true match may be flagged too, and may be a slot still being
-            // written: only a tag that is out vouches for its slot
             if (((row >>> (j << 3)) & 0xFF) == tag
                     && s[slot] == lo
                     && (counted & ~COUNT_MASK) == hi) {
                 long first = s[slot + 2];
                 long second = s[slot + 3];
-                // four stores, no branch: the count says how many are meant
                 ids[at] = (int) first;
                 ids[at + 1] = (int) (first >>> 32);
                 ids[at + 2] = (int) second;
@@ -155,16 +148,6 @@ final class WordCache {
         return 0;
     }
 
-    /**
-     * Encodes the pieces of a batch from {@code k} on, {@code ends[k]} the end of each and {@code
-     * cursor} the start of the first, as far as this cache and the {@code singleByte} table answer
-     * them, writing the ids to {@code ids} from {@code size} on (room for {@link #MAX_IDS} per
-     * piece). Returns the index of the first piece it could not answer, or {@code n}, in the high
-     * half and the size reached in the low half.
-     *
-     * <p>This loop is a method of its own so that the JIT compiles it with the merge out of sight:
-     * inlined next to the miss path it spilled a third of its values to the stack.
-     */
     static long run(
             byte[] text,
             int[] ends,
@@ -175,24 +158,32 @@ final class WordCache {
             int size,
             int[] singleByte,
             Probe p) {
-        Table t = p.table;
-        int mask = t.mask;
-        byte[] tags = t.tags;
-        long[] s = t.slots;
         for (; k < n; k++) {
             int e = ends[k];
             int length = e - cursor;
             if (length == 1) {
                 ids[size++] = singleByte[text[cursor] & 0xFF];
-            } else {
-                int hit =
-                        length <= MAX_BYTES
-                                ? lookup(text, cursor, e, ids, size, mask, tags, s, p)
-                                : 0;
+            } else if (length < 8) {
+                long lo =
+                        ((long) LONGS.get(text, cursor) & ((1L << (length << 3)) - 1))
+                                | ((long) length << 56);
+                int hit = lookupShortKey(lo, ids, size, p);
                 if (hit == 0) {
                     break;
                 }
                 size += hit;
+            } else if (length <= MAX_BYTES) {
+                long lo = (long) LONGS.get(text, cursor);
+                long hi =
+                        ((long) LONGS.get(text, cursor + 8) & ((1L << ((length - 8) << 3)) - 1))
+                                | ((long) length << 56);
+                int hit = lookupLongKey(lo, hi, ids, size, p);
+                if (hit == 0) {
+                    break;
+                }
+                size += hit;
+            } else {
+                break;
             }
             cursor = e;
         }
@@ -272,6 +263,11 @@ final class WordCache {
         }
     }
 
+    private static long hashShort(long lo) {
+        long hash = lo * 0x9E3779B97F4A7C15L;
+        return hash ^ (hash >>> 29);
+    }
+
     /** For a short word hi is zero and this is one multiply, which the JIT sees. */
     private static long hash(long lo, long hi) {
         long hash = (lo * 0x9E3779B97F4A7C15L) ^ (hi * 0xC2B2AE3D27D4EB4FL);
@@ -284,10 +280,5 @@ final class WordCache {
      */
     private static long zeroBytes(long x) {
         return (x - LOW_BYTES) & ~x & HIGH_BITS;
-    }
-
-    /** The low {@code n} bytes of a long, for {@code n} in 1..8. */
-    private static long mask(int n) {
-        return n >= 8 ? -1L : (1L << (8 * n)) - 1;
     }
 }

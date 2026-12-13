@@ -1,11 +1,12 @@
 package com.qxotic.toknroll.impl;
 
 import com.qxotic.toknroll.IntSequence;
+import com.qxotic.toknroll.spi.DirectIntBuffer;
 import java.util.Arrays;
 import java.util.Objects;
 
 /** A builder for creating {@link IntSequence} instances. */
-final class IntSequenceBuilder implements IntSequence.Builder {
+final class IntSequenceBuilder implements IntSequence.Builder, DirectIntBuffer {
     private static final int DEFAULT_CAPACITY = 8;
     private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
     private static final int[] EMPTY = {};
@@ -80,6 +81,34 @@ final class IntSequenceBuilder implements IntSequence.Builder {
     @Override
     public int size() {
         return size;
+    }
+
+    @Override
+    public int[] reserveDirect(int extra) {
+        if (extra < 0) {
+            throw new IllegalArgumentException("negative extra");
+        }
+        ensureCapacity(size + extra);
+        return data;
+    }
+
+    @Override
+    public int[] arrayDirect() {
+        return data;
+    }
+
+    @Override
+    public void setSizeDirect(int newSize) {
+        if (newSize < 0 || newSize > data.length) {
+            throw new IllegalArgumentException("size " + newSize + " of " + data.length);
+        }
+        this.size = newSize;
+    }
+
+    @Override
+    public void addDirect(int value) {
+        ensureCapacity(size + 1);
+        this.data[this.size++] = value;
     }
 
     /** Empties the builder for reuse; an array a built sequence holds stays the sequence's. */

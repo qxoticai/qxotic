@@ -79,16 +79,12 @@ final class TiktokenModel extends AbstractTokenizationModel {
     /** An entry of {@link #encoders}: no engine encodes the rule set. */
     private static final Object NO_ENCODER = new Object();
 
-    /**
-     * An entry of {@link #encoders} or {@link #words} while one thread looks for the engine: the
-     * others encode with this model meanwhile, the same ids, rather than each building an engine's
-     * tables at a first batch and dropping all but one.
-     */
-    private static final Object SEARCHING = new Object();
-
     /** The engine's encoder per rule set, or {@link #NO_ENCODER}; null until first used. */
     private final AtomicReferenceArray<Object> encoders =
             new AtomicReferenceArray<>(TiktokenSplitter.RULE_SETS);
+
+    private final Object[] encoderLocks = new Object[TiktokenSplitter.RULE_SETS];
+    private final Object wordsLock = new Object();
 
     private TiktokenModel(
             Vocabulary vocabulary,
@@ -113,6 +109,9 @@ final class TiktokenModel extends AbstractTokenizationModel {
             }
         }
         this.ignoreMerges = ignoreMerges;
+        for (int i = 0; i < encoderLocks.length; i++) {
+            encoderLocks[i] = new Object();
+        }
     }
 
     static TiktokenModel fromVocabularyAndMerges(Vocabulary vocabulary, LongLongMap merges) {
@@ -413,15 +412,15 @@ final class TiktokenModel extends AbstractTokenizationModel {
             return null;
         }
         Object encoder = encoders.get(rules);
-        if (encoder == null && encoders.compareAndSet(rules, null, SEARCHING)) {
-            try {
-                // checked against the scanner its rules stand for, without core's cuts
-                encoder = findEncoder(rules, splitter.coreCuts() ? splitter.base() : splitter);
-            } catch (VirtualMachineError e) {
-                encoders.set(rules, null); // the next call looks again
-                throw e;
+        if (encoder == null) {
+            synchronized (encoderLocks[rules]) {
+                encoder = encoders.get(rules);
+                if (encoder == null) {
+                    // checked against the scanner its rules stand for, without core's cuts
+                    encoder = findEncoder(rules, splitter.coreCuts() ? splitter.base() : splitter);
+                    encoders.set(rules, encoder);
+                }
             }
-            encoders.set(rules, encoder);
         }
         return encoder instanceof TiktokenEngine.Encoder ? (TiktokenEngine.Encoder) encoder : null;
     }
@@ -431,14 +430,14 @@ final class TiktokenModel extends AbstractTokenizationModel {
 
     private TiktokenEngine.WordEncoder words(TiktokenSplitter splitter) {
         Object words = this.words.get();
-        if (words == null && this.words.compareAndSet(null, SEARCHING)) {
-            try {
-                words = findWords(splitter);
-            } catch (VirtualMachineError e) {
-                this.words.set(null); // the next call looks again
-                throw e;
+        if (words == null) {
+            synchronized (wordsLock) {
+                words = this.words.get();
+                if (words == null) {
+                    words = findWords(splitter);
+                    this.words.set(words);
+                }
             }
-            this.words.set(words);
         }
         return words instanceof TiktokenEngine.WordEncoder
                 ? (TiktokenEngine.WordEncoder) words

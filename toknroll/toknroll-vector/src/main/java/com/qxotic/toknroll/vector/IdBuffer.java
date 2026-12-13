@@ -1,12 +1,13 @@
 package com.qxotic.toknroll.vector;
 
+import com.qxotic.toknroll.spi.DirectIntBuffer;
 import java.util.Arrays;
 
 /**
  * Token ids as an array the encoder writes into directly: it reserves room, writes past the size
  * and sets the size.
  */
-final class IdBuffer {
+final class IdBuffer implements DirectIntBuffer {
     private int[] array;
     private int size;
 
@@ -32,7 +33,8 @@ final class IdBuffer {
         return array;
     }
 
-    int size() {
+    @Override
+    public int size() {
         return size;
     }
 
@@ -42,5 +44,25 @@ final class IdBuffer {
             throw new IllegalArgumentException("size " + size + " of " + array.length);
         }
         this.size = size;
+    }
+
+    @Override
+    public int[] reserveDirect(int extra) {
+        return reserve(extra);
+    }
+
+    @Override
+    public int[] arrayDirect() {
+        return array;
+    }
+
+    @Override
+    public void setSizeDirect(int newSize) {
+        size(newSize);
+    }
+
+    @Override
+    public void addDirect(int value) {
+        add(value);
     }
 }
