@@ -3,6 +3,7 @@ package com.qxotic.toknroll.vector;
 import com.qxotic.toknroll.spi.CharClasses;
 import com.qxotic.toknroll.spi.TiktokenEngine;
 import jdk.incubator.vector.ByteVector;
+import jdk.incubator.vector.IntVector;
 import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorShape;
 import jdk.incubator.vector.VectorSpecies;
@@ -29,6 +30,23 @@ final class BitSplit {
             VectorSpecies.of(byte.class, VectorShape.forBitSize(Width.BITS));
 
     private static final int LANES = BYTES.length();
+
+    private static final VectorSpecies<Integer> I256 = IntVector.SPECIES_256;
+    private static final int[] POP_LUT = buildPopLut();
+
+    private static int[] buildPopLut() {
+        int[] lut = new int[256 * 8];
+        for (int m = 0; m < 256; m++) {
+            int base = m << 3;
+            int idx = 0;
+            int v = m;
+            while (v != 0) {
+                lut[base + idx++] = Integer.numberOfTrailingZeros(v);
+                v &= v - 1;
+            }
+        }
+        return lut;
+    }
 
     /** Blocks of starts kept before they are popped: a piece boundary may move this far back. */
     private static final int RING = 64;
@@ -81,28 +99,6 @@ final class BitSplit {
             lead = cont = lu = ll = lc = mark = letters = word = 0;
             n = nl = sp = ws = oth = other = apo = slash = 0;
             owed = 0;
-        }
-
-        /**
-         * The streams the rules read one position later ("what held just before here"), carrying in
-         * the previous block's last bit. The rest are left alone.
-         */
-        void back(Block c, Block p) {
-            letters = (c.letters << 1) | (p.letters >>> 63);
-            n = (c.n << 1) | (p.n >>> 63);
-            nl = (c.nl << 1) | (p.nl >>> 63);
-            sp = (c.sp << 1) | (p.sp >>> 63);
-            ws = (c.ws << 1) | (p.ws >>> 63);
-            other = (c.other << 1) | (p.other >>> 63);
-        }
-
-        /**
-         * The streams the rules read one position earlier ("what holds just after here"), carrying
-         * in the next block's first bit. The rest are left alone.
-         */
-        void forward(Block c, Block x) {
-            lead = (c.lead >>> 1) | (x.lead << 63);
-            ws = (c.ws >>> 1) | (x.ws << 63);
         }
     }
 
@@ -383,8 +379,6 @@ final class BitSplit {
     static final class Registers {
         final Block[] chunk = new Block[CHUNK + 1];
         Block pv = new Block();
-        final Block bk = new Block();
-        final Block fw = new Block();
         final Block empty = new Block();
         final long[] starts = new long[RING];
         Object cachedOwner;
@@ -401,25 +395,14 @@ final class BitSplit {
     // ---- the programs ----
 
     /**
-     * One split call's registers: the blocks in flight, the starts not yet popped, and the carries
-     * every grammar has. A grammar is a subclass with its own carries and its rule.
+     * One split call's registers: the starts not yet popped and the cross-block carries every
+     * grammar has. A grammar is a subclass with its own carries and its rule.
      */
     private abstract static class Run {
         byte[] text;
         int start;
         int end;
-        final Block bk;
-        final Block fw;
         final long[] starts;
-
-        // the block in hand
-        int base;
-        int len;
-        long valid;
-        long lead;
-        long lb; // the last byte of its character
-        long eof; // the text's final byte as a bit
-        boolean prevWs; // the previous block's last byte is blank
 
         // carried across the block edge
         boolean digitsOpen; // a digit run continues into the next block
@@ -430,8 +413,6 @@ final class BitSplit {
         long contractionInner; // bits of the next block inside a contraction
 
         Run(Registers r) {
-            this.bk = r.bk;
-            this.fw = r.fw;
             this.starts = r.starts;
         }
 
@@ -450,7 +431,17 @@ final class BitSplit {
         /**
          * The starts of the block in hand, the driver keeping the leads; the text's start is open.
          */
-        abstract long rule(Block pv, Block cur, Block nx);
+        abstract long rule(
+                Block pv,
+                Block cur,
+                Block nx,
+                int base,
+                int len,
+                long valid,
+                long lead,
+                long lb,
+                long eof,
+                boolean prevWs);
 
         // ---- shared rules
 
@@ -476,7 +467,7 @@ final class BitSplit {
         }
 
         /** `\p{N}{1,cap}`: a group boundary every cap characters from the run's start. */
-        final long digitGroups(int cap, Block pv, Block cur) {
+        final long digitGroups(int cap, Block pv, Block cur, long lead) {
             long n = cur.n;
             long cont = cur.cont;
             boolean prevIsDigit = pv.n < 0;
@@ -517,7 +508,8 @@ final class BitSplit {
         }
 
         /** Carries the digit run into the next block. */
-        final void commitDigits(int cap, long groups, Block cur, Block nx) {
+        final void commitDigits(
+                int cap, long groups, Block cur, Block nx, long valid, int len, long lead) {
             long tn = trailRun(cur.n, valid, len);
             digitsOpen = tn != 0 && (nx.n & 1) != 0;
             if (!digitsOpen) {
@@ -541,7 +533,7 @@ final class BitSplit {
          * a later block moves which newline is last. Top of a block: a newline inside the run that
          * was open at the edge retracts the start committed for it.
          */
-        final void retract(Block cur) {
+        final void retract(Block cur, long valid, boolean prevWs) {
             if (retractable >= 0
                     && prevWs
                     && (cur.ws & 1) != 0
@@ -557,7 +549,15 @@ final class BitSplit {
          * absorbed} is what an other-run's tail claimed; a start that tail made cannot be reached
          * back past, since the absorption cut the whitespace run.
          */
-        final void commitRetractable(long afterNl, long absorbed, Block cur, Block nx) {
+        final void commitRetractable(
+                long afterNl,
+                long absorbed,
+                Block cur,
+                Block nx,
+                int base,
+                int len,
+                long valid,
+                boolean prevWs) {
             long tws = trailRun(cur.ws, valid, len);
             if (tws != 0 && (nx.ws & 1) != 0) {
                 long a = afterNl & tws & ~absorbed;
@@ -578,7 +578,7 @@ final class BitSplit {
          * the character after a contraction is an apostrophe whose predecessor is a letter, a run
          * start already.
          */
-        final long contractions(long st, int mode, Block cur) {
+        final long contractions(long st, int mode, Block cur, int base) {
             long opens = contractionOpens;
             long inner = contractionInner;
             contractionOpens = 0;
@@ -668,19 +668,40 @@ final class BitSplit {
         }
 
         @Override
-        long rule(Block pv, Block cur, Block nx) {
+        long rule(
+                Block pv,
+                Block cur,
+                Block nx,
+                int base,
+                int len,
+                long valid,
+                long lead,
+                long lb,
+                long eof,
+                boolean prevWs) {
             // `\s+(?!\S)` hands the run's last blank to what follows, as a ` ?` prefix if it is a
             // space, else as a piece of its own: either way it opens one, unless it ends the text.
             // With the numbers cut apart, a number ends the text before it, and takes no blank.
+            long bkLetters = (cur.letters << 1) | (pv.letters >>> 63);
+            long bkOther = (cur.other << 1) | (pv.other >>> 63);
+            long bkSp = (cur.sp << 1) | (pv.sp >>> 63);
+            long bkWs = (cur.ws << 1) | (pv.ws >>> 63);
+            long fwWs = (cur.ws >>> 1) | (nx.ws << 63);
             long ends = eof | (numbers ? (cur.n >>> 1) | (nx.n << 63) : 0);
-            long steal = toLead(cur.ws & lb & ~ends & ~fw.ws, cur.cont, pv.cont);
+            long steal = cur.ws & lb & ~ends & ~fwWs;
+            if ((cur.cont | pv.cont) != 0) {
+                steal = toLead(steal, cur.cont, pv.cont);
+            } else {
+                stealPatch = 0;
+            }
+            long nPart = numbers ? cur.n : cur.n & ~((cur.n << 1) | (pv.n >>> 63)) & ~bkSp;
             long st =
-                    (cur.letters & ~bk.letters & ~bk.sp)
-                            | (numbers ? cur.n : cur.n & ~bk.n & ~bk.sp)
-                            | (cur.other & ~bk.other & ~bk.sp)
-                            | (cur.ws & ~bk.ws)
+                    (cur.letters & ~bkLetters & ~bkSp)
+                            | nPart
+                            | (cur.other & ~bkOther & ~bkSp)
+                            | (cur.ws & ~bkWs)
                             | steal;
-            return contractions(st, LOWER, cur);
+            return contractions(st, LOWER, cur, base);
         }
     }
 
@@ -710,35 +731,71 @@ final class BitSplit {
         }
 
         @Override
-        long rule(Block pv, Block cur, Block nx) {
+        long rule(
+                Block pv,
+                Block cur,
+                Block nx,
+                int base,
+                int len,
+                long valid,
+                long lead,
+                long lb,
+                long eof,
+                boolean prevWs) {
+            long curWs = cur.ws;
+            long curNl = cur.nl;
+            long curCont = cur.cont;
+            long bkOther = (cur.other << 1) | (pv.other >>> 63);
+            long bkSp = (cur.sp << 1) | (pv.sp >>> 63);
+            long bkWs = (curWs << 1) | (pv.ws >>> 63);
+            long bkNl = (curNl << 1) | (pv.nl >>> 63);
+            long bkLetters = (cur.letters << 1) | (pv.letters >>> 63);
+            long fwWs = (curWs >>> 1) | (nx.ws << 63);
+
             // ` ?[^\s\p{L}\p{N}]+` opens where an other char follows neither an other nor a space
-            long oStart = cur.other & lead & ~bk.other & ~bk.sp;
-            long wsStart = cur.ws & lead & ~bk.ws;
+            long oStart = cur.other & lead & ~bkOther & ~bkSp;
+            long wsStart = curWs & lead & ~bkWs;
             // `\s+(?!\S)`: the run's last char opens a piece, unless it is a newline, which
             // `\s*[\r\n]+` has already swallowed
-            long steal = toLead(cur.ws & ~cur.nl & lb & ~eof & ~fw.ws, cur.cont, pv.cont);
+            long steal = curWs & ~curNl & lb & ~eof & ~fwWs;
+            if ((curCont | pv.cont) != 0) {
+                steal = toLead(steal, curCont, pv.cont);
+            } else {
+                stealPatch = 0;
+            }
             // `\s*[\r\n]+` runs through the run's last newline: a piece opens right after it,
             // unless a further newline still follows inside the run
-            long afterNl = bk.nl & cur.ws & lead & ~laterInRun(cur.nl, cur.ws);
+            long afterNl = bkNl & curWs & lead;
+            if (afterNl != 0 && curNl != 0) {
+                afterNl &= ~laterInRun(curNl, curWs);
+            }
 
             // `[^\r\n\p{L}\p{N}]?\p{L}+`: a letter run right after a piece-opening other char is
             // one piece with it; osf smears each such start over its character's bytes, so "my
             // predecessor opened a piece" is a plain shift
             long carried = bit(prevOsf);
-            long osf = fillToLast(((oStart << 1) | carried) & cur.cont, cur.cont) | oStart;
+            long osf = fillToLast(((oStart << 1) | carried) & curCont, curCont) | oStart;
             long lStart =
-                    cur.letters & lead & ~bk.letters & ~(bk.ws & ~bk.nl) & ~((osf << 1) | carried);
+                    cur.letters & lead & ~bkLetters & ~(bkWs & ~bkNl) & ~((osf << 1) | carried);
 
             // `\p{N}{1,cap}`
-            long groups = digitGroups(digitCap, pv, cur);
+            long groups;
+            if (cur.n == 0) {
+                groups = 0L;
+                digitsOpen = false;
+                digitsSince = 0;
+            } else {
+                groups = digitGroups(digitCap, pv, cur, lead);
+                commitDigits(digitCap, groups, cur, nx, valid, len, lead);
+            }
 
             // the other-run's `[\r\n]*` tail swallows the newlines right behind it
-            long nlM = (bk.other & cur.nl & lead) | bit(nlRun);
-            long nlE = scanthru(nlM, cur.nl);
-            boolean nlCarries = carries(nlM, cur.nl);
+            long nlM = (bkOther & curNl & lead) | bit(nlRun);
+            long nlE = scanthru(nlM, curNl);
+            boolean nlCarries = carries(nlM, curNl);
             long nlSpan = nlE - nlM;
 
-            retract(cur);
+            retract(cur, valid, prevWs);
 
             long st = groups | lStart | oStart | wsStart | afterNl | steal;
             st &= ~nlSpan;
@@ -746,11 +803,10 @@ final class BitSplit {
 
             // ---- carries
             nlRun = nlCarries;
-            commitDigits(digitCap, groups, cur, nx);
-            commitRetractable(afterNl, nlE, cur, nx);
+            commitRetractable(afterNl, nlE, cur, nx, base, len, valid, prevWs);
             prevOsf = ((osf >>> (len - 1)) & 1) != 0;
 
-            return contractions(st, contraction, cur);
+            return contractions(st, contraction, cur, base);
         }
     }
 
@@ -811,11 +867,27 @@ final class BitSplit {
         }
 
         @Override
-        long rule(Block pv, Block cur, Block nx) {
+        long rule(
+                Block pv,
+                Block cur,
+                Block nx,
+                int base,
+                int len,
+                long valid,
+                long lead,
+                long lb,
+                long eof,
+                boolean prevWs) {
             long cont = cur.cont;
+            long curWs = cur.ws;
+            long curNl = cur.nl;
+            long bkSp = (cur.sp << 1) | (pv.sp >>> 63);
+            long bkWs = (curWs << 1) | (pv.ws >>> 63);
+            long bkNl = (curNl << 1) | (pv.nl >>> 63);
+            long fwWs = (curWs >>> 1) | (nx.ws << 63);
             // Rule 4's `[\r\n/]*` tail: `/` is in both the `+` body and the tail, so one tail
             // run can collect several markers, which is what fillToLast is for.
-            long tailCls = cur.nl | cur.slash;
+            long tailCls = curNl | cur.slash;
 
             // ` ?[^\s\p{L}\p{N}]+[\r\n/]*`. oth is a fixpoint: a mark is in both the letter
             // classes and rule 4's, so a mark rule 4 keeps joins its run, which can suppress a
@@ -834,14 +906,14 @@ final class BitSplit {
                 long bkOth = (oth << 1) | bit(othEdge);
                 // the carried marker is not masked with the tail class: if bit 0 is not in it,
                 // the tail landed there and that position opens a piece
-                long nlM = (bkOth & cur.nl & lead) | bit(nlRun);
+                long nlM = (bkOth & curNl & lead) | bit(nlRun);
                 nlE = scanthru(nlM, tailCls);
                 nlCarries = carries(nlM, tailCls);
                 nlSpan = fillToLast(nlM & tailCls, tailCls);
                 // a char absorbed by a tail is not part of the `+` body, so an other after it
                 // opens a fresh run
                 long oPrev = oth & ~nlSpan;
-                oStart = oth & lead & ~nlSpan & ~((oPrev << 1) | edge) & ~bk.sp;
+                oStart = oth & lead & ~nlSpan & ~((oPrev << 1) | edge) & ~bkSp;
                 // `[^\r\n\p{L}\p{N}]?` before a letter run, smeared across its character
                 osf = fillToLast(((oStart << 1) | prevOsfBit) & cont, cont) | oStart;
                 // Which arm claims a mark? Only one inside rule 4's `+` body is contested, and
@@ -865,12 +937,20 @@ final class BitSplit {
             long letter = cur.word & ~markOth;
             long bkLetter = (letter << 1) | bit(letterEdge);
 
-            long wsStart = cur.ws & lead & ~bk.ws;
-            long steal = toLead(cur.ws & ~cur.nl & lb & ~eof & ~fw.ws, cont, pv.cont);
-            long afterNl = bk.nl & cur.ws & lead & ~laterInRun(cur.nl, cur.ws);
+            long wsStart = curWs & lead & ~bkWs;
+            long steal = curWs & ~curNl & lb & ~eof & ~fwWs;
+            if ((cont | pv.cont) != 0) {
+                steal = toLead(steal, cont, pv.cont);
+            } else {
+                stealPatch = 0;
+            }
+            long afterNl = bkNl & curWs & lead;
+            if (afterNl != 0 && curNl != 0) {
+                afterNl &= ~laterInRun(curNl, curWs);
+            }
 
             long lStart =
-                    letter & lead & ~bkLetter & ~(bk.ws & ~bk.nl) & ~((osf << 1) | prevOsfBit);
+                    letter & lead & ~bkLetter & ~(bkWs & ~bkNl) & ~((osf << 1) | prevOsfBit);
 
             // The contraction suffix `(?i:'s|...)?`, resolved first because its letters belong
             // to the piece before it.
@@ -934,18 +1014,26 @@ final class BitSplit {
                 long la = laterInRun(cur.ll, word);
                 long ca = laterInRun((cur.lc | cur.mark) & word, ucRaw);
                 // a run leaving the block inherits the answer from what follows it
-                if (word < 0 && laterLowercase(nx)) {
+                if (word < 0 && laterLowercase(nx, base)) {
                     la |= trailRun(word, valid, len);
                 }
-                if (ucRaw < 0 && laterCaseless(nx)) {
+                if (ucRaw < 0 && laterCaseless(nx, base)) {
                     ca |= trailRun(ucRaw, valid, len);
                 }
                 ltCut = uc & lead & ((cm << 1) | bit((pv.lc | pv.mark) < 0)) & ~ca & ~la;
             }
 
-            long groups = digitGroups(digitCap, pv, cur);
+            long groups;
+            if (cur.n == 0) {
+                groups = 0L;
+                digitsOpen = false;
+                digitsSince = 0;
+            } else {
+                groups = digitGroups(digitCap, pv, cur, lead);
+                commitDigits(digitCap, groups, cur, nx, valid, len, lead);
+            }
 
-            retract(cur);
+            retract(cur, valid, prevWs);
 
             long st = groups | lStart | ltIn | ltCut | oStart | wsStart | afterNl | steal;
             st &= ~nlSpan;
@@ -956,8 +1044,7 @@ final class BitSplit {
             // ---- carries
             nlRun = nlCarries;
             prevAbsorbed = ((nlSpan >>> (len - 1)) & 1) != 0;
-            commitDigits(digitCap, groups, cur, nx);
-            commitRetractable(afterNl, nlE, cur, nx);
+            commitRetractable(afterNl, nlE, cur, nx, base, len, valid, prevWs);
             prevOsf = ((osf >>> (len - 1)) & 1) != 0;
             othEdge = ((oth >>> (len - 1)) & 1) != 0;
             letterEdge = ((letter >>> (len - 1)) & 1) != 0;
@@ -966,7 +1053,7 @@ final class BitSplit {
         }
 
         /** Whether the letter run going on at the next block's first byte has a lowercase in it. */
-        private boolean laterLowercase(Block nx) {
+        private boolean laterLowercase(Block nx, int base) {
             if ((nx.word & 1) == 0) {
                 return false;
             }
@@ -1003,7 +1090,7 @@ final class BitSplit {
         }
 
         /** Whether the uc-run going on at the next block's first byte has a caseless char in it. */
-        private boolean laterCaseless(Block nx) {
+        private boolean laterCaseless(Block nx, int base) {
             long uc = nx.word & ~nx.ll;
             if ((uc & 1) == 0) {
                 return false;
@@ -1136,16 +1223,13 @@ final class BitSplit {
                 Block nx = last ? empty : chunk[j + 1];
                 int base = start + (bi << 6);
                 int len = Math.min(64, end - base);
-                run.bk.back(cur, pv);
-                run.fw.forward(cur, nx);
-                run.base = base;
-                run.len = len;
-                run.valid = len == 64 ? -1L : (1L << len) - 1;
-                run.lead = cur.lead;
-                run.eof = last ? 1L << (len - 1) : 0;
-                run.lb = (run.fw.lead & run.valid) | run.eof;
-                run.prevWs = pv.ws < 0;
-                long st = run.rule(pv, cur, nx) & run.lead;
+                long valid = len == 64 ? -1L : (1L << len) - 1;
+                long lead = cur.lead;
+                long eof = last ? 1L << (len - 1) : 0;
+                long fwLead = (lead >>> 1) | (nx.lead << 63);
+                long lb = (fwLead & valid) | eof;
+                boolean prevWs = pv.ws < 0;
+                long st = run.rule(pv, cur, nx, base, len, valid, lead, lb, eof, prevWs) & lead;
                 starts[bi & (RING - 1)] = st;
                 if (bi > 0) {
                     starts[(bi - 1) & (RING - 1)] |= run.stealPatch;
@@ -1161,51 +1245,25 @@ final class BitSplit {
                         starts[(p >>> 6) & (RING - 1)] &= ~(1L << (p & 63));
                     }
                     run.retractable = -1;
-                }
-                int limit = last ? nblk : bi;
-                if (run.retractable >= 0) {
-                    limit = Math.min(limit, (run.retractable - start) >>> 6);
-                }
-                for (; popped < limit; popped++) {
-                    long bits = starts[popped & (RING - 1)];
-                    if (popped == 0) {
-                        bits &= ~1L; // the piece that is open at start
+                    n = popStarts(starts, popped, bi, start, ends, n);
+                    if (n == ends.length) {
+                        return n;
                     }
-                    int at = start + (popped << 6);
-                    int bc = Long.bitCount(bits);
-                    if (n + bc <= ends.length) {
-                        while (bc >= 4) {
-                            int p0 = at + Long.numberOfTrailingZeros(bits);
-                            bits &= bits - 1;
-                            int p1 = at + Long.numberOfTrailingZeros(bits);
-                            bits &= bits - 1;
-                            int p2 = at + Long.numberOfTrailingZeros(bits);
-                            bits &= bits - 1;
-                            int p3 = at + Long.numberOfTrailingZeros(bits);
-                            bits &= bits - 1;
-                            ends[n] = p0;
-                            ends[n + 1] = p1;
-                            ends[n + 2] = p2;
-                            ends[n + 3] = p3;
-                            n += 4;
-                            bc -= 4;
-                        }
-                        while (bits != 0) {
-                            ends[n++] = at + Long.numberOfTrailingZeros(bits);
-                            bits &= bits - 1;
-                        }
-                    } else {
-                        while (bits != 0) {
-                            int pos = at + Long.numberOfTrailingZeros(bits);
-                            bits &= bits - 1;
-                            if (n == ends.length) {
-                                return n; // the caller comes back to the piece that is open
-                            }
-                            ends[n++] = pos;
-                        }
-                    }
+                    popped = bi;
                 }
                 pv = cur;
+            }
+            int lastBi = cStart + cLen - 1;
+            int limit = lastBi == nblk - 1 ? nblk : lastBi;
+            if (run.retractable >= 0) {
+                limit = Math.min(limit, (run.retractable - start) >>> 6);
+            }
+            if (popped < limit) {
+                n = popStarts(starts, popped, limit, start, ends, n);
+                if (n == ends.length) {
+                    return n;
+                }
+                popped = limit;
             }
             cStart += cLen;
             if (cStart < nblk) {
@@ -1221,6 +1279,103 @@ final class BitSplit {
         }
         if (n < ends.length) {
             ends[n++] = end;
+        }
+        return n;
+    }
+
+    private static int popStarts(
+            long[] starts, int popped, int limit, int start, int[] ends, int n) {
+        int cap = ends.length;
+        if (n < 0 || cap > ends.length) {
+            return n;
+        }
+        for (; popped < limit; popped++) {
+            long bits = starts[popped & (RING - 1)];
+            if (popped == 0) {
+                bits &= ~1L; // the piece that is open at start
+            }
+            if (bits == 0L) {
+                continue;
+            }
+            int at = start + (popped << 6);
+            if (Width.BITS >= 256 && n + 64 <= cap) {
+                IntVector vBase = IntVector.broadcast(I256, at);
+                IntVector vStep = IntVector.broadcast(I256, 8);
+                int m0 = (int) bits & 0xFF;
+                IntVector.fromArray(I256, POP_LUT, m0 << 3).add(vBase).intoArray(ends, n);
+                n += Integer.bitCount(m0);
+                vBase = vBase.add(vStep);
+                int m1 = (int) (bits >>> 8) & 0xFF;
+                IntVector.fromArray(I256, POP_LUT, m1 << 3).add(vBase).intoArray(ends, n);
+                n += Integer.bitCount(m1);
+                vBase = vBase.add(vStep);
+                int m2 = (int) (bits >>> 16) & 0xFF;
+                IntVector.fromArray(I256, POP_LUT, m2 << 3).add(vBase).intoArray(ends, n);
+                n += Integer.bitCount(m2);
+                vBase = vBase.add(vStep);
+                int m3 = (int) (bits >>> 24) & 0xFF;
+                IntVector.fromArray(I256, POP_LUT, m3 << 3).add(vBase).intoArray(ends, n);
+                n += Integer.bitCount(m3);
+                vBase = vBase.add(vStep);
+                int m4 = (int) (bits >>> 32) & 0xFF;
+                IntVector.fromArray(I256, POP_LUT, m4 << 3).add(vBase).intoArray(ends, n);
+                n += Integer.bitCount(m4);
+                vBase = vBase.add(vStep);
+                int m5 = (int) (bits >>> 40) & 0xFF;
+                IntVector.fromArray(I256, POP_LUT, m5 << 3).add(vBase).intoArray(ends, n);
+                n += Integer.bitCount(m5);
+                vBase = vBase.add(vStep);
+                int m6 = (int) (bits >>> 48) & 0xFF;
+                IntVector.fromArray(I256, POP_LUT, m6 << 3).add(vBase).intoArray(ends, n);
+                n += Integer.bitCount(m6);
+                vBase = vBase.add(vStep);
+                int m7 = (int) (bits >>> 56) & 0xFF;
+                IntVector.fromArray(I256, POP_LUT, m7 << 3).add(vBase).intoArray(ends, n);
+                n += Integer.bitCount(m7);
+                continue;
+            }
+            int bc = Long.bitCount(bits);
+            if (n + bc <= cap) {
+                int end4 = n + (bc & ~3);
+                for (; n < end4; n += 4) {
+                    int p0 = at + Long.numberOfTrailingZeros(bits);
+                    bits &= bits - 1;
+                    int p1 = at + Long.numberOfTrailingZeros(bits);
+                    bits &= bits - 1;
+                    int p2 = at + Long.numberOfTrailingZeros(bits);
+                    bits &= bits - 1;
+                    int p3 = at + Long.numberOfTrailingZeros(bits);
+                    bits &= bits - 1;
+                    ends[n] = p0;
+                    ends[n + 1] = p1;
+                    ends[n + 2] = p2;
+                    ends[n + 3] = p3;
+                }
+                int rem = bc & 3;
+                if (rem > 0) {
+                    ends[n++] = at + Long.numberOfTrailingZeros(bits);
+                    if (rem > 1) {
+                        bits &= bits - 1;
+                        ends[n++] = at + Long.numberOfTrailingZeros(bits);
+                        if (rem > 2) {
+                            bits &= bits - 1;
+                            ends[n++] = at + Long.numberOfTrailingZeros(bits);
+                        }
+                    }
+                }
+                if (n == cap) {
+                    return n;
+                }
+            } else {
+                while (bits != 0) {
+                    int pos = at + Long.numberOfTrailingZeros(bits);
+                    bits &= bits - 1;
+                    if (n == cap) {
+                        return n; // the caller comes back to the piece that is open
+                    }
+                    ends[n++] = pos;
+                }
+            }
         }
         return n;
     }

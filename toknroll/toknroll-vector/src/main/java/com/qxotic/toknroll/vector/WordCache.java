@@ -4,45 +4,75 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 import java.util.concurrent.atomic.AtomicBoolean;
+import jdk.incubator.vector.LongVector;
+import jdk.incubator.vector.VectorSpecies;
 
 /**
  * The token ids of the words a tokenizer has encoded, so a repeat costs a probe instead of a merge.
  * One cache per tokenizer, read and written by every thread that encodes with it.
  *
- * <p>A word of up to {@link #MAX_BYTES} bytes is its own key, packed with its length into one long
- * when it is short and two when it is not, so a hit is exact by construction; longer words, and
- * words of more than {@link #MAX_IDS} ids, are not cached. A hash of the key picks a home slot and
- * a one-byte tag. The tags live in a row of their own: a lookup loads the eight tags from the home
- * slot in one go and tests them against the tag at once, then confirms a candidate against its key.
+ * <p>A word of up to {@link #MAX_BYTES} bytes is its own key, packed with its length across two
+ * longs ({@code lo} and {@code hi}), so a hit is exact by construction; longer words, and words of
+ * more than {@link #MAX_IDS} ids, are not cached. Two entries sit side-by-side inside a single
+ * 64-byte cache-line-aligned bucket (8 longs total), with no separate tag array and no lock.
  *
- * <p>Threads share the table without a lock because a slot never changes once its tag is out: a
- * miss claims an empty slot of its window by turning its tag from empty to busy, writes the key and
- * the ids, and only then publishes the tag. A lookup reads the tags before the slot, so a tag it
- * matches stands for a finished entry. A word whose window is full is not cached.
- *
- * <p>The table starts small and is replaced, never changed in place: by one twice its size with
- * what it holds when its windows fill, up to the slots it is given, and once at that size by an
- * empty one when as many words have found no room as it has slots, so the cache follows the text it
- * sees. A slot takes 32 bytes and its tag one more. A thread that still reads a replaced table
- * reads it whole, and what it inserts there is lost, which a cache can afford.
- *
- * <p>After Swiss tables (the tag row) and the cache of tokenizers 1.0 (the packed keys, the ids
- * inline).
+ * <p>A lookup reads the published {@code hi} key word with acquire semantics before reading the rest
+ * of the 4-long slot. A writer claims an {@link #EMPTY} slot by CASing {@code hi} to {@link #BUSY},
+ * writes the payload, and publishes {@code hi | (count << 60)} with a release store. Since every
+ * valid key has length {@code 1..15} in bits {@code 56..59}, {@link #EMPTY} ({@code 0L}) and
+ * {@link #BUSY} ({@code 1L}) can never match a lookup.
  */
 final class WordCache {
     static final int MAX_BYTES = 15;
     static final int MAX_IDS = 4;
 
     private static final int FIRST_SLOTS = 1 << 16;
-    private static final int WINDOW = 8;
-    private static final byte EMPTY = 0;
-    private static final byte BUSY = 2; // tags are odd, so a busy slot matches no lookup
+    private static final int WINDOW_BUCKETS = 4; // 4 x 2-way buckets = 8 slots per probe window
+    private static final int WINDOW_SLOTS = 8; // 8 x 1-way slots = 8 slots per probe window
+    static final int CACHE_WAYS = Integer.getInteger("toknroll.cacheWays", 1) == 2 ? 2 : 1;
+    static final long EMPTY = 0L;
+    static final long BUSY = 1L;
+    static final long KEY_HI_MASK = 0x0FFF_FFFF_FFFF_FFFFL;
+
+    private static final VectorSpecies<Long> L128 = LongVector.SPECIES_128;
     private static final VarHandle LONGS =
             MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
-    private static final VarHandle TAG = MethodHandles.arrayElementVarHandle(byte[].class);
-    private static final long LOW_BYTES = 0x0101010101010101L;
-    private static final long HIGH_BITS = 0x8080808080808080L;
-    private static final long COUNT_MASK = 7L << 60; // the id count rides in the key's spare bits
+    static final VarHandle LONG_ELEM = MethodHandles.arrayElementVarHandle(long[].class);
+
+    static final long[] MASK_LO_M1 = {
+        0x0000_0000_0000_00FFL,
+        0x0000_0000_0000_FFFFL,
+        0x0000_0000_00FF_FFFFL,
+        0x0000_0000_FFFF_FFFFL,
+        0x0000_00FF_FFFF_FFFFL,
+        0x0000_FFFF_FFFF_FFFFL,
+        0x00FF_FFFF_FFFF_FFFFL,
+        -1L,
+        -1L,
+        -1L,
+        -1L,
+        -1L,
+        -1L,
+        -1L,
+        -1L
+    };
+    static final long[] MASK_HI_M1 = {
+        0L,
+        0L,
+        0L,
+        0L,
+        0L,
+        0L,
+        0L,
+        0L,
+        0x0000_0000_0000_00FFL,
+        0x0000_0000_0000_FFFFL,
+        0x0000_0000_00FF_FFFFL,
+        0x0000_0000_FFFF_FFFFL,
+        0x0000_00FF_FFFF_FFFFL,
+        0x0000_FFFF_FFFF_FFFFL,
+        0x00FF_FFFF_FFFF_FFFFL
+    };
 
     private final int maxSlots;
     private volatile Table table;
@@ -55,38 +85,49 @@ final class WordCache {
 
     /** A cache that starts at {@code initialSlots} and grows up to {@code maxSlots}. */
     WordCache(int initialSlots, int maxSlots) {
-        this.maxSlots = maxSlots;
-        int start = Math.max(1, Math.min(initialSlots, maxSlots));
+        this.maxSlots = Math.min(Math.max(4, maxSlots), 1 << 27);
+        int start = Math.max(4, Integer.highestOneBit(Math.min(initialSlots, this.maxSlots)));
         this.table = new Table(start);
     }
 
-    private static final class Table {
-        final int mask;
-        final byte[] tags; // 0 is empty
+    static final class Table {
+        final int bucketMask;
+        final int bucketShift;
 
         /**
-         * Four longs per slot: the key, then the four ids packed in two. A long array's data starts
-         * 16 bytes into its cache line, so the two leading longs put every 32-byte slot inside one
-         * line.
+         * Two 4-long slots per 64-byte bucket: {@code [k0Lo, k0Hi|count, w0_2, w0_3, k1Lo,
+         * k1Hi|count, w1_2, w1_3]}. A {@code long[]} starts 16 bytes into its cache line, so six
+         * padding longs align every bucket onto a single 64-byte cache line.
          */
         final long[] slots;
 
         int homeless; // words that found their window full: counted loosely, a race loses a few
 
-        Table(int slots) {
-            this.mask = slots - 1;
-            this.tags = new byte[slots + WINDOW];
-            this.slots = new long[4 * (slots + WINDOW) + 2];
+        Table(int slotCount) {
+            if (CACHE_WAYS == 2) {
+                int buckets = Math.max(2, Integer.highestOneBit(slotCount) >>> 1);
+                this.bucketMask = buckets - 1;
+                this.bucketShift = 64 - Integer.numberOfTrailingZeros(buckets);
+                this.slots = new long[(buckets << 3) + 6];
+            } else {
+                int entries = Math.max(4, Integer.highestOneBit(slotCount));
+                this.bucketMask = entries - 1;
+                this.bucketShift = 64 - Integer.numberOfTrailingZeros(entries);
+                this.slots = new long[(entries << 2) + 2];
+            }
         }
     }
 
-    /** What one call keeps of the cache: the table it reads and the key of its last miss. */
+    /** What one call keeps of the cache: its table view and last miss. */
     static final class Probe {
         private Table table;
         private long lo;
         private long hi;
-        private byte tag;
-        private int slot; // the empty slot an insert tries, or -1 when the window is full
+        private int slot; // index of an EMPTY slot in table.slots, or -1 when the window is full
+
+        Table table() {
+            return table;
+        }
 
         void clearTable() {
             this.table = null;
@@ -104,50 +145,220 @@ final class WordCache {
         p.table = table;
     }
 
-    static int lookupShortKey(long lo, int[] ids, int at, Probe p) {
-        return lookupKey(lo, 0L, hashShort(lo), ids, at, p);
-    }
-
-    static int lookupLongKey(long lo, long hi, int[] ids, int at, Probe p) {
-        return lookupKey(lo, hi, hash(lo, hi), ids, at, p);
-    }
-
-    private static int lookupKey(
-            long lo, long hi, long hash, int[] ids, int at, Probe p) {
-        Table t = p.table;
-        int mask = t.mask;
-        byte[] tags = t.tags;
-        long[] s = t.slots;
-        int home = (int) hash & mask;
-        long tag = (hash >>> 56) | 1;
-        long row = (long) LONGS.get(tags, home);
-        VarHandle.acquireFence(); // the slots are read after the tags that published them
-        long same = zeroBytes(row ^ (tag * LOW_BYTES));
-        while (same != 0) {
-            int j = Long.numberOfTrailingZeros(same) >>> 3;
-            int slot = 4 * (home + j) + 2;
-            long counted = s[slot + 1];
-            if (((row >>> (j << 3)) & 0xFF) == tag
-                    && s[slot] == lo
-                    && (counted & ~COUNT_MASK) == hi) {
-                long first = s[slot + 2];
-                long second = s[slot + 3];
-                ids[at] = (int) first;
-                ids[at + 1] = (int) (first >>> 32);
-                ids[at + 2] = (int) second;
-                ids[at + 3] = (int) (second >>> 32);
-                return (int) (counted >>> 60);
-            }
-            same &= same - 1;
+    /**
+     * Single-pass leaf lookup loop: handles cached {@code 1..15B} pieces inline and stops on the
+     * first miss or non-cacheable piece. Returns {@code ((long) nextIdx << 32) | (size &
+     * 0xFFFFFFFFL)}.
+     */
+    static long runFast(
+            byte[] text,
+            int[] ends,
+            int k,
+            int n,
+            int cursor,
+            int[] ids,
+            int size,
+            Table t) {
+        if (k < 0 || n <= k || n > ends.length || text.length < 16 || size < 0 || size > ids.length) {
+            return ((long) k << 32) | (size & 0xFFFFFFFFL);
         }
-        long empty = zeroBytes(row);
-        p.lo = lo;
-        p.hi = hi;
-        p.tag = (byte) tag;
-        p.slot = empty != 0 ? home + (Long.numberOfTrailingZeros(empty) >>> 3) : -1;
-        return 0;
+        int safeCount = (ids.length - size) >>> 2;
+        int limit = k + Math.min(n - k, safeCount);
+        if (limit <= k) {
+            return ((long) k << 32) | (size & 0xFFFFFFFFL);
+        }
+        long[] slots = t.slots;
+        int bucketShift = t.bucketShift;
+        if (CACHE_WAYS == 1) {
+            if (bucketShift == 44 && slots.length >= (1 << 22) + 2) {
+                return runFast1WayShift44(text, ends, k, limit, cursor, ids, size, slots);
+            }
+            if (bucketShift == 43 && slots.length >= (1 << 23) + 2) {
+                return runFast1WayShift43(text, ends, k, limit, cursor, ids, size, slots);
+            }
+        }
+        int bucketMask = t.bucketMask;
+        int minSlots = CACHE_WAYS == 2 ? 14 : 6;
+        int slotShift = CACHE_WAYS == 2 ? 3 : 2;
+        int textLimit = text.length - 16;
+        if (slots.length < minSlots
+                || bucketMask < 0
+                || bucketMask > ((slots.length - minSlots) >>> slotShift)
+                || bucketShift < 1
+                || bucketShift > 63) {
+            return ((long) k << 32) | (size & 0xFFFFFFFFL);
+        }
+        for (; k < limit; k++) {
+            int e = ends[k];
+            int length = e - cursor;
+            int lm1 = length - 1;
+            if (Integer.compareUnsigned(lm1, MAX_BYTES) >= 0 || cursor < 0 || cursor > textLimit) {
+                break;
+            }
+            long lo = (long) LONGS.get(text, cursor) & MASK_LO_M1[lm1];
+            long hi =
+                    ((long) LONGS.get(text, cursor + 8) & MASK_HI_M1[lm1])
+                            | ((long) length << 56);
+            long h = (lo + Long.rotateRight(hi, 29)) * 0x9E3779B97F4A7C15L;
+            int bucket = (int) (h >>> bucketShift) & bucketMask;
+            if (CACHE_WAYS == 2) {
+                int b = (bucket << 3) + 6;
+                long k0Hi = (long) LONG_ELEM.getAcquire(slots, b + 1);
+                long k1Hi = (long) LONG_ELEM.getAcquire(slots, b + 5);
+                long k0Lo = slots[b];
+                long k1Lo = slots[b + 4];
+                long d0 = (k0Lo ^ lo) | ((k0Hi ^ hi) << 4);
+                long d1 = (k1Lo ^ lo) | ((k1Hi ^ hi) << 4);
+                if (!((d0 == 0L) | (d1 == 0L))) {
+                    break;
+                }
+                int w = b + ((int) ((d0 | -d0) >>> 63) << 2);
+                long counted = d0 == 0L ? k0Hi : k1Hi;
+                LongVector.fromArray(L128, slots, w + 2).reinterpretAsInts().intoArray(ids, size);
+                size += (int) (counted >>> 60);
+            } else {
+                int b = (bucket << 2) + 2;
+                long k0Hi = (long) LONG_ELEM.getAcquire(slots, b + 1);
+                long k0Lo = slots[b];
+                if (((k0Lo ^ lo) | ((k0Hi ^ hi) << 4)) != 0L) {
+                    break;
+                }
+                LongVector.fromArray(L128, slots, b + 2).reinterpretAsInts().intoArray(ids, size);
+                size += (int) (k0Hi >>> 60);
+            }
+            cursor = e;
+        }
+        return ((long) k << 32) | (size & 0xFFFFFFFFL);
     }
 
+    private static long runFast1WayShift44(
+            byte[] text,
+            int[] ends,
+            int k,
+            int limit,
+            int cursor,
+            int[] ids,
+            int size,
+            long[] slots) {
+        int textLimit = text.length - 16;
+        if (k < 0
+                || limit <= k
+                || limit > ends.length
+                || textLimit < 0
+                || size < 0
+                || size > ids.length
+                || (limit - k) > ((ids.length - size) >>> 2)
+                || slots.length < (1 << 22) + 2) {
+            return ((long) k << 32) | (size & 0xFFFFFFFFL);
+        }
+        for (; k < limit; k++) {
+            int e = ends[k];
+            int length = e - cursor;
+            int lm1 = length - 1;
+            if (Integer.compareUnsigned(lm1, MAX_BYTES) >= 0 || cursor < 0 || cursor > textLimit) {
+                break;
+            }
+            long lo = (long) LONGS.get(text, cursor) & MASK_LO_M1[lm1];
+            long hi =
+                    ((long) LONGS.get(text, cursor + 8) & MASK_HI_M1[lm1])
+                            | ((long) length << 56);
+            long h = (lo + Long.rotateRight(hi, 29)) * 0x9E3779B97F4A7C15L;
+            int b = ((int) (h >>> 44) << 2) + 2;
+            long k0Hi = (long) LONG_ELEM.getAcquire(slots, b + 1);
+            long k0Lo = slots[b];
+            if (((k0Lo ^ lo) | ((k0Hi ^ hi) << 4)) != 0L) {
+                break;
+            }
+            LongVector.fromArray(L128, slots, b + 2).reinterpretAsInts().intoArray(ids, size);
+            size += (int) (k0Hi >>> 60);
+            cursor = e;
+        }
+        return ((long) k << 32) | (size & 0xFFFFFFFFL);
+    }
+
+    private static long runFast1WayShift43(
+            byte[] text,
+            int[] ends,
+            int k,
+            int limit,
+            int cursor,
+            int[] ids,
+            int size,
+            long[] slots) {
+        int textLimit = text.length - 16;
+        if (k < 0
+                || limit <= k
+                || limit > ends.length
+                || textLimit < 0
+                || size < 0
+                || size > ids.length
+                || (limit - k) > ((ids.length - size) >>> 2)
+                || slots.length < (1 << 23) + 2) {
+            return ((long) k << 32) | (size & 0xFFFFFFFFL);
+        }
+        for (; k < limit; k++) {
+            int e = ends[k];
+            int length = e - cursor;
+            int lm1 = length - 1;
+            if (Integer.compareUnsigned(lm1, MAX_BYTES) >= 0 || cursor < 0 || cursor > textLimit) {
+                break;
+            }
+            long lo = (long) LONGS.get(text, cursor) & MASK_LO_M1[lm1];
+            long hi =
+                    ((long) LONGS.get(text, cursor + 8) & MASK_HI_M1[lm1])
+                            | ((long) length << 56);
+            long h = (lo + Long.rotateRight(hi, 29)) * 0x9E3779B97F4A7C15L;
+            int b = ((int) (h >>> 43) << 2) + 2;
+            long k0Hi = (long) LONG_ELEM.getAcquire(slots, b + 1);
+            long k0Lo = slots[b];
+            if (((k0Lo ^ lo) | ((k0Hi ^ hi) << 4)) != 0L) {
+                break;
+            }
+            LongVector.fromArray(L128, slots, b + 2).reinterpretAsInts().intoArray(ids, size);
+            size += (int) (k0Hi >>> 60);
+            cursor = e;
+        }
+        return ((long) k << 32) | (size & 0xFFFFFFFFL);
+    }
+
+    /** Slow-path probe for a cacheable {@code 1..15B} piece that stopped {@link #runFast}. */
+    static int probeSlow(
+            byte[] text,
+            int cursor,
+            int length,
+            Table t,
+            int[] ids,
+            int at,
+            Probe p) {
+        int lm1 = length - 1;
+        long lo = (long) LONGS.get(text, cursor) & MASK_LO_M1[lm1];
+        long hi =
+                ((long) LONGS.get(text, cursor + 8) & MASK_HI_M1[lm1]) | ((long) length << 56);
+        int bucket = bucketIndex(lo, hi, t.bucketShift);
+        int b = CACHE_WAYS == 2 ? (bucket << 3) + 6 : (bucket << 2) + 2;
+        long[] slots = t.slots;
+        long k0Hi = (long) LONG_ELEM.getAcquire(slots, b + 1);
+        long k0Lo = slots[b];
+        int hit = 0;
+        if (((k0Lo ^ lo) | ((k0Hi ^ hi) << 4)) == 0L) {
+            hit = emit(slots, b, k0Hi, ids, at);
+        } else {
+            long k1Hi = EMPTY;
+            if (CACHE_WAYS == 2) {
+                k1Hi = (long) LONG_ELEM.getAcquire(slots, b + 5);
+                long k1Lo = slots[b + 4];
+                if (((k1Lo ^ lo) | ((k1Hi ^ hi) << 4)) == 0L) {
+                    hit = emit(slots, b + 4, k1Hi, ids, at);
+                }
+            }
+            if (hit == 0) {
+                hit = probeOverflow(t, bucket, b, lo, hi, k0Hi, k1Hi, ids, at, p);
+            }
+        }
+        return hit;
+    }
+
+    /** Single-piece lookup loop retained for direct callers and unit tests. */
     static long run(
             byte[] text,
             int[] ends,
@@ -158,67 +369,195 @@ final class WordCache {
             int size,
             int[] singleByte,
             Probe p) {
-        for (; k < n; k++) {
+        Table t = p.table;
+        long[] slots = t.slots;
+        int bucketShift = t.bucketShift;
+        int minSlots = CACHE_WAYS == 2 ? 14 : 6;
+        int slotWidth = CACHE_WAYS == 2 ? 8 : 4;
+        if (ids.length < MAX_IDS || text.length < 16 || slots.length < minSlots || size < 0) {
+            return ((long) k << 32) | size;
+        }
+        int maxSize = ids.length - MAX_IDS;
+        int textLimit = text.length - 16;
+        int slotLimit = slots.length - slotWidth;
+        for (; k < n && size <= maxSize; k++) {
             int e = ends[k];
             int length = e - cursor;
-            if (length == 1) {
-                ids[size++] = singleByte[text[cursor] & 0xFF];
-            } else if (length < 8) {
-                long lo =
-                        ((long) LONGS.get(text, cursor) & ((1L << (length << 3)) - 1))
-                                | ((long) length << 56);
-                int hit = lookupShortKey(lo, ids, size, p);
-                if (hit == 0) {
-                    break;
-                }
-                size += hit;
-            } else if (length <= MAX_BYTES) {
-                long lo = (long) LONGS.get(text, cursor);
-                long hi =
-                        ((long) LONGS.get(text, cursor + 8) & ((1L << ((length - 8) << 3)) - 1))
-                                | ((long) length << 56);
-                int hit = lookupLongKey(lo, hi, ids, size, p);
-                if (hit == 0) {
-                    break;
-                }
-                size += hit;
-            } else {
+            int lm1 = length - 1;
+            if (Integer.compareUnsigned(lm1, MAX_BYTES) >= 0) {
                 break;
             }
-            cursor = e;
+            if (cursor < 0 || cursor > textLimit) {
+                break;
+            }
+            long lo = (long) LONGS.get(text, cursor) & MASK_LO_M1[lm1];
+            long hi =
+                    ((long) LONGS.get(text, cursor + 8) & MASK_HI_M1[lm1]) | ((long) length << 56);
+            int bucket = bucketIndex(lo, hi, bucketShift);
+            int b = CACHE_WAYS == 2 ? (bucket << 3) + 6 : (bucket << 2) + 2;
+            if (b < 0 || b > slotLimit) {
+                break;
+            }
+            long k0Hi = (long) LONG_ELEM.getAcquire(slots, b + 1);
+            long k0Lo = slots[b];
+            long d0 = (k0Lo ^ lo) | ((k0Hi ^ hi) << 4);
+            if (CACHE_WAYS == 2) {
+                long k1Hi = (long) LONG_ELEM.getAcquire(slots, b + 5);
+                long k1Lo = slots[b + 4];
+                long d1 = (k1Lo ^ lo) | ((k1Hi ^ hi) << 4);
+                if ((d0 == 0L) | (d1 == 0L)) {
+                    int w = b + ((int) ((d0 | -d0) >>> 63) << 2);
+                    long counted = d0 == 0L ? k0Hi : k1Hi;
+                    LongVector.fromArray(L128, slots, w + 2)
+                            .reinterpretAsInts()
+                            .intoArray(ids, size);
+                    size += (int) (counted >>> 60);
+                    cursor = e;
+                    continue;
+                }
+                int hit = probeOverflow(t, bucket, b, lo, hi, k0Hi, k1Hi, ids, size, p);
+                if (hit == 0) {
+                    break;
+                }
+                size += hit;
+                cursor = e;
+            } else {
+                if (d0 == 0L) {
+                    LongVector.fromArray(L128, slots, b + 2)
+                            .reinterpretAsInts()
+                            .intoArray(ids, size);
+                    size += (int) (k0Hi >>> 60);
+                    cursor = e;
+                    continue;
+                }
+                int hit = probeOverflow(t, bucket, b, lo, hi, k0Hi, EMPTY, ids, size, p);
+                if (hit == 0) {
+                    break;
+                }
+                size += hit;
+                cursor = e;
+            }
         }
         return ((long) k << 32) | size;
+    }
+
+    static int probeOverflow(
+            Table t,
+            int bucket,
+            int homeB,
+            long lo,
+            long hi,
+            long k0Hi,
+            long k1Hi,
+            int[] ids,
+            int at,
+            Probe p) {
+        int bucketMask = t.bucketMask;
+        long[] slots = t.slots;
+        if (CACHE_WAYS == 2) {
+            if (k0Hi == EMPTY) {
+                p.lo = lo;
+                p.hi = hi;
+                p.slot = homeB;
+                return 0;
+            }
+            if (k1Hi == EMPTY) {
+                p.lo = lo;
+                p.hi = hi;
+                p.slot = homeB + 4;
+                return 0;
+            }
+            for (int step = 1; step < WINDOW_BUCKETS; step++) {
+                int nb = (((bucket + step) & bucketMask) << 3) + 6;
+                long w0Hi = (long) LONG_ELEM.getAcquire(slots, nb + 1);
+                if (w0Hi == EMPTY) {
+                    p.lo = lo;
+                    p.hi = hi;
+                    p.slot = nb;
+                    return 0;
+                }
+                if (((slots[nb] ^ lo) | ((w0Hi ^ hi) << 4)) == 0L) {
+                    return emit(slots, nb, w0Hi, ids, at);
+                }
+                long w1Hi = (long) LONG_ELEM.getAcquire(slots, nb + 5);
+                if (w1Hi == EMPTY) {
+                    p.lo = lo;
+                    p.hi = hi;
+                    p.slot = nb + 4;
+                    return 0;
+                }
+                if (((slots[nb + 4] ^ lo) | ((w1Hi ^ hi) << 4)) == 0L) {
+                    return emit(slots, nb + 4, w1Hi, ids, at);
+                }
+            }
+        } else {
+            if (k0Hi == EMPTY) {
+                p.lo = lo;
+                p.hi = hi;
+                p.slot = homeB;
+                return 0;
+            }
+            for (int step = 1; step < WINDOW_SLOTS; step++) {
+                int nb = (((bucket + step) & bucketMask) << 2) + 2;
+                long w0Hi = (long) LONG_ELEM.getAcquire(slots, nb + 1);
+                if (w0Hi == EMPTY) {
+                    p.lo = lo;
+                    p.hi = hi;
+                    p.slot = nb;
+                    return 0;
+                }
+                if (((slots[nb] ^ lo) | ((w0Hi ^ hi) << 4)) == 0L) {
+                    return emit(slots, nb, w0Hi, ids, at);
+                }
+            }
+        }
+        p.lo = lo;
+        p.hi = hi;
+        p.slot = -1;
+        return 0;
+    }
+
+    private static int emit(long[] slots, int w, long counted, int[] ids, int at) {
+        LongVector.fromArray(L128, slots, w + 2).reinterpretAsInts().intoArray(ids, at);
+        return (int) (counted >>> 60);
+    }
+
+    /** Records a single-byte piece using the key and slot left in {@code p}. */
+    void insertSingle(int id, Probe p) {
+        insertEntry(id & 0xFFFFFFFFL, 0L, 1, p);
     }
 
     /**
      * Records the word of the probe's last lookup as the {@code count} ids at {@code ids[first]}.
      */
     void insert(int[] ids, int first, int count, Probe p) {
+        long w2 = (ids[first] & 0xFFFFFFFFL) | (count > 1 ? (long) ids[first + 1] << 32 : 0L);
+        long w3 =
+                count > 2
+                        ? (ids[first + 2] & 0xFFFFFFFFL)
+                                | (count > 3 ? (long) ids[first + 3] << 32 : 0L)
+                        : 0L;
+        insertEntry(w2, w3, count, p);
+    }
+
+    private void insertEntry(long w2, long w3, int count, Probe p) {
         Table t = p.table;
         int slot = p.slot;
         if (slot < 0) {
-            // under the cap, a sixty-fourth of the slots' worth of words without room is too many;
-            // at the cap, a table's worth: then the text has moved on from what the table holds
-            int slots = t.mask + 1;
-            if (++t.homeless > (slots < maxSlots ? slots >>> 6 : slots)) {
+            int slotsCount = CACHE_WAYS == 2 ? (t.bucketMask + 1) << 1 : (t.bucketMask + 1);
+            if (++t.homeless > (slotsCount < maxSlots ? slotsCount >>> 6 : slotsCount)) {
                 replace(t);
             }
             return;
         }
-        if (!TAG.compareAndSet(t.tags, slot, EMPTY, BUSY)) {
+        long[] s = t.slots;
+        if (!LONG_ELEM.compareAndSet(s, slot + 1, EMPTY, BUSY)) {
             return; // another thread took the slot first
         }
-        long[] s = t.slots;
-        int at = 4 * slot + 2;
-        s[at] = p.lo;
-        s[at + 1] = p.hi | ((long) count << 60);
-        s[at + 2] = (ids[first] & 0xFFFFFFFFL) | (count > 1 ? (long) ids[first + 1] << 32 : 0);
-        s[at + 3] =
-                count > 2
-                        ? (ids[first + 2] & 0xFFFFFFFFL)
-                                | (count > 3 ? (long) ids[first + 3] << 32 : 0)
-                        : 0;
-        TAG.setRelease(t.tags, slot, p.tag);
+        s[slot] = p.lo;
+        s[slot + 2] = w2;
+        s[slot + 3] = w3;
+        LONG_ELEM.setRelease(s, slot + 1, p.hi | ((long) count << 60));
     }
 
     /**
@@ -226,8 +565,8 @@ final class WordCache {
      * empty one. One thread replaces at a time; the others go on with the table they have.
      */
     private void replace(Table full) {
-        int slots = full.mask + 1;
-        boolean grow = slots < maxSlots;
+        int slotsCount = CACHE_WAYS == 2 ? (full.bucketMask + 1) << 1 : (full.bucketMask + 1);
+        boolean grow = slotsCount < maxSlots;
         if (!replacing.compareAndSet(false, true)) {
             return;
         }
@@ -236,49 +575,71 @@ final class WordCache {
                 return;
             }
             if (!grow) {
-                table = new Table(slots);
+                table = new Table(slotsCount);
                 return;
             }
-            Table next = new Table(slots << 1);
-            for (int from = 0; from < slots + WINDOW; from++) {
-                byte tag = (byte) TAG.getAcquire(full.tags, from);
-                if ((tag & 1) == 0) {
-                    continue; // empty or busy
+            Table next = new Table(slotsCount << 1);
+            long[] oldSlots = full.slots;
+            if (CACHE_WAYS == 2) {
+                int oldBuckets = full.bucketMask + 1;
+                for (int bucket = 0; bucket < oldBuckets; bucket++) {
+                    int b = (bucket << 3) + 6;
+                    copyIfPresent(oldSlots, b, next);
+                    copyIfPresent(oldSlots, b + 4, next);
                 }
-                int at = 4 * from + 2;
-                long lo = full.slots[at];
-                long hi = full.slots[at + 1] & ~COUNT_MASK;
-                int home = (int) hash(lo, hi) & next.mask;
-                long empty = zeroBytes((long) LONGS.get(next.tags, home));
-                if (empty == 0) {
-                    continue;
+            } else {
+                int oldEntries = full.bucketMask + 1;
+                for (int entry = 0; entry < oldEntries; entry++) {
+                    copyIfPresent(oldSlots, (entry << 2) + 2, next);
                 }
-                int to = home + (Long.numberOfTrailingZeros(empty) >>> 3);
-                System.arraycopy(full.slots, at, next.slots, 4 * to + 2, 4);
-                next.tags[to] = tag;
             }
-            table = next; // a volatile write: the copy is out before the table is
+            table = next; // volatile write: the copy is out before the table is
         } finally {
             replacing.set(false);
         }
     }
 
-    private static long hashShort(long lo) {
-        long hash = lo * 0x9E3779B97F4A7C15L;
-        return hash ^ (hash >>> 29);
+    private static void copyIfPresent(long[] oldSlots, int s, Table next) {
+        long counted = (long) LONG_ELEM.getAcquire(oldSlots, s + 1);
+        if ((counted >>> 56) == 0L) {
+            return; // EMPTY or BUSY
+        }
+        long lo = oldSlots[s];
+        long hi = counted & KEY_HI_MASK;
+        int toBucket = bucketIndex(lo, hi, next.bucketShift);
+        long[] ns = next.slots;
+        if (CACHE_WAYS == 2) {
+            for (int step = 0; step < WINDOW_BUCKETS; step++) {
+                int nb = (((toBucket + step) & next.bucketMask) << 3) + 6;
+                if (ns[nb + 1] == EMPTY) {
+                    copySlot(oldSlots, s, ns, nb, counted);
+                    return;
+                }
+                if (ns[nb + 5] == EMPTY) {
+                    copySlot(oldSlots, s, ns, nb + 4, counted);
+                    return;
+                }
+            }
+        } else {
+            for (int step = 0; step < WINDOW_SLOTS; step++) {
+                int nb = (((toBucket + step) & next.bucketMask) << 2) + 2;
+                if (ns[nb + 1] == EMPTY) {
+                    copySlot(oldSlots, s, ns, nb, counted);
+                    return;
+                }
+            }
+        }
     }
 
-    /** For a short word hi is zero and this is one multiply, which the JIT sees. */
-    private static long hash(long lo, long hi) {
-        long hash = (lo * 0x9E3779B97F4A7C15L) ^ (hi * 0xC2B2AE3D27D4EB4FL);
-        return hash ^ (hash >>> 29);
+    private static void copySlot(long[] src, int from, long[] dst, int to, long counted) {
+        dst[to] = src[from];
+        dst[to + 1] = counted;
+        dst[to + 2] = src[from + 2];
+        dst[to + 3] = src[from + 3];
     }
 
-    /**
-     * The bytes of a long that are zero, as their high bits. Only the lowest set bit is exact: a
-     * byte above a true zero may be flagged too, which costs a key compare, never a wrong answer.
-     */
-    private static long zeroBytes(long x) {
-        return (x - LOW_BYTES) & ~x & HIGH_BITS;
+    private static int bucketIndex(long lo, long hi, int bucketShift) {
+        long h = (lo + Long.rotateRight(hi, 29)) * 0x9E3779B97F4A7C15L;
+        return (int) (h >>> bucketShift);
     }
 }
