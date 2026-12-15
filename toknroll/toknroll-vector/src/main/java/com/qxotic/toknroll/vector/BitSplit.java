@@ -132,7 +132,8 @@ final class BitSplit {
             long blanks = 0;
             long apo = 0;
             long slash = 0;
-            // a constant trip count, 64 / LANES: the JIT unrolls it, and no vector outlives its step
+            // a constant trip count, 64 / LANES: the JIT unrolls it, and no vector outlives its
+            // step
             for (int i = 0; i < 64; i += LANES) {
                 int at = base + i;
                 ByteVector v =
@@ -949,8 +950,7 @@ final class BitSplit {
                 afterNl &= ~laterInRun(curNl, curWs);
             }
 
-            long lStart =
-                    letter & lead & ~bkLetter & ~(bkWs & ~bkNl) & ~((osf << 1) | prevOsfBit);
+            long lStart = letter & lead & ~bkLetter & ~(bkWs & ~bkNl) & ~((osf << 1) | prevOsfBit);
 
             // The contraction suffix `(?i:'s|...)?`, resolved first because its letters belong
             // to the piece before it.
@@ -1193,100 +1193,106 @@ final class BitSplit {
             return 0;
         }
         Run run = run(text, start, end, registers);
-        Block[] chunk = registers.chunk;
-        Block pv = registers.pv;
-        pv.clear();
-        Block empty = registers.empty;
-        long[] starts = run.starts;
-        int nblk = (end - start + 63) >>> 6;
-        int seed = classifyChunk(text, start, 1, end, 0, chunk, 0);
-        int n = 0;
-        int popped = 0; // blocks whose starts are out
-        for (int cStart = 0; cStart < nblk; ) {
-            int cLen = Math.min(CHUNK, nblk - cStart);
-            int nextToClassify = Math.min(cLen, nblk - 1 - cStart);
-            if (nextToClassify > 0) {
-                seed =
-                        classifyChunk(
-                                text,
-                                start + ((cStart + 1) << 6),
-                                nextToClassify,
-                                end,
-                                seed,
-                                chunk,
-                                1);
-            }
-            for (int j = 0; j < cLen; j++) {
-                int bi = cStart + j;
-                Block cur = chunk[j];
-                boolean last = bi == nblk - 1;
-                Block nx = last ? empty : chunk[j + 1];
-                int base = start + (bi << 6);
-                int len = Math.min(64, end - base);
-                long valid = len == 64 ? -1L : (1L << len) - 1;
-                long lead = cur.lead;
-                long eof = last ? 1L << (len - 1) : 0;
-                long fwLead = (lead >>> 1) | (nx.lead << 63);
-                long lb = (fwLead & valid) | eof;
-                boolean prevWs = pv.ws < 0;
-                long st = run.rule(pv, cur, nx, base, len, valid, lead, lb, eof, prevWs) & lead;
-                starts[bi & (RING - 1)] = st;
-                if (bi > 0) {
-                    starts[(bi - 1) & (RING - 1)] |= run.stealPatch;
+        try {
+            Block[] chunk = registers.chunk;
+            Block pv = registers.pv;
+            pv.clear();
+            Block empty = registers.empty;
+            long[] starts = run.starts;
+            int nblk = (end - start + 63) >>> 6;
+            int seed = classifyChunk(text, start, 1, end, 0, chunk, 0);
+            int n = 0;
+            int popped = 0; // blocks whose starts are out
+            for (int cStart = 0; cStart < nblk; ) {
+                int cLen = Math.min(CHUNK, nblk - cStart);
+                int nextToClassify = Math.min(cLen, nblk - 1 - cStart);
+                if (nextToClassify > 0) {
+                    seed =
+                            classifyChunk(
+                                    text,
+                                    start + ((cStart + 1) << 6),
+                                    nextToClassify,
+                                    end,
+                                    seed,
+                                    chunk,
+                                    1);
                 }
-                // A block's starts are final once the next block has run, except one a newline
-                // further on may still retract: nothing from it on is popped until it is decided.
-                if (run.retractable >= 0 && bi + 2 - popped > RING) {
-                    // the whitespace run outgrew the ring: decide it by looking ahead by hand, from
-                    // the first character that starts in the next block
-                    int next = base + len + Long.numberOfTrailingZeros(~nx.cont);
-                    if (newlineInRun(text, next, end)) {
-                        int p = run.retractable - start;
-                        starts[(p >>> 6) & (RING - 1)] &= ~(1L << (p & 63));
+                for (int j = 0; j < cLen; j++) {
+                    int bi = cStart + j;
+                    Block cur = chunk[j];
+                    boolean last = bi == nblk - 1;
+                    Block nx = last ? empty : chunk[j + 1];
+                    int base = start + (bi << 6);
+                    int len = Math.min(64, end - base);
+                    long valid = len == 64 ? -1L : (1L << len) - 1;
+                    long lead = cur.lead;
+                    long eof = last ? 1L << (len - 1) : 0;
+                    long fwLead = (lead >>> 1) | (nx.lead << 63);
+                    long lb = (fwLead & valid) | eof;
+                    boolean prevWs = pv.ws < 0;
+                    long st = run.rule(pv, cur, nx, base, len, valid, lead, lb, eof, prevWs) & lead;
+                    starts[bi & (RING - 1)] = st;
+                    if (bi > 0) {
+                        starts[(bi - 1) & (RING - 1)] |= run.stealPatch;
                     }
-                    run.retractable = -1;
-                    n = popStarts(starts, popped, bi, start, ends, n);
+                    // A block's starts are final once the next block has run, except one a newline
+                    // further on may still retract: nothing from it on is popped until it is
+                    // decided.
+                    if (run.retractable >= 0 && bi + 2 - popped > RING) {
+                        // the whitespace run outgrew the ring: decide it by looking ahead by hand,
+                        // from the first character that starts in the next block
+                        int next = base + len + Long.numberOfTrailingZeros(~nx.cont);
+                        if (newlineInRun(text, next, end)) {
+                            int p = run.retractable - start;
+                            starts[(p >>> 6) & (RING - 1)] &= ~(1L << (p & 63));
+                        }
+                        run.retractable = -1;
+                        n = popStarts(starts, popped, bi, start, ends, n);
+                        if (n == ends.length) {
+                            return n;
+                        }
+                        popped = bi;
+                    }
+                    pv = cur;
+                }
+                int lastBi = cStart + cLen - 1;
+                int limit = lastBi == nblk - 1 ? nblk : lastBi;
+                if (run.retractable >= 0) {
+                    limit = Math.min(limit, (run.retractable - start) >>> 6);
+                }
+                if (popped < limit) {
+                    n = popStarts(starts, popped, limit, start, ends, n);
                     if (n == ends.length) {
                         return n;
                     }
-                    popped = bi;
+                    popped = limit;
                 }
-                pv = cur;
-            }
-            int lastBi = cStart + cLen - 1;
-            int limit = lastBi == nblk - 1 ? nblk : lastBi;
-            if (run.retractable >= 0) {
-                limit = Math.min(limit, (run.retractable - start) >>> 6);
-            }
-            if (popped < limit) {
-                n = popStarts(starts, popped, limit, start, ends, n);
-                if (n == ends.length) {
-                    return n;
+                cStart += cLen;
+                if (cStart < nblk) {
+                    // Swap out the previous block (`chunk[cLen - 1]`) and bring the
+                    // already-classified `chunk[cLen]` into `chunk[0]`, keeping `{registers.pv} U
+                    // chunk[0..CHUNK]` disjoint.
+                    Block oldPv = registers.pv;
+                    registers.pv = pv;
+                    chunk[cLen - 1] = oldPv;
+                    Block nextCur = chunk[cLen];
+                    chunk[cLen] = chunk[0];
+                    chunk[0] = nextCur;
                 }
-                popped = limit;
             }
-            cStart += cLen;
-            if (cStart < nblk) {
-                // Swap out the previous block (`chunk[cLen - 1]`) and bring the already-classified
-                // `chunk[cLen]` into `chunk[0]`, keeping `{registers.pv} U chunk[0..CHUNK]` disjoint.
-                Block oldPv = registers.pv;
-                registers.pv = pv;
-                chunk[cLen - 1] = oldPv;
-                Block nextCur = chunk[cLen];
-                chunk[cLen] = chunk[0];
-                chunk[0] = nextCur;
+            if (n < ends.length) {
+                ends[n++] = end;
             }
+            return n;
+        } finally {
+            run.text = null;
         }
-        if (n < ends.length) {
-            ends[n++] = end;
-        }
-        return n;
     }
 
     private static int popStarts(
             long[] starts, int popped, int limit, int start, int[] ends, int n) {
         int cap = ends.length;
-        if (n < 0 || cap > ends.length) {
+        if (n < 0) {
             return n;
         }
         for (; popped < limit; popped++) {
