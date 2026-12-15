@@ -1,13 +1,15 @@
 package com.qxotic.toknroll.spi;
 
 /**
- * Optional capability for {@link com.qxotic.toknroll.IntSequence.Builder} implementations backed
- * by a growable {@code int[]} that fast encoders can write directly into without an intermediate
+ * Optional capability for {@link com.qxotic.toknroll.IntSequence.Builder} implementations backed by
+ * a growable {@code int[]} that fast encoders can write directly into without an intermediate
  * buffer copy.
  */
 public interface DirectIntBuffer {
 
-    /** Ensures room for at least {@code extra} elements past {@link #size()} and returns the array. */
+    /**
+     * Ensures room for at least {@code extra} elements past {@link #size()} and returns the array.
+     */
     int[] reserveDirect(int extra);
 
     /** Returns the backing array whose valid prefix has length {@link #size()}. */

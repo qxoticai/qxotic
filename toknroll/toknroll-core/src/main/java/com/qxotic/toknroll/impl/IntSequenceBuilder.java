@@ -88,7 +88,11 @@ final class IntSequenceBuilder implements IntSequence.Builder, DirectIntBuffer {
         if (extra < 0) {
             throw new IllegalArgumentException("negative extra");
         }
-        ensureCapacity(size + extra);
+        long needed = (long) size + extra;
+        if (needed > Integer.MAX_VALUE) {
+            throw new OutOfMemoryError("Required array size too large");
+        }
+        ensureCapacity((int) needed);
         return data;
     }
 
@@ -99,7 +103,7 @@ final class IntSequenceBuilder implements IntSequence.Builder, DirectIntBuffer {
 
     @Override
     public void setSizeDirect(int newSize) {
-        if (newSize < 0 || newSize > data.length) {
+        if (newSize < 0 || newSize > data.length || (shared && newSize < size)) {
             throw new IllegalArgumentException("size " + newSize + " of " + data.length);
         }
         this.size = newSize;

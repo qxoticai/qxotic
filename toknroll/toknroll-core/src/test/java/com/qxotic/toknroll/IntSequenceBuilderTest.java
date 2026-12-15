@@ -3,6 +3,7 @@ package com.qxotic.toknroll;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.qxotic.toknroll.impl.ImplAccessor;
+import com.qxotic.toknroll.spi.DirectIntBuffer;
 import java.lang.reflect.Field;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -57,6 +58,16 @@ public class IntSequenceBuilderTest {
         builder.add(7).add(8);
         assertEquals(IntSequence.of(4, 5, 6, 7, 8, 9), built);
         assertEquals(IntSequence.of(7, 8), builder.build());
+    }
+
+    @Test
+    public void setSizeDirectRejectsShrinkingAfterBuildSharesArray() {
+        builder.add(4).add(5).add(6).add(7).add(8).add(9); // shares 8-slot backing array
+        IntSequence built = builder.build();
+        DirectIntBuffer direct = (DirectIntBuffer) builder;
+        assertThrows(IllegalArgumentException.class, () -> direct.setSizeDirect(5));
+        assertThrows(OutOfMemoryError.class, () -> direct.reserveDirect(Integer.MAX_VALUE));
+        assertEquals(IntSequence.of(4, 5, 6, 7, 8, 9), built);
     }
 
     @Test
