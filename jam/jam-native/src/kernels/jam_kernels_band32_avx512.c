@@ -38,8 +38,8 @@
  *   D, DMIN  [16] f32 each
  * A group short of 16 rows is padded with zero rows and stored under a mask.
  *
- * Phase 1 leaves in the job: xq = u8 [n][k], dx = f32 [n][k / 256] or [n][k / 32], and for the
- * K-quants xsum = i16 [n][k / 32], the per-32 sums of the s8 codes. */
+ * Phase 1 packs each nc-column panel contiguously across k: xq [k/4][nc] u32, dx [k/256][nc] or
+ * [k/32][nc] f32, and for K-quants xsum [k/256][4][nc] i32 (pairs of per-32 i16 code sums). */
 #include "jam_internal.h"
 #include "jam_kquant.h"
 #include "jam_mxfp4.h"
@@ -64,23 +64,37 @@ typedef enum {
     KIND_F32    /* Q8_0, Q4_0, Q5_0, MXFP4, Q1_0 and the low-bit codes: 8 blocks of 32, float scales */
 } band_kind;
 
-#define NCMAX 6   /* columns per tile: 12 dot and 12 scale accumulators in registers, the float sums beside them */
+#define NCMAX JAM_BAND32_NC /* columns per tile: 12 dot and 12 scale accumulators in registers, the float sums beside them */
 _Static_assert(NCMAX == 6, "the band's tile switch names 4, 5 and 6 columns");
 #define INLINE static inline __attribute__((always_inline))
 #define ALIGN64 __attribute__((aligned(64)))
 
+/* Same column-panel partition shared by Phase 1 (quant) and Phase 2 (band). */
+INLINE void panel_bounds(int n, int p, int* c0_out, int* nc_out) {
+    const int npanels = jam_band32_npanels(n);
+    if (npanels <= 1) { *c0_out = 0; *nc_out = n; return; }
+    const int head = npanels - 2;
+    const int rem = n - head * NCMAX;
+    const int nc_prev = (rem + 1) / 2;
+    if (p < head) { *c0_out = p * NCMAX; *nc_out = NCMAX; }
+    else if (p == head) { *c0_out = head * NCMAX; *nc_out = nc_prev; }
+    else { *c0_out = head * NCMAX + nc_prev; *nc_out = rem - nc_prev; }
+}
+
 /* ================= phase 1: activations -> biased s8 codes ================= */
 
-/* One 32-block at scale 1 / inv; returns the sum of its s8 codes, taken off the stored biased bytes
- * (sad against zero): nothing to overflow, even where an inf input made the int32 codes INT_MIN. */
-INLINE int quant32(const float* x, float inv, uint8_t* xq) {
+/* One 32-block at scale 1 / inv; stores into nc-column panel at dword stride nc and returns the sum of its s8 codes. */
+INLINE int quant32_panel(const float* x, float inv, uint8_t* xp_block, int c, int nc) {
     const __m512 v = _mm512_set1_ps(inv);
     __m512i q0 = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(x), v));
     __m512i q1 = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(x + 16), v));
     __m256i q = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm512_cvtsepi32_epi8(q0)),
                                         _mm512_cvtsepi32_epi8(q1), 1);
     const __m256i u = _mm256_xor_si256(q, _mm256_set1_epi8((char) 0x80));
-    _mm256_storeu_si256((__m256i*) xq, u);
+    ALIGN64 uint32_t raw[8];
+    _mm256_store_si256((__m256i*) raw, u);
+    #pragma GCC unroll 8
+    for (int d = 0; d < 8; d++) memcpy(xp_block + ((size_t) d * nc + c) * 4, &raw[d], 4);
     const __m256i s4 = _mm256_sad_epu8(u, _mm256_setzero_si256());   /* 4 x 64-bit partial sums */
     __m128i s = _mm_add_epi64(_mm256_castsi256_si128(s4), _mm256_extracti128_si256(s4, 1));
     s = _mm_add_epi64(s, _mm_unpackhi_epi64(s, s));
@@ -98,38 +112,53 @@ INLINE float absmax(const float* x, int n) {                  /* n a multiple of
 /* what maps [-amax, amax] onto the s8 codes; an all-zero stretch quantizes to zeros */
 INLINE float to_codes(float amax) { return amax > 0.0f ? 127.0f / amax : 0.0f; }
 
-/* K-quants: one scale per 256 elements, plus the per-32 code sums for the min term. */
-void jam_band32_quant256_avx512(void* job, int s0, int s1, int tid) {
+/* K-quants: one scale per 256 elements, plus the per-32 code sums, packed per nc-column panel. */
+void jam_band32_quant256_avx512(void* job, int p0, int p1, int tid) {
     (void) tid;
     const jam_band_job* J = (const jam_band_job*) job;
-    const int k = J->dim1, sblocks = k / JAM_QKK;
-    for (int s = s0; s < s1; s++) {
-        const float* x = J->rhs + (size_t) s * J->rhs_stride;
-        uint8_t* xq = (uint8_t*) J->xq + (size_t) s * k;
-        float* xd = J->dx + (size_t) s * sblocks;
-        int16_t* xs = (int16_t*) J->xsum + (size_t) s * sblocks * 8;
-        for (int sb = 0; sb < sblocks; sb++, x += JAM_QKK, xq += JAM_QKK, xs += 8) {
-            const float amax = absmax(x, JAM_QKK), inv = to_codes(amax);
-            xd[sb] = amax / 127.0f;
-            for (int b = 0; b < 8; b++)
-                xs[b] = (int16_t) quant32(x + b * JAM_QK, inv, xq + b * JAM_QK);
+    const int k = J->dim1, n = J->seq, sblocks = k / JAM_QKK, nb = sblocks * 8;
+    for (int p = p0; p < p1; p++) {
+        int c0, nc;
+        panel_bounds(n, p, &c0, &nc);
+        uint8_t* xp = (uint8_t*) J->xq + (size_t) c0 * k;
+        float* xdp = J->dx + (size_t) c0 * sblocks;
+        int32_t* xsp = (int32_t*) ((int16_t*) J->xsum + (size_t) c0 * nb);
+        for (int c = 0; c < nc; c++) {
+            const float* x = J->rhs + (size_t) (c0 + c) * J->rhs_stride;
+            for (int sb = 0; sb < sblocks; sb++, x += JAM_QKK) {
+                const float amax = absmax(x, JAM_QKK), inv = to_codes(amax);
+                xdp[sb * nc + c] = amax / 127.0f;
+                int16_t xs[8];
+                for (int b = 0; b < 8; b++) {
+                    uint8_t* bp = xp + (size_t) (sb * 8 + b) * (size_t) (32 * nc);
+                    xs[b] = (int16_t) quant32_panel(x + b * JAM_QK, inv, bp, c, nc);
+                }
+                int32_t* sp = xsp + (size_t) sb * 4 * nc;
+                #pragma GCC unroll 4
+                for (int pr = 0; pr < 4; pr++) memcpy(&sp[pr * nc + c], &xs[2 * pr], 4);
+            }
         }
     }
 }
 
-/* 32-block quants: one scale per 32 elements. */
-void jam_band32_quant32_avx512(void* job, int s0, int s1, int tid) {
+/* 32-block quants: one scale per 32 elements, packed per nc-column panel. */
+void jam_band32_quant32_avx512(void* job, int p0, int p1, int tid) {
     (void) tid;
     const jam_band_job* J = (const jam_band_job*) job;
-    const int k = J->dim1, nb = k / JAM_QK;
-    for (int s = s0; s < s1; s++) {
-        const float* x = J->rhs + (size_t) s * J->rhs_stride;
-        uint8_t* xq = (uint8_t*) J->xq + (size_t) s * k;
-        float* xd = J->dx + (size_t) s * nb;
-        for (int b = 0; b < nb; b++, x += JAM_QK, xq += JAM_QK) {
-            const float amax = absmax(x, JAM_QK);
-            xd[b] = amax / 127.0f;
-            quant32(x, to_codes(amax), xq);
+    const int k = J->dim1, n = J->seq, nb = k / JAM_QK;
+    for (int p = p0; p < p1; p++) {
+        int c0, nc;
+        panel_bounds(n, p, &c0, &nc);
+        uint8_t* xp = (uint8_t*) J->xq + (size_t) c0 * k;
+        float* xdp = J->dx + (size_t) c0 * nb;
+        for (int c = 0; c < nc; c++) {
+            const float* x = J->rhs + (size_t) (c0 + c) * J->rhs_stride;
+            for (int b = 0; b < nb; b++, x += JAM_QK) {
+                const float amax = absmax(x, JAM_QK);
+                xdp[b * nc + c] = amax / 127.0f;
+                uint8_t* bp = xp + (size_t) b * (size_t) (32 * nc);
+                quant32_panel(x, to_codes(amax), bp, c, nc);
+            }
         }
     }
 }
@@ -438,16 +467,15 @@ INLINE void repack16(const uint8_t* w, int64_t w_stride, int nrows, int nb, uint
 
 INLINE void tile(const int ng, const int nc, const band_kind kind,
                  const uint8_t* b0, const uint8_t* b1, int nb,
-                 const uint8_t* xq, int64_t k, const float* xd, const int16_t* xs,
+                 const uint8_t* xp_panel, const float* xd_panel, const int32_t* xs_panel,
                  float* out, int64_t ldc, __mmask16 rows0, __mmask16 rows1) {
     const int nsub = kind == KIND_K16 ? 16 : 8, ni = 64 / nsub;
-    const int64_t xd_stride = kind == KIND_F32 ? nb : nb / 8;
     __m512 f[2][NCMAX];
     for (int g = 0; g < 2; g++) for (int c = 0; c < NCMAX; c++) f[g][c] = _mm512_setzero_ps();
 
     for (int sb = 0; sb * 8 < nb; sb++, b0 += JAM_BAND32_BLOB, b1 += JAM_BAND32_BLOB) {
         const int subs = kind == KIND_F32 && nb - sb * 8 < 8 ? nb - sb * 8 : nsub;
-        const uint8_t* x = xq + sb * JAM_QKK;
+        const uint8_t* x = xp_panel + (size_t) sb * JAM_QKK * nc;
         __m512i s1[2][NCMAX];
         for (int g = 0; g < 2; g++) {              /* K-quants: s1 starts at -K */
             const __m512i start = kind != KIND_F32 && g < ng
@@ -462,12 +490,14 @@ INLINE void tile(const int ng, const int nc, const band_kind kind,
                     ? _mm512_load_si512((const void*) ((g ? b1 : b0) + S2_OFF + sub * 64)) : _mm512_setzero_si512();
                 for (int c = 0; c < NCMAX; c++) acc[g][c] = start;
             }
+            #pragma GCC unroll 8
             for (int i = sub * ni; i < (sub + 1) * ni; i++) {
-                __m512i w0 = _mm512_load_si512((const void*) (b0 + W_OFF + i * 64));
-                __m512i w1 = ng > 1 ? _mm512_load_si512((const void*) (b1 + W_OFF + i * 64)) : w0;
+                const __m512i w0 = _mm512_load_si512((const void*) (b0 + W_OFF + i * 64));
+                const __m512i w1 = ng > 1 ? _mm512_load_si512((const void*) (b1 + W_OFF + i * 64)) : w0;
+                const uint8_t* xi = x + i * 4 * nc;
                 #pragma GCC unroll 6
                 for (int c = 0; c < nc; c++) {
-                    __m512i a = _mm512_set1_epi32(jam_load32(x + c * k + i * 4));
+                    const __m512i a = _mm512_set1_epi32(jam_load32(xi + c * 4));
                     acc[0][c] = _mm512_dpbusd_epi32(acc[0][c], a, w0);
                     if (ng > 1) acc[1][c] = _mm512_dpbusd_epi32(acc[1][c], a, w1);
                 }
@@ -476,9 +506,10 @@ INLINE void tile(const int ng, const int nc, const band_kind kind,
                 const uint8_t* b = g ? b1 : b0;
                 if (kind == KIND_F32) {            /* f += xd d acc */
                     const __m512 d = _mm512_load_ps(b + S_OFF + sub * 64);
+                    const float* xdp = xd_panel + (size_t) (sb * 8 + sub) * nc;
                     #pragma GCC unroll 6
                     for (int c = 0; c < nc; c++) {
-                        const __m512 xdv = _mm512_set1_ps(xd[c * xd_stride + sb * 8 + sub]);
+                        const __m512 xdv = _mm512_set1_ps(xdp[c]);
                         f[g][c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc[g][c]), _mm512_mul_ps(d, xdv), f[g][c]);
                     }
                 } else {                           /* s1 += sc acc, exact */
@@ -491,6 +522,8 @@ INLINE void tile(const int ng, const int nc, const band_kind kind,
         }
         if (kind == KIND_F32) continue;
 
+        const float* xdp = xd_panel + (size_t) sb * nc;
+        const int32_t* xsp = xs_panel + (size_t) sb * 4 * nc;
         for (int g = 0; g < ng; g++) {             /* once per 256: f += xd (d s1 - dmin s2) */
             const uint8_t* b = g ? b1 : b0;
             const __m512 d = _mm512_load_ps(b + D_OFF);
@@ -498,15 +531,14 @@ INLINE void tile(const int ng, const int nc, const band_kind kind,
             for (int c = 0; c < nc; c++) {
                 __m512 v = _mm512_mul_ps(d, _mm512_cvtepi32_ps(s1[g][c]));
                 if (kind == KIND_K32) {            /* s2 = sum_sub mn qsum: 4 pairs of s16 x s16 */
-                    const int16_t* qsum = xs + c * nb + sb * 8;
                     __m512i s2 = _mm512_setzero_si512();
                     for (int p = 0; p < 4; p++) {
                         const __m512i mn = _mm512_load_si512((const void*) (b + MN_OFF + p * 64));
-                        s2 = _mm512_dpwssd_epi32(s2, mn, _mm512_set1_epi32(jam_load32(qsum + p * 2)));
+                        s2 = _mm512_dpwssd_epi32(s2, mn, _mm512_set1_epi32(xsp[p * nc + c]));
                     }
                     v = _mm512_fnmadd_ps(_mm512_load_ps(b + DMIN_OFF), _mm512_cvtepi32_ps(s2), v);
                 }
-                f[g][c] = _mm512_fmadd_ps(v, _mm512_set1_ps(xd[c * xd_stride + sb]), f[g][c]);
+                f[g][c] = _mm512_fmadd_ps(v, _mm512_set1_ps(xdp[c]), f[g][c]);
             }
         }
     }
@@ -519,7 +551,8 @@ INLINE void tile(const int ng, const int nc, const band_kind kind,
 
 /* Reads one byte per cache line of nrows contiguous rows, in address order. A short prompt is
  * memory-bound and the repack walks its rows in lockstep: 16 interleaved streams, which hardware
- * prefetchers follow badly. Touched first, the group arrives as one stream (n = 16: +4% to +10%).
+ * prefetchers follow badly. Touched first, the group arrives as one stream (n = 16: +4% to +10%);
+ * skipped for n >= 64 where tile compute already hides the repack streams.
  * ponytail: a touch pass, not a row-major repack; that would save the second read. */
 INLINE void touch_rows(const uint8_t* w, int64_t w_stride, int nrows, int row_bytes) {
     unsigned seen = 0;
@@ -549,17 +582,18 @@ INLINE void band(jam_band_job* J, int tid, const band_kind kind, band_repack rep
         for (int g = 0; g < ng; g++) {
             const uint8_t* w = J->w + (int64_t) (row + g * 16) * J->w_stride;
             const int nrows = rows - g * 16 < 16 ? rows - g * 16 : 16;
-            touch_rows(w, J->w_stride, nrows, row_bytes);
+            if (n < 64) touch_rows(w, J->w_stride, nrows, row_bytes);
             repack16(w, J->w_stride, nrows, nb, g ? b1 : b0, kind, repack, bytes256);
         }
         /* ng and nc as constants keep the tile's accumulators in registers. The last 7 to 11 columns
          * go as two tiles of 4 to 6, so only a call of 3 columns or fewer runs the variable form. */
-        #define TILE(NG, NC) tile(NG, NC, kind, b0, b1, nb, xq + (size_t) c * k, k, \
-                                  J->dx + (size_t) c * xd_stride, xs + (size_t) c * nb, \
+        #define TILE(NG, NC) tile(NG, NC, kind, b0, b1, nb, xq + (size_t) c * k, \
+                                  J->dx + (size_t) c * xd_stride, \
+                                  (const int32_t*) (xs + (size_t) c * nb), \
                                   J->out + c * ldc + row, ldc, rows0, rows1)
-        for (int c = 0, nc; c < n; c += nc) {
-            const int left = n - c;
-            nc = left >= 2 * NCMAX ? NCMAX : left > NCMAX ? (left + 1) / 2 : left;
+        for (int p = 0, np = jam_band32_npanels(n); p < np; p++) {
+            int c, nc;
+            panel_bounds(n, p, &c, &nc);
             switch (nc) {
                 case 6:  if (ng == 2) TILE(2, 6); else TILE(1, 6); break;
                 case 5:  if (ng == 2) TILE(2, 5); else TILE(1, 5); break;

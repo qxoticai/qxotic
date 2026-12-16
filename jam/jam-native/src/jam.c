@@ -746,7 +746,7 @@ static int try_band32(jam_context* ctx, const void* w, int64_t w_stride, const v
     jam_band_job job = { (const uint8_t*) w, w_stride, (const float*) a, lda,
                          ctx->kq_xq, ctx->kq_dx, ctx->kq_xsum,
                          (float*) c, ldc, m, k, n, kblocks, ctx->kq_repack, 0 };
-    jam_run(ctx, n, quant, &job);
+    jam_run(ctx, jam_band32_npanels(n), quant, &job);
     jam_run(ctx, (m + JAM_VNNI_BAND - 1) / JAM_VNNI_BAND, band, &job);
     return 1;
 }

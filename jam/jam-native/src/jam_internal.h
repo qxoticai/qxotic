@@ -232,18 +232,21 @@ typedef struct {
                                            *   [n][k/16] raw sums of the unquantized activations;
                                            *  AVX-VNNI (jam_q8_0_requant_256): s8 codes, dx per 32, xsum float
                                            *   [n][k/16] scaled code sums dx * sum(xq), read by Q4_0 only;
-                                           *  AVX-512 band32: u8 codes biased +128, dx per 32 (per 256 for the
-                                           *   K-quants), xsum int16 [n][k/32] code sums (K-quants only) */
+                                           *  AVX-512 band32 (NC=6 panels): u8 codes biased +128 as
+                                           *   xq [k/4][nc] u32, dx [k/256 or k/32][nc] f32, and
+                                           *   xsum [k/256][4][nc] i32 pairs of per-32 i16 sums (K-quants) */
     float* out; int out_stride;           /* token-major C[seq][dim0], ldc = out_stride */
     int dim0, dim1, seq, kblocks;         /* m, k, n, k / 32 */
     jam_repack* repack;                   /* [ctx->threads] */
     _Atomic int next_tile;                /* the AVX-512 band claims its tiles here, not from its range */
 } jam_band_job;
 #ifdef JAM_HAVE_AVX512
-/* The 32x4 VNNI band (jam_kernels_band32_avx512.c). Phase 1 per family: the K-quants quantize the
- * activations per 256 elements, the 32-block quants per 32. */
-void jam_band32_quant256_avx512(void* job, int s0, int s1, int tid);
-void jam_band32_quant32_avx512(void* job, int s0, int s1, int tid);
+#define JAM_BAND32_NC 6
+static inline int jam_band32_npanels(int n) { return (n + JAM_BAND32_NC - 1) / JAM_BAND32_NC; }
+/* The 32x6 VNNI band (jam_kernels_band32_avx512.c). Phase 1 per family: the K-quants quantize the
+ * activations per 256 elements into nc-column panels, the 32-block quants per 32. */
+void jam_band32_quant256_avx512(void* job, int p0, int p1, int tid);
+void jam_band32_quant32_avx512(void* job, int p0, int p1, int tid);
 void jam_q4k_band32_avx512(void* job, int t0, int t1, int tid);
 void jam_q5k_band32_avx512(void* job, int t0, int t1, int tid);
 void jam_q6k_band32_avx512(void* job, int t0, int t1, int tid);
