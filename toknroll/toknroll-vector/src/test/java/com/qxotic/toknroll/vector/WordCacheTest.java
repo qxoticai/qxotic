@@ -21,8 +21,12 @@ class WordCacheTest {
      * follow.
      */
     private static int lookup(byte[] text, int length, int[] ids, int at, WordCache.Probe probe) {
-        long ran = WordCache.run(text, new int[] {length}, 0, 1, 0, ids, at, null, probe);
-        return (int) ran - at;
+        long ran = WordCache.runFast(text, new int[] {length}, 0, 1, 0, ids, at, probe.table());
+        int next = (int) (ran >>> 32);
+        if (next > 0) {
+            return (int) ran - at;
+        }
+        return WordCache.probeSlow(text, 0, length, probe.table(), ids, at, probe);
     }
 
     /** A word's ids are a function of the word, so any hit can be checked. */

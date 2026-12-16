@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  * batch of pieces at a time, each piece from the {@link WordCache} or merged.
  *
  * <p>A cache hit and a single byte write their ids straight into the output array, in a loop of
- * their own ({@link WordCache#run}); only a miss leaves it. A miss is a token as it is when the
+ * their own ({@link WordCache#runFast}); only a miss leaves it. A miss is a token as it is when the
  * merge loop would give it back whole ({@link ExactLookup}), else merged: by hand up to three
  * bytes, by a scan over flat arrays up to {@link #LARGE} bytes, by a heap beyond. A merge starts
  * from the word's bytes, or from whole characters where the {@link Seeds} proved the ids the same.
@@ -43,15 +43,11 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
 
     /**
      * The slots of a word cache: a power of two, as many as fit the megabytes asked for at 32 bytes
-     * a slot; the tag row takes a thirty-second more. 32 is a million words, which a corpus of 100
-     * MB still fills: half of that encodes enwik8 a third slower.
+     * a slot. 32 is a million words, which a corpus of 100 MB still fills: half of that encodes
+     * enwik8 a third slower.
      */
     static final int CACHE_SLOTS =
             cacheSlots(Integer.getInteger("toknroll.wordCache", DEFAULT_CACHE_MB));
-    static final int INIT_CACHE_SLOTS =
-            Math.min(
-                    CACHE_SLOTS,
-                    cacheSlots(Integer.getInteger("toknroll.wordCacheInit", DEFAULT_CACHE_MB)));
 
     private static final int NO_TOKEN = -1;
     private static final int NO_INDEX = -1;
@@ -61,8 +57,7 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
     private final int[] singleByte;
     private final Seeds seeds; // null when the model lets no character start whole
     private final ExactLookup exact;
-    private final WordCache cache =
-            CACHE_SLOTS > 0 ? new WordCache(INIT_CACHE_SLOTS, CACHE_SLOTS) : null;
+    private final WordCache cache = CACHE_SLOTS > 0 ? new WordCache(CACHE_SLOTS) : null;
 
     /**
      * Scratches kept between calls, at least two slots per processor: a power of two, sized when
@@ -76,8 +71,6 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
 
     /** References per 64-byte cache line, compressed. */
     private static final int SPREAD = 16;
-
-    private final ThreadLocal<Scratch> localScratch = new ThreadLocal<>();
 
     FastEncoder(TiktokenTables model, BitSplit split) {
         this.split = split;
@@ -149,15 +142,6 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
 
     @Override
     public void encodeUtf8(byte[] utf8, int start, int end, IntSequence.Builder out) {
-        if (!Thread.currentThread().isVirtual()) {
-            Scratch s = takeLocal();
-            try {
-                encode(utf8, start, end, out, s);
-            } finally {
-                releaseLocal(s);
-            }
-            return;
-        }
         int slot = slot();
         Scratch s = take(slot);
         try {
@@ -170,13 +154,7 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
     @Override
     public void encodeWords(
             byte[] utf8, int start, int[] ends, int count, IntSequence.Builder out) {
-        if (!Thread.currentThread().isVirtual()) {
-            Scratch s = takeLocal();
-            try {
-                encodeWords(utf8, start, ends, count, out, s);
-            } finally {
-                releaseLocal(s);
-            }
+        if (count <= 0) {
             return;
         }
         int slot = slot();
@@ -185,24 +163,6 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
             encodeWords(utf8, start, ends, count, out, s);
         } finally {
             give(slot, s);
-        }
-    }
-
-    private Scratch takeLocal() {
-        Scratch s = localScratch.get();
-        if (s == null) {
-            s = new Scratch(cache);
-            localScratch.set(s);
-        }
-        return s;
-    }
-
-    private void releaseLocal(Scratch s) {
-        if (s.probe != null) {
-            s.probe.clearTable();
-        }
-        if (!s.kept()) {
-            localScratch.remove();
         }
     }
 
@@ -254,6 +214,9 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
      */
     private int encodeWords(
             byte[] text, int cursor, int[] ends, int n, IntSequence.Builder out, Scratch s) {
+        if (n <= 0) {
+            return cursor;
+        }
         WordCache cache = s.probe != null ? this.cache : null;
         int last = ends[n - 1];
         int inPlace = inPlace(text, ends, n);
@@ -280,13 +243,14 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
             Scratch s) {
         int at = encodeBatch(text, cursor, ends, inPlace, n, cache, out, s);
         if (inPlace < n) {
+            int tailCount = n - inPlace;
             // into the scratch's ends, which may be ends itself: each read is at or past its write
-            int[] tailEnds = s.pieceEnds;
+            int[] tailEnds = tailCount <= s.pieceEnds.length ? s.pieceEnds : new int[tailCount];
             for (int k = inPlace; k < n; k++) {
                 tailEnds[k - inPlace] = ends[k] - at;
             }
             byte[] tail = paddedTail(text, at, last, s);
-            encodeBatch(tail, 0, tailEnds, n - inPlace, n - inPlace, cache, out, s);
+            encodeBatch(tail, 0, tailEnds, tailCount, tailCount, cache, out, s);
         }
     }
 
@@ -314,7 +278,7 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
         }
         cache.refresh(s.probe);
         WordCache.Table t = s.probe.table();
-        int[] ids = out.reserveDirect(n * WordCache.MAX_IDS);
+        int[] ids = out.reserveDirect(Math.multiplyExact(Math.min(n, BATCH), WordCache.MAX_IDS));
         int size = out.size();
         int textLimit = text.length - 16;
         int k = 0;
@@ -331,7 +295,9 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
             }
             if (size > ids.length - WordCache.MAX_IDS) {
                 out.setSizeDirect(size);
-                ids = out.reserveDirect((n - k) * WordCache.MAX_IDS);
+                ids =
+                        out.reserveDirect(
+                                Math.multiplyExact(Math.min(n - k, BATCH), WordCache.MAX_IDS));
                 size = out.size();
                 continue;
             }
@@ -343,8 +309,7 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
                 continue;
             }
             if (length <= WordCache.MAX_BYTES && cursor >= 0 && cursor <= textLimit) {
-                int hit =
-                        WordCache.probeSlow(text, cursor, length, t, ids, size, s.probe);
+                int hit = WordCache.probeSlow(text, cursor, length, t, ids, size, s.probe);
                 if (hit > 0) {
                     size += hit;
                     cursor = e;
@@ -361,12 +326,16 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
                 }
                 out.setSizeDirect(size);
                 encodeMiss(text, cursor, e, out, s, cache);
-                ids = out.reserveDirect((n - k) * WordCache.MAX_IDS);
+                ids =
+                        out.reserveDirect(
+                                Math.multiplyExact(Math.min(n - k, BATCH), WordCache.MAX_IDS));
                 size = out.size();
             } else {
                 out.setSizeDirect(size);
                 encodeMiss(text, cursor, e, out, s, null);
-                ids = out.reserveDirect((n - k) * WordCache.MAX_IDS);
+                ids =
+                        out.reserveDirect(
+                                Math.multiplyExact(Math.min(n - k, BATCH), WordCache.MAX_IDS));
                 size = out.size();
             }
             cursor = e;
@@ -377,18 +346,20 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
     }
 
     private int encodeBatchExact(
-            byte[] text,
-            int cursor,
-            int[] ends,
-            int count,
-            int n,
-            DirectIntBuffer out,
-            Scratch s) {
-        int[] ids = out.reserveDirect(n * WordCache.MAX_IDS);
+            byte[] text, int cursor, int[] ends, int count, int n, DirectIntBuffer out, Scratch s) {
+        int[] ids = out.reserveDirect(Math.multiplyExact(Math.min(n, BATCH), WordCache.MAX_IDS));
         int size = out.size();
         int k = 0;
         while (k < count) {
-            long ran = runExactOnly(text, ends, k, count, cursor, ids, size, singleByte, exact);
+            if (size > ids.length - WordCache.MAX_IDS) {
+                out.setSizeDirect(size);
+                ids =
+                        out.reserveDirect(
+                                Math.multiplyExact(Math.min(n - k, BATCH), WordCache.MAX_IDS));
+                size = out.size();
+            }
+            int limit = Math.min(count, k + (ids.length - size));
+            long ran = runExactOnly(text, ends, k, limit, cursor, ids, size, singleByte, exact);
             int next = (int) (ran >>> 32);
             size = (int) ran;
             if (next > k) {
@@ -398,6 +369,9 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
             if (k == count) {
                 break;
             }
+            if (size > ids.length - WordCache.MAX_IDS) {
+                continue;
+            }
             int e = ends[k];
             int length = e - cursor;
             if (length == 1) {
@@ -405,7 +379,9 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
             } else if (length > 1) {
                 out.setSizeDirect(size);
                 encodeMiss(text, cursor, e, out, s, null);
-                ids = out.reserveDirect((n - k) * WordCache.MAX_IDS);
+                ids =
+                        out.reserveDirect(
+                                Math.multiplyExact(Math.min(n - k, BATCH), WordCache.MAX_IDS));
                 size = out.size();
             }
             cursor = e;
@@ -429,6 +405,10 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
         for (; k < n; k++) {
             int e = ends[k];
             int length = e - cursor;
+            if (length <= 0) {
+                cursor = e;
+                continue;
+            }
             if (length == 1) {
                 ids[size++] = singleByte[text[cursor] & 0xFF];
             } else if (length < 8) {
@@ -483,20 +463,33 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
      */
     private void encodeMiss(
             byte[] text, int start, int end, DirectIntBuffer out, Scratch s, WordCache cache) {
-        int first = out.size();
         int length = end - start;
+        if (length <= 0) {
+            return;
+        }
+        int first = out.size();
         int token;
-        if (length < 8) {
-            long shortKey =
-                    ((long) LONGS.get(text, start) & ((1L << (length << 3)) - 1))
-                            | ((long) length << 56);
-            token = exact.findShort(shortKey);
-        } else if (length <= WordCache.MAX_BYTES) {
-            long lo = (long) LONGS.get(text, start);
-            long hi =
-                    ((long) LONGS.get(text, start + 8) & ((1L << ((length - 8) << 3)) - 1))
-                            | ((long) length << 56);
-            token = exact.findLong(lo, hi);
+        if (length <= WordCache.MAX_BYTES) {
+            byte[] src = text;
+            int off = start;
+            if (start < 0 || start > text.length - PADDING) {
+                byte[] padded = new byte[PADDING];
+                System.arraycopy(text, start, padded, 0, length);
+                src = padded;
+                off = 0;
+            }
+            if (length < 8) {
+                long shortKey =
+                        ((long) LONGS.get(src, off) & ((1L << (length << 3)) - 1))
+                                | ((long) length << 56);
+                token = exact.findShort(shortKey);
+            } else {
+                long lo = (long) LONGS.get(src, off);
+                long hi =
+                        ((long) LONGS.get(src, off + 8) & ((1L << ((length - 8) << 3)) - 1))
+                                | ((long) length << 56);
+                token = exact.findLong(lo, hi);
+            }
         } else {
             token = exact.findExtra(text, start, length);
         }
@@ -506,7 +499,7 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
             merge(text, start, end, out, s);
         }
         int count = out.size() - first;
-        if (cache != null && count <= WordCache.MAX_IDS) {
+        if (cache != null && count > 0 && count <= WordCache.MAX_IDS) {
             cache.insert(out.arrayDirect(), first, count, s.probe);
         }
     }
@@ -861,12 +854,17 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
                     && ids.array().length <= KEPT;
         }
 
+        private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+
         private static int grow(int current, int needed) {
-            int c = Math.max(8, current);
+            if (needed > MAX_ARRAY_SIZE) {
+                throw new OutOfMemoryError("Required scratch size too large: " + needed);
+            }
+            long c = Math.max(8, current);
             while (c < needed) {
                 c += c >>> 1;
             }
-            return c;
+            return (int) Math.min(c, MAX_ARRAY_SIZE);
         }
     }
 
@@ -890,7 +888,10 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
         final int shortShift;
         final int shortMask;
 
-        /** Interleaved `[lo, hi, id, 0]` quads for 8..15B tokens (`longEntries[slot+1] == 0L` is empty). */
+        /**
+         * Interleaved `[lo, hi, id, 0]` quads for 8..15B tokens (`longEntries[slot+1] == 0L` is
+         * empty).
+         */
         final long[] longEntries;
 
         final int longShift;
@@ -959,8 +960,9 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
                 System.arraycopy(bytes, 0, scratch, 0, len);
                 Arrays.fill(scratch, len, Math.min(scratch.length, len + 8), (byte) 0);
                 if (len <= INLINE_BYTES) {
-                    long lo = ((long) LONGS.get(scratch, 0) & ((1L << (len << 3)) - 1))
-                            | ((long) len << 56);
+                    long lo =
+                            ((long) LONGS.get(scratch, 0) & ((1L << (len << 3)) - 1))
+                                    | ((long) len << 56);
                     int slot = ((int) ((lo * 0x9E3779B97F4A7C15L) >>> shortShift)) << 1;
                     while (shortEntries[slot] != 0L) {
                         if (shortEntries[slot] == lo) {
@@ -974,8 +976,9 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
                     }
                 } else if (len <= MAX_CACHED_BYTES) {
                     long lo = (long) LONGS.get(scratch, 0);
-                    long hi = ((long) LONGS.get(scratch, 8) & ((1L << ((len - 8) << 3)) - 1))
-                            | ((long) len << 56);
+                    long hi =
+                            ((long) LONGS.get(scratch, 8) & ((1L << ((len - 8) << 3)) - 1))
+                                    | ((long) len << 56);
                     int slot = ((int) (longHash(lo, hi) >>> longShift)) << 2;
                     while (longEntries[slot + 1] != 0L) {
                         if (longEntries[slot + 1] == hi && longEntries[slot] == lo) {
@@ -993,7 +996,8 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
                     int mask = extraKeys.length - 1;
                     int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> extraShift);
                     while (extraKeys[slot] != 0L) {
-                        if (extraKeys[slot] == key && Arrays.equals(tokenBytes[extraIds[slot]], bytes)) {
+                        if (extraKeys[slot] == key
+                                && Arrays.equals(tokenBytes[extraIds[slot]], bytes)) {
                             break;
                         }
                         slot = (slot + 1) & mask;
@@ -1007,11 +1011,14 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
         }
 
         private static int tableSlots(int count) {
-            int slots = 16;
-            while (slots * LOAD_PCT < count * 100) {
+            long slots = 16;
+            while (slots * LOAD_PCT < (long) count * 100L) {
                 slots <<= 1;
+                if (slots > (1L << 28)) {
+                    throw new OutOfMemoryError("ExactLookup table too large");
+                }
             }
-            return slots;
+            return (int) slots;
         }
 
         int findShort(long lo) {
@@ -1059,7 +1066,9 @@ final class FastEncoder implements TiktokenEngine.Encoder, TiktokenEngine.WordEn
             long key = fnvKey(bytes, off, length);
             long[] keys = this.extraKeys;
             int mask = keys.length - 1;
-            for (int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> extraShift); ; slot = (slot + 1) & mask) {
+            for (int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> extraShift);
+                    ;
+                    slot = (slot + 1) & mask) {
                 long k = keys[slot];
                 if (k == 0L) {
                     return NO_TOKEN;

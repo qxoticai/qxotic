@@ -8,6 +8,8 @@ import java.util.Arrays;
  * and sets the size.
  */
 final class IdBuffer implements DirectIntBuffer {
+    private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+
     private int[] array;
     private int size;
 
@@ -17,9 +19,17 @@ final class IdBuffer implements DirectIntBuffer {
 
     /** The array, with room for at least {@code extra} ids past the size. */
     int[] reserve(int extra) {
-        int needed = size + extra;
+        if (extra < 0) {
+            throw new IllegalArgumentException("negative extra: " + extra);
+        }
+        long needed = (long) size + extra;
+        if (needed > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required IdBuffer size too large: " + needed);
+        }
         if (needed > array.length) {
-            array = Arrays.copyOf(array, Math.max(needed, array.length + (array.length >>> 1)));
+            long grown = array.length + (array.length >>> 1);
+            int next = (int) Math.min(MAX_ARRAY_SIZE, Math.max(needed, grown));
+            array = Arrays.copyOf(array, next);
         }
         return array;
     }
