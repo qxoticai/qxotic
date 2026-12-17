@@ -1,5 +1,6 @@
 package com.qxotic.jinfer.kernels;
 
+import static com.qxotic.jinfer.Segments.D_SPECIES;
 import static com.qxotic.jinfer.Segments.F_SPECIES;
 import static com.qxotic.jinfer.Segments.USE_VECTOR_API;
 import static com.qxotic.jinfer.Segments.readFloat;
@@ -11,6 +12,7 @@ import com.qxotic.jota.memory.MemoryView;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
 import java.nio.ByteOrder;
+import jdk.incubator.vector.DoubleVector;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.VectorOperators;
 
@@ -76,24 +78,35 @@ public final class Norms {
         long oBase = o.vbase() + outOffset * Float.BYTES;
         long wBase = w.vbase();
         double sum = 0;
-        for (int i = 0; i < size; i++) {
+        int upperBound = USE_VECTOR_API ? F_SPECIES.loopBound(size) : 0;
+        int i = 0;
+        if (upperBound > 0) {
+            int len = F_SPECIES.length();
+            DoubleVector acc0 = DoubleVector.zero(D_SPECIES);
+            DoubleVector acc1 = DoubleVector.zero(D_SPECIES);
+            for (; i < upperBound; i += len) {
+                FloatVector v = loadVec(xv.vseg(), xBase + (long) i * Float.BYTES);
+                FloatVector sq = v.mul(v);
+                acc0 = acc0.add(sq.convertShape(VectorOperators.F2D, D_SPECIES, 0));
+                acc1 = acc1.add(sq.convertShape(VectorOperators.F2D, D_SPECIES, 1));
+            }
+            sum = acc0.add(acc1).reduceLanes(VectorOperators.ADD);
+        }
+        for (; i < size; i++) {
             float value = readFloat(xv.vseg(), xBase + (long) i * Float.BYTES);
             sum += (double) (value * value);
         }
         float mean = (float) (sum / size);
         float scale = 1f / (float) Math.sqrt(mean + rmsNormEps);
-        int i = 0;
-        if (USE_VECTOR_API) {
-            int upperBound = F_SPECIES.loopBound(size);
-            if (upperBound > 0) {
-                FloatVector scaleVector = FloatVector.broadcast(F_SPECIES, scale);
-                for (; i < upperBound; i += F_SPECIES.length()) {
-                    long byteOff = (long) i * Float.BYTES;
-                    loadVec(xv.vseg(), xBase + byteOff)
-                            .mul(scaleVector)
-                            .mul(loadVec(w.vseg(), wBase + byteOff))
-                            .intoMemorySegment(o.vseg(), oBase + byteOff, ByteOrder.LITTLE_ENDIAN);
-                }
+        i = 0;
+        if (upperBound > 0) {
+            FloatVector scaleVector = FloatVector.broadcast(F_SPECIES, scale);
+            for (; i < upperBound; i += F_SPECIES.length()) {
+                long byteOff = (long) i * Float.BYTES;
+                loadVec(xv.vseg(), xBase + byteOff)
+                        .mul(scaleVector)
+                        .mul(loadVec(w.vseg(), wBase + byteOff))
+                        .intoMemorySegment(o.vseg(), oBase + byteOff, ByteOrder.LITTLE_ENDIAN);
             }
         }
         for (; i < size; i++) {
@@ -145,6 +158,12 @@ public final class Norms {
             int rows,
             int rowDim,
             float rmsNormEps) {
+        if ((long) rows * rowDim <= 16_384) {
+            for (int r = 0; r < rows; r++)
+                rmsnormGgml(
+                        out, (long) r * rowDim, x, (long) r * rowDim, weight, rowDim, rmsNormEps);
+            return;
+        }
         Parallel.forLoop(
                 rows,
                 r ->

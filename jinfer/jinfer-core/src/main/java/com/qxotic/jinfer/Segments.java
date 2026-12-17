@@ -80,6 +80,7 @@ public final class Segments {
     public static final int F16_BYTES = 2;
 
     public static final VectorSpecies<Float> F_SPECIES;
+    public static final VectorSpecies<Double> D_SPECIES;
     public static final VectorSpecies<Integer> I_SPECIES;
     public static final VectorSpecies<Short> S_SPECIES_HALF;
 
@@ -95,6 +96,7 @@ public final class Segments {
     static {
         if (USE_VECTOR_API) {
             F_SPECIES = VectorShape.forBitSize(VECTOR_BIT_SIZE).withLanes(float.class);
+            D_SPECIES = VectorShape.forBitSize(VECTOR_BIT_SIZE).withLanes(double.class);
             I_SPECIES = F_SPECIES.withLanes(int.class);
             S_SPECIES_HALF =
                     VectorShape.forBitSize(F_SPECIES.vectorBitSize() / 2).withLanes(short.class);
@@ -103,6 +105,7 @@ public final class Segments {
                     VectorShape.forBitSize(Math.min(256, VECTOR_BIT_SIZE)).withLanes(byte.class);
         } else {
             F_SPECIES = null;
+            D_SPECIES = null;
             I_SPECIES = null;
             S_SPECIES_HALF = null;
             B_SPECIES = null;
