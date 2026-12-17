@@ -6,8 +6,8 @@
  *   - pair dots: two sub-blocks' codes fill one zmm (low nibbles | high nibbles), so one vpdpbusd
  *     against 64 contiguous activations yields both sub-block dots, 8 lanes each;
  *   - the scales of a pair are one vpermps over a per-row register (activation scale x d x sc);
- *   - rows go four at a time per column: the column's activations, scales and sums stay in
- *     registers across the group, a further row costs only its weight stream and its dots;
+ *   - rows go two at a time for decode (n == 1) to limit open DRAM streams, four at a time for n > 1:
+ *     the column's activations, scales and sums stay in registers across the group;
  *   - columns go inside row groups, so a group is streamed from memory once however many columns. */
 #include <assert.h>
 #include "jam_internal.h"
@@ -27,8 +27,8 @@ typedef struct {
     __m512i bias[4];         /* Q6_K: -32 x the per-4 code sums, the dots' start value */
 } kq_column;
 
-/* one row's running result: 16 partial sums, and the min term that comes off them */
-typedef struct { __m512 f; float min; } kq_acc;
+/* one row's running result: 16 partial sums, and the 8 sub-block min terms accumulated vectorially */
+typedef struct { __m512 f; __m256 min; } kq_acc;
 
 typedef void (*kq_prepare)(kq_column* c, const float* sums);
 typedef kq_acc (*kq_row)(const uint8_t* w, const kq_column* c, kq_acc a);
@@ -52,12 +52,12 @@ INLINE void k32_prepare(kq_column* c, const float* sums) {
 }
 
 /* the row's header: its 8 scales (x activation scale x d), and its min term added to *min */
-INLINE __m512 k32_header(const uint8_t* w, const kq_column* c, float* min) {
+INLINE __m512 k32_header(const uint8_t* w, const kq_column* c, __m256* min) {
     uint8_t sc[8], mn[8];
     jam_q4k_scales_mins(w + 4, sc, mn);
     float d = jam_half_at(w), dmin = jam_half_at(w + 2);
     __m256 f8 = _mm256_mul_ps(_mm256_mul_ps(c->d8, u8x8_ps(sc)), _mm256_set1_ps(d));
-    *min += dmin * jam_hsum8_256(_mm256_mul_ps(u8x8_ps(mn), c->sum8));
+    *min = _mm256_fmadd_ps(_mm256_mul_ps(u8x8_ps(mn), _mm256_set1_ps(dmin)), c->sum8, *min);
     return _mm512_insertf32x8(_mm512_castps256_ps512(f8), f8, 1);
 }
 
@@ -151,7 +151,7 @@ INLINE void rows(const jam_q8_job* J, int j, int i, const int nr, const int byte
     kq_acc acc[4];
     for (int t = 0; t < nr; t++) {
         w[t] = (const uint8_t*) J->a + (size_t) (i + t) * w_stride;
-        acc[t] = (kq_acc) { _mm512_setzero_ps(), 0.0f };
+        acc[t] = (kq_acc) { _mm512_setzero_ps(), _mm256_setzero_ps() };
     }
     for (int B = 0; B < k / JAM_QKK; B++) {
         kq_column c;
@@ -168,12 +168,17 @@ INLINE void rows(const jam_q8_job* J, int j, int i, const int nr, const int byte
         }
     }
     float* out = (float*) J->c + (size_t) j * J->ldc + i;
-    for (int t = 0; t < nr; t++) out[t] = _mm512_reduce_add_ps(acc[t].f) - acc[t].min;
+    for (int t = 0; t < nr; t++) out[t] = _mm512_reduce_add_ps(acc[t].f) - jam_hsum8_256(acc[t].min);
 }
 
-/* columns inside row groups: a group is streamed once and stays in the cache for all of its columns */
+/* columns inside row groups: for decode (n == 1) use nr=2 to limit open DRAM streams; else nr=4 */
 INLINE void kernel(const jam_q8_job* J, int rb, int re, const int bytes, kq_prepare prepare, kq_row row) {
     int i = rb;
+    if (J->n == 1) {
+        for (; i + 2 <= re; i += 2) rows(J, 0, i, 2, bytes, prepare, row);
+        if (i < re) rows(J, 0, i, 1, bytes, prepare, row);
+        return;
+    }
     for (; i + 4 <= re; i += 4)
         for (int j = 0; j < J->n; j++) rows(J, j, i, 4, bytes, prepare, row);
     if (i < re)
