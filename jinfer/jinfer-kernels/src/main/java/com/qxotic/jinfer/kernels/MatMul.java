@@ -1605,97 +1605,60 @@ public final class MatMul {
     private static float dotQ4K(MemorySegment w, long wByte, MemorySegment x, long xByte, int k) {
         if (!USE_VECTOR_API) return scalarDotLegacy(w, wByte, x, xByte, k, DataType.Q4_K);
         int upperBound = k / QK_K * QK_K;
-        FloatVector val = FloatVector.zero(F_SPECIES);
-        FloatVector val2 = FloatVector.zero(F_SPECIES);
+        int chunk = B_SPECIES.length();
+        int slice = F_SPECIES.length();
+        FloatVector acc0 = FloatVector.zero(F_SPECIES), acc1 = acc0, acc2 = acc0, acc3 = acc0;
         long bo = wByte;
         int j = 0;
         for (; j < upperBound; j += QK_K, bo += Q4_K_BYTES) {
-            float d = readFloat16(w, bo);
-            float dmin = readFloat16(w, bo + 2);
-            long packedSc = packedScales(w, bo + 4);
-            long packedMn = packedMins(w, bo + 4);
-            long qsOff = bo + 16;
+            float d = readFloat16(w, bo), dmin = readFloat16(w, bo + 2);
+            long sc = packedScales(w, bo + 4), mn = packedMins(w, bo + 4);
             for (int g = 0; g < 4; g++) {
-                float d1 = d * (int) ((packedSc >>> (16 * g)) & 0xFF);
-                float negM1 = -(dmin * (int) ((packedMn >>> (16 * g)) & 0xFF));
-                float d2 = d * (int) ((packedSc >>> (16 * g + 8)) & 0xFF);
-                float negM2 = -(dmin * (int) ((packedMn >>> (16 * g + 8)) & 0xFF));
-                var d1Vec = FloatVector.broadcast(F_SPECIES, d1);
-                var negM1Vec = FloatVector.broadcast(F_SPECIES, negM1);
-                var d2Vec = FloatVector.broadcast(F_SPECIES, d2);
-                var negM2Vec = FloatVector.broadcast(F_SPECIES, negM2);
-                long loBase = xByte + 4L * (j + g * 64);
-                long hiBase = xByte + 4L * (j + g * 64 + 32);
-                for (int c = 0; c < 2; c++) {
+                var d1 = FloatVector.broadcast(F_SPECIES, d * (int) ((sc >>> (16 * g)) & 0xFF));
+                var m1 =
+                        FloatVector.broadcast(
+                                F_SPECIES, -(dmin * (int) ((mn >>> (16 * g)) & 0xFF)));
+                var d2 = FloatVector.broadcast(F_SPECIES, d * (int) ((sc >>> (16 * g + 8)) & 0xFF));
+                var m2 =
+                        FloatVector.broadcast(
+                                F_SPECIES, -(dmin * (int) ((mn >>> (16 * g + 8)) & 0xFF)));
+                for (int c = 0; c < 32; c += chunk) {
                     var wBytes =
                             ByteVector.fromMemorySegment(
-                                    ByteVector.SPECIES_128,
+                                    B_SPECIES,
                                     w,
-                                    qsOff + (long) g * 32 + c * 16,
+                                    bo + 16 + (long) g * 32 + c,
                                     ByteOrder.LITTLE_ENDIAN);
-                    var loBytes = wBytes.and((byte) 0xF);
-                    var hiBytes = wBytes.lanewise(VectorOperators.LSHR, 4);
-                    long loIdx = loBase + 4L * c * 16;
-                    long hiIdx = hiBase + 4L * c * 16;
-                    switch (F_SPECIES.vectorBitSize()) {
-                        case 512 -> {
-                            var loQ = loBytes.castShape(F_SPECIES, 0).reinterpretAsFloats();
-                            val = loQ.fma(d1Vec, negM1Vec).fma(floatsAt(x, loIdx), val);
-                            var hiQ = hiBytes.castShape(F_SPECIES, 0).reinterpretAsFloats();
-                            val2 = hiQ.fma(d2Vec, negM2Vec).fma(floatsAt(x, hiIdx), val2);
-                        }
-                        case 256 -> {
-                            var loQ0 = loBytes.castShape(F_SPECIES, 0).reinterpretAsFloats();
-                            var loQ1 = loBytes.castShape(F_SPECIES, 1).reinterpretAsFloats();
-                            val = loQ0.fma(d1Vec, negM1Vec).fma(floatsAt(x, loIdx), val);
-                            val2 =
-                                    loQ1.fma(d1Vec, negM1Vec)
-                                            .fma(
-                                                    floatsAt(x, loIdx + 4L * F_SPECIES.length()),
-                                                    val2);
-                            var hiQ0 = hiBytes.castShape(F_SPECIES, 0).reinterpretAsFloats();
-                            var hiQ1 = hiBytes.castShape(F_SPECIES, 1).reinterpretAsFloats();
-                            val = hiQ0.fma(d2Vec, negM2Vec).fma(floatsAt(x, hiIdx), val);
-                            val2 =
-                                    hiQ1.fma(d2Vec, negM2Vec)
-                                            .fma(
-                                                    floatsAt(x, hiIdx + 4L * F_SPECIES.length()),
-                                                    val2);
-                        }
-                        case 128 -> {
-                            for (int p = 0; p < 4; p++) {
-                                var loQ = loBytes.castShape(F_SPECIES, p).reinterpretAsFloats();
-                                val =
-                                        loQ.fma(d1Vec, negM1Vec)
-                                                .fma(
-                                                        floatsAt(
-                                                                x,
-                                                                loIdx
-                                                                        + 4L
-                                                                                * p
-                                                                                * F_SPECIES
-                                                                                        .length()),
-                                                        val);
-                                var hiQ = hiBytes.castShape(F_SPECIES, p).reinterpretAsFloats();
-                                val2 =
-                                        hiQ.fma(d2Vec, negM2Vec)
-                                                .fma(
-                                                        floatsAt(
-                                                                x,
-                                                                hiIdx
-                                                                        + 4L
-                                                                                * p
-                                                                                * F_SPECIES
-                                                                                        .length()),
-                                                        val2);
-                            }
-                        }
-                        default -> throw new UnsupportedOperationException(F_SPECIES.toString());
+                    var lo = wBytes.and((byte) 0xF);
+                    var hi = wBytes.lanewise(VectorOperators.LSHR, 4);
+                    long xLo = xByte + 4L * (j + g * 64 + c), xHi = xLo + 128;
+                    for (int p = 0; p < chunk / slice; p += 2) {
+                        long o0 = 4L * p * slice, o1 = o0 + 4L * slice;
+                        acc0 =
+                                lo.castShape(F_SPECIES, p)
+                                        .reinterpretAsFloats()
+                                        .fma(d1, m1)
+                                        .fma(floatsAt(x, xLo + o0), acc0);
+                        acc1 =
+                                lo.castShape(F_SPECIES, p + 1)
+                                        .reinterpretAsFloats()
+                                        .fma(d1, m1)
+                                        .fma(floatsAt(x, xLo + o1), acc1);
+                        acc2 =
+                                hi.castShape(F_SPECIES, p)
+                                        .reinterpretAsFloats()
+                                        .fma(d2, m2)
+                                        .fma(floatsAt(x, xHi + o0), acc2);
+                        acc3 =
+                                hi.castShape(F_SPECIES, p + 1)
+                                        .reinterpretAsFloats()
+                                        .fma(d2, m2)
+                                        .fma(floatsAt(x, xHi + o1), acc3);
                     }
                 }
             }
         }
-        float result = val.add(val2).reduceLanes(VectorOperators.ADD);
+        float result = acc0.add(acc1).add(acc2.add(acc3)).reduceLanes(VectorOperators.ADD);
         if (j < k) {
             result += scalarDotLegacy(w, bo, x, xByte + 4L * j, k - j, DataType.Q4_K);
         }
@@ -1790,10 +1753,11 @@ public final class MatMul {
     private static float dotQ6K(MemorySegment w, long wByte, MemorySegment x, long xByte, int k) {
         if (!USE_VECTOR_API) return scalarDotLegacy(w, wByte, x, xByte, k, DataType.Q6_K);
         int upperBound = k / QK_K * QK_K;
-        FloatVector acc0 = FloatVector.zero(F_SPECIES);
-        FloatVector acc1 = FloatVector.zero(F_SPECIES);
-        FloatVector acc2 = FloatVector.zero(F_SPECIES);
-        FloatVector acc3 = FloatVector.zero(F_SPECIES);
+        int chunk = B_SPECIES.length();
+        int slice = F_SPECIES.length();
+        int subSteps = chunk >> 4;
+        int pPerSub = 16 / slice;
+        FloatVector acc0 = FloatVector.zero(F_SPECIES), acc1 = acc0, acc2 = acc0, acc3 = acc0;
         long bo = wByte;
         int j = 0;
         for (; j < upperBound; j += QK_K, bo += Q6_K_BYTES) {
@@ -1804,25 +1768,16 @@ public final class MatMul {
                 long qlBase = bo + h * 64;
                 long qhBase = qhOff + h * 32;
                 long base = xByte + 4L * (j + h * 128);
-                for (int c = 0; c < 2; c++) {
+                for (int c = 0; c < 32; c += chunk) {
                     var qlA =
                             ByteVector.fromMemorySegment(
-                                    ByteVector.SPECIES_128,
-                                    w,
-                                    qlBase + c * 16L,
-                                    ByteOrder.LITTLE_ENDIAN);
+                                    B_SPECIES, w, qlBase + c, ByteOrder.LITTLE_ENDIAN);
                     var qlB =
                             ByteVector.fromMemorySegment(
-                                    ByteVector.SPECIES_128,
-                                    w,
-                                    qlBase + 32 + c * 16L,
-                                    ByteOrder.LITTLE_ENDIAN);
+                                    B_SPECIES, w, qlBase + 32 + c, ByteOrder.LITTLE_ENDIAN);
                     var qhV =
                             ByteVector.fromMemorySegment(
-                                    ByteVector.SPECIES_128,
-                                    w,
-                                    qhBase + c * 16L,
-                                    ByteOrder.LITTLE_ENDIAN);
+                                    B_SPECIES, w, qhBase + c, ByteOrder.LITTLE_ENDIAN);
                     var q0 =
                             qlA.and((byte) 0xF)
                                     .or(qhV.and((byte) 3).lanewise(VectorOperators.LSHL, 4))
@@ -1848,92 +1803,43 @@ public final class MatMul {
                                                     .and((byte) 3)
                                                     .lanewise(VectorOperators.LSHL, 4))
                                     .sub((byte) 32);
-                    float ds0 = d * readByte(w, scOff + h * 8 + c);
-                    float ds1 = d * readByte(w, scOff + h * 8 + 2 + c);
-                    float ds2 = d * readByte(w, scOff + h * 8 + 4 + c);
-                    float ds3 = d * readByte(w, scOff + h * 8 + 6 + c);
-                    var ds0Vec = FloatVector.broadcast(F_SPECIES, ds0);
-                    var ds1Vec = FloatVector.broadcast(F_SPECIES, ds1);
-                    var ds2Vec = FloatVector.broadcast(F_SPECIES, ds2);
-                    var ds3Vec = FloatVector.broadcast(F_SPECIES, ds3);
-                    long sg0 = base + 4L * c * 16;
-                    long sg1 = base + 4L * (32 + c * 16);
-                    long sg2 = base + 4L * (64 + c * 16);
-                    long sg3 = base + 4L * (96 + c * 16);
-                    switch (F_SPECIES.vectorBitSize()) {
-                        case 512 -> {
+                    for (int sb = 0; sb < subSteps; sb++) {
+                        int scIdx = h * 8 + (c >> 4) + sb;
+                        var ds0Vec =
+                                FloatVector.broadcast(F_SPECIES, d * readByte(w, scOff + scIdx));
+                        var ds1Vec =
+                                FloatVector.broadcast(
+                                        F_SPECIES, d * readByte(w, scOff + 2 + scIdx));
+                        var ds2Vec =
+                                FloatVector.broadcast(
+                                        F_SPECIES, d * readByte(w, scOff + 4 + scIdx));
+                        var ds3Vec =
+                                FloatVector.broadcast(
+                                        F_SPECIES, d * readByte(w, scOff + 6 + scIdx));
+                        int p0 = sb * pPerSub;
+                        for (int p = p0; p < p0 + pPerSub; p++) {
+                            long off = 4L * (c + p * slice);
                             acc0 =
-                                    q0.castShape(F_SPECIES, 0)
+                                    q0.castShape(F_SPECIES, p)
                                             .reinterpretAsFloats()
                                             .mul(ds0Vec)
-                                            .fma(floatsAt(x, sg0), acc0);
+                                            .fma(floatsAt(x, base + off), acc0);
                             acc1 =
-                                    q1.castShape(F_SPECIES, 0)
+                                    q1.castShape(F_SPECIES, p)
                                             .reinterpretAsFloats()
                                             .mul(ds1Vec)
-                                            .fma(floatsAt(x, sg1), acc1);
+                                            .fma(floatsAt(x, base + 128 + off), acc1);
                             acc2 =
-                                    q2.castShape(F_SPECIES, 0)
+                                    q2.castShape(F_SPECIES, p)
                                             .reinterpretAsFloats()
                                             .mul(ds2Vec)
-                                            .fma(floatsAt(x, sg2), acc2);
+                                            .fma(floatsAt(x, base + 256 + off), acc2);
                             acc3 =
-                                    q3.castShape(F_SPECIES, 0)
+                                    q3.castShape(F_SPECIES, p)
                                             .reinterpretAsFloats()
                                             .mul(ds3Vec)
-                                            .fma(floatsAt(x, sg3), acc3);
+                                            .fma(floatsAt(x, base + 384 + off), acc3);
                         }
-                        case 256 -> {
-                            for (int p = 0; p < 2; p++) {
-                                long off = 4L * p * F_SPECIES.length();
-                                acc0 =
-                                        q0.castShape(F_SPECIES, p)
-                                                .reinterpretAsFloats()
-                                                .mul(ds0Vec)
-                                                .fma(floatsAt(x, sg0 + off), acc0);
-                                acc1 =
-                                        q1.castShape(F_SPECIES, p)
-                                                .reinterpretAsFloats()
-                                                .mul(ds1Vec)
-                                                .fma(floatsAt(x, sg1 + off), acc1);
-                                acc2 =
-                                        q2.castShape(F_SPECIES, p)
-                                                .reinterpretAsFloats()
-                                                .mul(ds2Vec)
-                                                .fma(floatsAt(x, sg2 + off), acc2);
-                                acc3 =
-                                        q3.castShape(F_SPECIES, p)
-                                                .reinterpretAsFloats()
-                                                .mul(ds3Vec)
-                                                .fma(floatsAt(x, sg3 + off), acc3);
-                            }
-                        }
-                        case 128 -> {
-                            for (int p = 0; p < 4; p++) {
-                                long off = 4L * p * F_SPECIES.length();
-                                acc0 =
-                                        q0.castShape(F_SPECIES, p)
-                                                .reinterpretAsFloats()
-                                                .mul(ds0Vec)
-                                                .fma(floatsAt(x, sg0 + off), acc0);
-                                acc1 =
-                                        q1.castShape(F_SPECIES, p)
-                                                .reinterpretAsFloats()
-                                                .mul(ds1Vec)
-                                                .fma(floatsAt(x, sg1 + off), acc1);
-                                acc2 =
-                                        q2.castShape(F_SPECIES, p)
-                                                .reinterpretAsFloats()
-                                                .mul(ds2Vec)
-                                                .fma(floatsAt(x, sg2 + off), acc2);
-                                acc3 =
-                                        q3.castShape(F_SPECIES, p)
-                                                .reinterpretAsFloats()
-                                                .mul(ds3Vec)
-                                                .fma(floatsAt(x, sg3 + off), acc3);
-                            }
-                        }
-                        default -> throw new UnsupportedOperationException(F_SPECIES.toString());
                     }
                 }
             }
