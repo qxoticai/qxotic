@@ -1253,8 +1253,26 @@ public final class FlashAttention {
             float[] P,
             int pRow0,
             int pStride) {
+        pvArrayBlock64(
+                oBuf, oRow0, nRows, headSize, dOff, vBuf, vBlockBase, nKeys, P, pRow0, pStride, -1);
+    }
+
+    private static void pvArrayBlock64(
+            float[] oBuf,
+            int oRow0,
+            int nRows,
+            int headSize,
+            int dOff,
+            float[] vBuf,
+            int vBlockBase,
+            int nKeys,
+            float[] P,
+            int pRow0,
+            int pStride,
+            int firstRowKeys) {
         int r = 0;
         for (; r + 3 < nRows; r += 4) {
+            int kLim = firstRowKeys < 0 ? nKeys : Math.min(nKeys, firstRowKeys + r + 3);
             pvTile4x64Block(
                     oBuf,
                     oRow0 + r,
@@ -1262,12 +1280,13 @@ public final class FlashAttention {
                     dOff,
                     vBuf,
                     vBlockBase,
-                    nKeys,
+                    kLim,
                     P,
                     pRow0 + r * pStride,
                     pStride);
         }
         if (r + 1 < nRows) {
+            int kLim = firstRowKeys < 0 ? nKeys : Math.min(nKeys, firstRowKeys + r + 1);
             pvTile2x64Block(
                     oBuf,
                     oRow0 + r,
@@ -1275,13 +1294,14 @@ public final class FlashAttention {
                     dOff,
                     vBuf,
                     vBlockBase,
-                    nKeys,
+                    kLim,
                     P,
                     pRow0 + r * pStride,
                     pStride);
             r += 2;
         }
         if (r < nRows) {
+            int kLim = firstRowKeys < 0 ? nKeys : Math.min(nKeys, firstRowKeys + r);
             pvTile1x64Block(
                     oBuf,
                     oRow0 + r,
@@ -1289,7 +1309,7 @@ public final class FlashAttention {
                     dOff,
                     vBuf,
                     vBlockBase,
-                    nKeys,
+                    kLim,
                     P,
                     pRow0 + r * pStride);
         }
@@ -2020,7 +2040,7 @@ public final class FlashAttention {
         int qBlocks32 = (seqLen + 31) / 32;
         final int br;
         final int groupSize;
-        if (nKvHeads * qBlocks128 >= 2 * threads) {
+        if (headSize <= 64 && nKvHeads * qBlocks128 >= 2 * threads) {
             br = 128;
             groupSize = kvMul;
         } else if (nKvHeads * qBlocks64 >= 2 * threads) {
@@ -2100,6 +2120,17 @@ public final class FlashAttention {
                                 int bcRows = kvEnd - kvStart;
                                 if (bcRows <= 0) continue;
 
+                                int validRowStart =
+                                        bidir ? 0 : Math.max(0, kvStart - (startPos + qStart));
+                                int validRowEnd =
+                                        (!bidir && window > 0)
+                                                ? Math.min(
+                                                        brRows,
+                                                        kvEnd + window - 1 - (startPos + qStart))
+                                                : brRows;
+                                int validRows = validRowEnd - validRowStart;
+                                if (validRows <= 0) continue;
+
                                 int nStrips = (bcRows + len - 1) / len;
                                 int sStride = nStrips * len;
                                 int cacheCount =
@@ -2139,6 +2170,11 @@ public final class FlashAttention {
                                     int sGroupBase = qRow0 * sStride;
                                     for (int i0 = 0; i0 < brRows; i0 += 8) {
                                         int subRows = Math.min(8, brRows - i0);
+                                        if (!bidir
+                                                && (i0 + subRows - 1 < validRowStart
+                                                        || i0 >= validRowEnd)) {
+                                            continue;
+                                        }
                                         qkPanel(
                                                 qBuf,
                                                 qRow0 + i0,
@@ -2212,6 +2248,10 @@ public final class FlashAttention {
                                 }
 
                                 // V phase: reuse kvTmp for V so K and V never evict each other
+                                int firstRowKeys =
+                                        bidir
+                                                ? -1
+                                                : (startPos + qStart + validRowStart) - kvStart + 1;
                                 if (vBlocked) {
                                     loadVBlocksToArray(
                                             cv,
@@ -2233,11 +2273,11 @@ public final class FlashAttention {
                                     for (int db = 0, dOff = 0; dOff < headSize; db++, dOff += 64) {
                                         int vBlockBase = db * blockElems;
                                         for (int g = 0; g < groupSize; g++) {
-                                            int qRow0 = g * brRows;
+                                            int qRow0 = g * brRows + validRowStart;
                                             pvArrayBlock64(
                                                     oBuf,
                                                     qRow0,
-                                                    brRows,
+                                                    validRows,
                                                     headSize,
                                                     dOff,
                                                     kvTmp,
@@ -2245,7 +2285,8 @@ public final class FlashAttention {
                                                     bcRows,
                                                     S,
                                                     qRow0 * sStride,
-                                                    sStride);
+                                                    sStride,
+                                                    firstRowKeys);
                                         }
                                     }
                                 } else {
@@ -2265,11 +2306,11 @@ public final class FlashAttention {
                                             headSize,
                                             kvTmp);
                                     for (int g = 0; g < groupSize; g++) {
-                                        int qRow0 = g * brRows;
+                                        int qRow0 = g * brRows + validRowStart;
                                         pvArray(
                                                 oBuf,
                                                 qRow0,
-                                                brRows,
+                                                validRows,
                                                 headSize,
                                                 kvTmp,
                                                 bcRows,
