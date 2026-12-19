@@ -50,6 +50,14 @@
       <groupId>com.qxotic</groupId>
       <artifactId>toknroll-core</artifactId>
     </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>safetensors</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>json</artifactId>
+    </dependency>
     <!-- Model ports and JAM backends are selected through ServiceLoader. -->
     <dependency>
       <groupId>com.qxotic</groupId>

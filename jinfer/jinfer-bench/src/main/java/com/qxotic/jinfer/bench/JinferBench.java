@@ -98,8 +98,22 @@ public final class JinferBench {
         List<String> models = new ArrayList<>();
         Map<String, Path> companions = new LinkedHashMap<>();
         int p = 512, n = 128, depth = 0, reps = 5, warmup = 2, ctx = 0, threads = 0;
+        boolean pSet = false, nSet = false;
         boolean noWarmup = false, runCapabilities = true;
         Path media = null;
+        Path qualityRef = null;
+        boolean smoke = false;
+        QualityMetrics.RoleFilter qualityRole = QualityMetrics.RoleFilter.ASSISTANT;
+        QualityBench.EvalPath qualityPath = QualityBench.EvalPath.DECODE;
+        int qualityMaxContext = 5120;
+        int qualityBatch = 512;
+        int qualityBoot = 2000;
+        Path qualityDump = null;
+        Path qualityInput = null;
+        Path qualityCompare = null;
+        Path qualityJson = null;
+        double gateKld = Double.NaN;
+        double gateTop1 = Double.NaN;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "-m", "--model" -> models.add(args[++i]);
@@ -112,8 +126,14 @@ public final class JinferBench {
                     }
                     companions.put(kv[0], Path.of(kv[1]));
                 }
-                case "-p", "--n-prompt" -> p = Integer.parseInt(args[++i]);
-                case "-n", "--n-gen" -> n = Integer.parseInt(args[++i]);
+                case "-p", "--n-prompt" -> {
+                    p = Integer.parseInt(args[++i]);
+                    pSet = true;
+                }
+                case "-n", "--n-gen" -> {
+                    n = Integer.parseInt(args[++i]);
+                    nSet = true;
+                }
                 case "-d", "--n-depth" -> depth = Integer.parseInt(args[++i]);
                 case "-r", "--repetitions" -> reps = Integer.parseInt(args[++i]);
                 case "-w", "--warmup" -> warmup = Integer.parseInt(args[++i]);
@@ -122,6 +142,19 @@ public final class JinferBench {
                 case "--ctx" -> ctx = Integer.parseInt(args[++i]);
                 case "-t", "--threads" -> threads = Integer.parseInt(args[++i]);
                 case "--media" -> media = Path.of(args[++i]);
+                case "--quality" -> qualityRef = Path.of(args[++i]);
+                case "--smoke" -> smoke = true;
+                case "--quality-role" -> qualityRole = QualityMetrics.RoleFilter.parse(args[++i]);
+                case "--quality-path" -> qualityPath = QualityBench.EvalPath.parse(args[++i]);
+                case "--quality-max-context" -> qualityMaxContext = Integer.parseInt(args[++i]);
+                case "-b", "--batch" -> qualityBatch = Integer.parseInt(args[++i]);
+                case "--quality-boot" -> qualityBoot = Integer.parseInt(args[++i]);
+                case "--quality-dump" -> qualityDump = Path.of(args[++i]);
+                case "--quality-input" -> qualityInput = Path.of(args[++i]);
+                case "--quality-compare" -> qualityCompare = Path.of(args[++i]);
+                case "--quality-json" -> qualityJson = Path.of(args[++i]);
+                case "--gate-kld" -> gateKld = Double.parseDouble(args[++i]);
+                case "--gate-top1" -> gateTop1 = Double.parseDouble(args[++i]);
                 case "-h", "--help" -> {
                     usage(System.out);
                     return;
@@ -134,7 +167,7 @@ public final class JinferBench {
             }
         }
         if (reps < 1) throw new IllegalArgumentException("repetitions must be >= 1, got: " + reps);
-        if (models.isEmpty()) {
+        if (models.isEmpty() && !(qualityRef != null && qualityInput != null)) {
             usage(System.err);
             System.exit(2);
         }
@@ -143,54 +176,122 @@ public final class JinferBench {
         // -t sets the engine's one thread budget (BEFORE RuntimeFlags initializes); without it
         // the run measures the engine's own default - one thread per physical core.
         if (threads > 0) System.setProperty("jinfer.threads", Integer.toString(threads));
-        System.out.println(header(threads > 0));
+        if (qualityRef != null) {
+            if (qualityInput != null && !models.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "--model and --quality-input are mutually exclusive");
+            }
+            if (qualityInput == null
+                    && models.size() > 1
+                    && (qualityDump != null || qualityJson != null)) {
+                throw new IllegalArgumentException(
+                        "--quality-dump and --quality-json require a single --model");
+            }
+        }
+        boolean runThroughput = (qualityRef == null || pSet || nSet) && !models.isEmpty();
+        if (runThroughput) {
+            System.out.println(header(threads > 0));
+        }
         if (threads <= 0) threads = RuntimeFlags.THREADS;
 
-        List<Row> rows = new ArrayList<>();
-        List<CapRow> caps = new ArrayList<>();
-        for (String path : models) {
-            System.err.printf("loading %s ...%n", path);
-            BenchModel<?> bench = BenchModel.open(Path.of(path), companions);
-            String name = name(path);
-            String suffix = depth == 0 ? "" : "@d" + depth;
-            if (bench.decision)
-                System.err.printf(
-                        "  %s is a decision model: it reads a whole prompt into an empty state, so"
-                                + " only pp at depth 0 runs%n",
-                        name);
-            if (p > 0 && !(bench.decision && depth > 0))
-                rows.add(
-                        measure(
-                                bench,
-                                name,
-                                threads,
-                                "pp" + p + suffix,
-                                p,
-                                true,
-                                depth,
-                                ctx != 0 ? ctx : Math.addExact(depth, p),
-                                warmup,
-                                reps,
-                                noWarmup));
-            if (n > 0 && !bench.decision)
-                rows.add(
-                        measure(
-                                bench,
-                                name,
-                                threads,
-                                "tg" + n + suffix,
-                                n,
-                                false,
-                                depth,
-                                ctx != 0 ? ctx : Math.addExact(depth, n),
-                                warmup,
-                                reps,
-                                noWarmup));
-            if (runCapabilities && !bench.decision)
-                caps.add(capabilities(bench, name, p > 0 ? p : 512, Math.max(n, 16), media));
+        if (runThroughput) {
+            List<Row> rows = new ArrayList<>();
+            List<CapRow> caps = new ArrayList<>();
+            for (String path : models) {
+                System.err.printf("loading %s ...%n", path);
+                BenchModel<?> bench = BenchModel.open(Path.of(path), companions);
+                String name = name(path);
+                String suffix = depth == 0 ? "" : "@d" + depth;
+                if (bench.decision)
+                    System.err.printf(
+                            "  %s is a decision model: it reads a whole prompt into an empty state,"
+                                    + " so only pp at depth 0 runs%n",
+                            name);
+                if (p > 0 && !(bench.decision && depth > 0))
+                    rows.add(
+                            measure(
+                                    bench,
+                                    name,
+                                    threads,
+                                    "pp" + p + suffix,
+                                    p,
+                                    true,
+                                    depth,
+                                    ctx != 0 ? ctx : Math.addExact(depth, p),
+                                    warmup,
+                                    reps,
+                                    noWarmup));
+                if (n > 0 && !bench.decision)
+                    rows.add(
+                            measure(
+                                    bench,
+                                    name,
+                                    threads,
+                                    "tg" + n + suffix,
+                                    n,
+                                    false,
+                                    depth,
+                                    ctx != 0 ? ctx : Math.addExact(depth, n),
+                                    warmup,
+                                    reps,
+                                    noWarmup));
+                if (runCapabilities && !bench.decision)
+                    caps.add(capabilities(bench, name, p > 0 ? p : 512, Math.max(n, 16), media));
+            }
+            printTable(rows);
+            if (!caps.isEmpty()) printCaps(caps);
         }
-        printTable(rows);
-        if (!caps.isEmpty()) printCaps(caps);
+
+        if (qualityRef != null) {
+            if (qualityInput != null) {
+                int code =
+                        QualityBench.run(
+                                new QualityBench.Options(
+                                        null,
+                                        companions,
+                                        qualityRef,
+                                        smoke,
+                                        qualityRole,
+                                        qualityPath,
+                                        qualityMaxContext,
+                                        qualityBatch,
+                                        qualityBoot,
+                                        threads,
+                                        qualityDump,
+                                        qualityInput,
+                                        qualityCompare,
+                                        qualityJson,
+                                        gateKld,
+                                        gateTop1));
+                if (code != 0) System.exit(code);
+            } else {
+                int exitCode = 0;
+                for (String path : models) {
+                    if (runThroughput) System.out.println();
+                    int code =
+                            QualityBench.run(
+                                    new QualityBench.Options(
+                                            Path.of(path),
+                                            companions,
+                                            qualityRef,
+                                            smoke,
+                                            qualityRole,
+                                            qualityPath,
+                                            qualityMaxContext,
+                                            qualityBatch,
+                                            qualityBoot,
+                                            threads,
+                                            qualityDump,
+                                            null,
+                                            qualityCompare,
+                                            qualityJson,
+                                            gateKld,
+                                            gateTop1));
+                    if (code != 0) exitCode = code;
+                }
+                if (exitCode != 0) System.exit(exitCode);
+            }
+        }
     }
 
     /**
@@ -733,7 +834,20 @@ public final class JinferBench {
                                           (default per test, as llama-bench: p for pp, n for tg)
                       --media <path>      also benchmark projected-media cold vs warm latency
                                           (needs a vision projector: --with media=<mmproj.gguf>)
-                      --with <cap=path>   attach a companion file (repeatable; CLI convention)\
+                      --with <cap=path>   attach a companion file (repeatable; CLI convention)
+                      --quality <ref>     run Quality Suite v2 against a BF16 .safetensors reference
+                      --smoke             quality: fixed smoke slice (every 20th conv < 5000 tokens)
+                      --quality-role <R>  quality: assistant (default), other, or all
+                      --quality-path <P>  quality: decode (default) or prefill
+                      --quality-max-context <N>  quality: skip conversations > N tokens (default 5120)
+                  -b, --batch <N>         quality: chunk width for prefill / Batch.score (default 512)
+                      --quality-boot <B>  quality: conversation bootstrap resamples (default 2000)
+                      --quality-dump <f>  quality: write test.bin projection dump
+                      --quality-input <f> quality: score an existing test.bin without loading a model
+                      --quality-compare <f>  quality: paired A/B comparison against baseline b.bin
+                      --quality-json <f>  quality: write JSON report
+                      --gate-kld <max>    quality: exit 1 if mean KLD > max
+                      --gate-top1 <min>   quality: exit 1 if top-1 agreement in [0, 1] < min\
                 """);
     }
 }

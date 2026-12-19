@@ -235,6 +235,40 @@ WER lowercases, keeps `[a-z0-9']` and collapses spaces before a word-level edit 
 RTFx is seconds of audio transcribed per wall second, model load excluded.
 [WER.md](../jinfer-parakeet/WER.md) compares jinfer with parakeet.cpp and sherpa-onnx step by step.
 
+### QualityBench (Quality Suite v2)
+
+`QualityBench` (or `JinferBench --quality`) measures KL divergence, top-1 agreement, and perplexity ratio against a stored BF16 `.safetensors` reference with conversation-level bootstrap error bars and optional paired A/B comparisons.
+The reference format matches Basalt's Quality Suite v2 `.safetensors` files (`conv_off`, `row_off`, `tokens`, `roles`, `topk_ids`, `topk_lp`, `leftover`).
+
+```bash
+java --add-modules jdk.incubator.vector -Djdk.incubator.vector.VECTOR_ACCESS_OOB_CHECK=0 \
+  -cp jinfer/jinfer-bench/target/jinfer-bench.jar com.qxotic.jinfer.bench.QualityBench \
+  -m model.gguf --ref ref.safetensors --smoke --gate-kld 0.10
+```
+
+| option | meaning |
+|--------|---------|
+| `-m, --model <path>` | GGUF model to evaluate (or use `--input <a.bin>` offline) |
+| `--with <cap=path>` | attach a companion file, repeatable |
+| `--ref <path>` | stored BF16 `.safetensors` reference file |
+| `--smoke` | evaluate the fixed smoke slice (every 20th conversation shorter than 5000 tokens) |
+| `--role <role>` | rows to score: `assistant` (default), `other`, or `all` |
+| `--path <mode>` | evaluation path: `decode` (default, step-by-step) or `prefill` (batched `Batch.score`) |
+| `--max-context <N>` | skip conversations longer than `N` tokens (default 5120) |
+| `-b, --batch <N>` | chunk width for prefill / `Batch.score` (default 512) |
+| `--boot <B>` | conversation-bootstrap resamples with fixed seed 0 (default 2000) |
+| `-t, --threads <N>` | compute thread budget |
+| `--dump <out.bin>` | save per-row projections in Basalt's `test.bin` little-endian format |
+| `--input <a.bin>` | score an existing `test.bin` file without loading a model |
+| `--compare <b.bin>` | paired A/B comparison against baseline `b.bin` on the exact same rows |
+| `--json <out.json>` | write a machine-readable JSON report |
+| `--gate-kld <max>` | exit 1 if mean KLD exceeds `max` |
+| `--gate-top1 <min>` | exit 1 if top-1 agreement fraction in `[0, 1]` is below `min` |
+
+`JinferBench --quality <ref.safetensors>` runs the same suite using `--quality-role`, `--quality-path`, `--quality-max-context`, `--quality-boot`, `--quality-dump`, `--quality-input`, `--quality-compare`, `--quality-json`, `--smoke`, `--gate-kld`, and `--gate-top1`.
+When `-p` and `-n` are omitted, `JinferBench --quality` runs only the quality suite; passing `-p` or `-n` runs throughput and capabilities first.
+Setting `--dump` evaluates all stored rows so the saved binary file works with any subsequent `--role` filter or paired comparison.
+
 ### Microbenchmarks
 
 Loops over engine kernels without a model; run them with the same `-cp` as `EmbedBench`.
