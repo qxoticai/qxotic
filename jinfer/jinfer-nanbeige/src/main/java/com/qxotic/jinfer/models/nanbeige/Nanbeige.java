@@ -113,24 +113,30 @@ public final class Nanbeige
         for (int token : tokens)
             if (token < 0 || token >= configuration.vocabularySize)
                 throw new IllegalArgumentException("token id outside the vocabulary: " + token);
-        forward(state, tokens, start, rows);
+        forward(state, tokens, start, rows, batch.outputs());
         state.advance(batch);
     }
 
-    private void forward(State state, int[] tokens, int startPos, int rows) {
+    private void forward(State state, int[] tokens, int startPos, int rows, Batch.Outputs outputs) {
         Configuration c = configuration;
         int dim = c.embeddingLength;
         RoPE.fill(state.ropeCos, state.ropeSin, startPos, rows, c.ropeHalf(), weights.rope);
         Views.checkAlive(weights.tokenEmbedding, "tokenEmbedding");
         Convert.gatherToF32(weights.tokenEmbedding, tokens, 0, rows, state.residual, 0, dim);
 
+        boolean deferLast = rows > 1 && outputs == Batch.Outputs.LAST && !Trace.ENABLED;
+        int lastLayer = c.numberOfLayers() - 1;
         for (int loop = 0; loop < c.numLoops; loop++) {
             for (int phys = 0; phys < c.physicalLayers; phys++) {
                 int layer = loop * c.physicalLayers + phys;
-                attention(state, layer, phys, startPos, rows);
-                feedForward(state, phys, rows);
-                if (Trace.ENABLED)
-                    Trace.sum("l_out-" + layer, state.residual, Math.multiplyExact(rows, dim));
+                if (deferLast && layer == lastLayer) {
+                    writeKv(state, layer, phys, startPos, rows);
+                } else {
+                    attention(state, layer, phys, startPos, rows);
+                    feedForward(state, phys, rows);
+                    if (Trace.ENABLED)
+                        Trace.sum("l_out-" + layer, state.residual, Math.multiplyExact(rows, dim));
+                }
             }
             if (loop + 1 < c.numLoops && !c.skipLoopFinalNorm) {
                 Norms.rmsnormRowsGgml(
@@ -147,6 +153,88 @@ public final class Nanbeige
                             Math.multiplyExact(rows, dim));
             }
         }
+        state.lastLayerDeferred = deferLast;
+    }
+
+    private void commitKv(State state, int layer, int startPos, int rows) {
+        int kvDim = configuration.kvDim();
+        long cacheOffset = Math.multiplyExact((long) startPos, kvDim);
+        Convert.f32ToF16Rows(state.batchK, state.keyCache[layer], cacheOffset, rows, kvDim);
+        Convert.f32ToF16Rows(state.batchV, state.valueCache[layer], cacheOffset, rows, kvDim);
+    }
+
+    private void writeKv(State state, int layer, int phys, int startPos, int rows) {
+        Configuration c = configuration;
+        LayerWeights w = weights.layers[phys];
+        int dim = c.embeddingLength, headSize = c.headSize;
+        int kvHeads = c.numberOfKeyValueHeads, kvDim = c.kvDim(), ropeHalf = c.ropeHalf();
+        Norms.rmsnormRowsGgml(state.normed, state.residual, w.attnNorm, rows, dim, c.rmsNormEps);
+        MatMul.gemm(w.key, state.normed, state.batchK, rows);
+        MatMul.gemm(w.value, state.normed, state.batchV, rows);
+        Parallel.forLoop(
+                rows,
+                row -> {
+                    for (int h = 0; h < kvHeads; h++) {
+                        RoPE.applyInterleaved(
+                                state.batchK,
+                                (long) row * kvDim + (long) h * headSize,
+                                row,
+                                state.ropeCos,
+                                state.ropeSin,
+                                ropeHalf);
+                    }
+                });
+        commitKv(state, layer, startPos, rows);
+    }
+
+    private void tailAt(State state, int row) {
+        Configuration c = configuration;
+        int lastLayer = c.numberOfLayers() - 1;
+        LayerWeights w = weights.layers[c.physicalLayers - 1];
+        int dim = c.embeddingLength, headSize = c.headSize;
+        int heads = c.numberOfHeads, kvHeads = c.numberOfKeyValueHeads;
+        int kvDim = c.kvDim(), kvMul = heads / kvHeads, ropeHalf = c.ropeHalf();
+        int pos = state.position() - state.lastBatchSize() + row;
+
+        Norms.rmsnormGgml(
+                state.tailScratch,
+                0,
+                state.residual,
+                (long) row * dim,
+                w.attnNorm,
+                dim,
+                c.rmsNormEps);
+        MatMul.gemv(w.query, state.tailScratch, state.query);
+        for (int h = 0; h < heads; h++) {
+            RoPE.applyInterleaved(
+                    state.query, (long) h * headSize, row, state.ropeCos, state.ropeSin, ropeHalf);
+        }
+        FlashAttention.flashDecode(
+                state.query,
+                state.attentionOut,
+                state.keyCache[lastLayer],
+                state.valueCache[lastLayer],
+                null,
+                null,
+                heads,
+                pos,
+                0,
+                headSize,
+                kvDim,
+                kvMul,
+                c.attentionScale,
+                0,
+                null,
+                state.decodeScratch);
+        MatMul.gemv(w.output, state.attentionOut, state.normed);
+        Ops.addScaledInto(
+                state.tailScratch, state.residual, (long) row * dim, state.normed, dim, 1f);
+        Norms.rmsnormGgml(state.normed, 0, state.tailScratch, 0, w.ffnNorm, dim, c.rmsNormEps);
+        MatMul.gemv(w.ffnGate, state.normed, state.hidden);
+        MatMul.gemv(w.ffnUp, state.normed, state.hidden2);
+        Activations.siluMultiply(state.hidden, 0, state.hidden2, 0, c.feedForwardLength);
+        MatMul.gemv(w.ffnDown, state.hidden, state.normed);
+        Ops.addInPlace(state.tailScratch, 0, state.normed, 0, dim);
     }
 
     private void attention(State state, int layer, int phys, int startPos, int rows) {
@@ -224,9 +312,7 @@ public final class Nanbeige
                     0,
                     null);
 
-        long cacheOffset = Math.multiplyExact((long) startPos, kvDim);
-        Convert.f32ToF16Rows(state.batchK, state.keyCache[layer], cacheOffset, rows, kvDim);
-        Convert.f32ToF16Rows(state.batchV, state.valueCache[layer], cacheOffset, rows, kvDim);
+        commitKv(state, layer, startPos, rows);
 
         MatMul.gemm(w.output, state.attentionOut, state.normed, rows);
         Ops.addRows(state.residual, state.normed, rows, dim);
@@ -258,11 +344,12 @@ public final class Nanbeige
         Views.checkAlive(weights.outputNorm, "outputNorm");
         int dim = configuration.embeddingLength;
         int row = state.lastBatchSize() - state.outputCount() + output;
+        if (state.lastLayerDeferred) tailAt(state, row);
         Norms.rmsnormGgml(
                 state.normed,
                 0,
-                state.residual,
-                (long) row * dim,
+                state.lastLayerDeferred ? state.tailScratch : state.residual,
+                state.lastLayerDeferred ? 0 : (long) row * dim,
                 weights.outputNorm,
                 dim,
                 configuration.rmsNormEps);
@@ -331,12 +418,13 @@ public final class Nanbeige
     // === State ===
 
     public static final class State extends ContextState {
-        final MemoryView<MemorySegment> residual, normed, logits;
+        final MemoryView<MemorySegment> residual, normed, logits, tailScratch;
         final MemoryView<MemorySegment> query, attentionOut, batchK, batchV;
         final MemoryView<MemorySegment> hidden, hidden2;
         final MemoryView<MemorySegment> ropeCos, ropeSin;
         final MemoryView<MemorySegment>[] keyCache, valueCache;
         final FlashAttention.DecodeScratch decodeScratch;
+        boolean lastLayerDeferred;
 
         @SuppressWarnings("unchecked")
         State(
@@ -358,6 +446,7 @@ public final class Nanbeige
             residual = Views.allocateF32(memoryArena(), rows, dim);
             normed = Views.allocateF32(memoryArena(), rows, dim);
             logits = Views.allocateF32(memoryArena(), 1, c.vocabularySize);
+            tailScratch = Views.allocateF32(memoryArena(), 1, dim);
             query = Views.allocateF32(memoryArena(), rows, c.queryDim());
             attentionOut = Views.allocateF32(memoryArena(), rows, c.queryDim());
             batchK = Views.allocateF32(memoryArena(), rows, kvDim);
@@ -377,7 +466,9 @@ public final class Nanbeige
 
         /** Pure attention carries nothing but KV; rows beyond the cursor are masked, not read. */
         @Override
-        protected void clearHistory() {}
+        protected void clearHistory() {
+            lastLayerDeferred = false;
+        }
 
         private void advance(Batch batch) {
             advanceContext(batch.count(), batch.outputs());

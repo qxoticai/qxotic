@@ -61,6 +61,34 @@ final class NanbeigeDecoderTest {
                 assertArrayEquals(batched[0], logits(model, state, 0));
             }
 
+            try (Nanbeige.State state = model.newState(16, prompt.length)) {
+                model.ingest(state, Batch.prefill(prompt));
+                float[] prefilled = logits(model, state, 0);
+                assertArrayEquals(batched[prompt.length - 1], prefilled, 1e-4f, "prefill");
+                assertArrayEquals(prefilled, logits(model, state, 0), "repeated prefill logits");
+
+                state.reset();
+                model.ingest(state, Batch.prefill(new int[] {prompt[0], prompt[1]}));
+                model.ingest(state, Batch.prefill(new int[] {prompt[2], prompt[3]}));
+                assertArrayEquals(
+                        batched[prompt.length - 1],
+                        logits(model, state, 0),
+                        1e-4f,
+                        "chunked prefill");
+
+                int nextToken = 4;
+                model.ingest(state, Batch.step(nextToken));
+                float[] afterStep = logits(model, state, 0);
+                try (Nanbeige.State ref = model.newState(16, prompt.length + 1)) {
+                    model.ingest(ref, Batch.score(new int[] {1, 3, 5, 2, nextToken}));
+                    assertArrayEquals(
+                            logits(model, ref, prompt.length),
+                            afterStep,
+                            1e-4f,
+                            "step after prefill");
+                }
+            }
+
             try (Nanbeige.State state = model.newState(16, 1)) {
                 for (int i = 0; i < prompt.length; i++) {
                     model.ingest(state, Batch.step(prompt[i]));
